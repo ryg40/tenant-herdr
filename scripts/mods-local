@@ -1,0 +1,2664 @@
+#!/usr/bin/env python3
+"""Install the local mods, themes and layout templates of this checkout into a Herdr app home,
+show what that changes first, and undo it.
+
+    scripts/mods-local install [--home PATH] [--dry-run] [--with-browser] [--with-todo-panel]
+                               [--with-timeline-panel] [--bin PATH]
+    scripts/mods-local diff [--home PATH] [--with-browser] [--with-todo-panel] [--with-timeline-panel]
+    scripts/mods-local layout-plan NAME [--home PATH] [--apply]
+    scripts/mods-local claude-hook --config DIR [--config DIR ...] [--home PATH] [--apply]
+    scripts/mods-local rollback [--home PATH] [--dry-run] [--force]
+
+The app home is --home, else $HERDR_APP_HOME, else $XDG_CONFIG_HOME/herdr-app, else
+~/.config/herdr-app (the rule of the app). A value of the environment is taken literally, as the
+app takes it: no ~ expansion and no removal of "..". Each command first names the app home (and
+its real path when that differs) and the commit of this checkout. A command that writes with no
+--home also prints "no --home: using <path>". The plans and the stop reports print a path below
+the app home relative to it.
+
+What install manages (nothing else in the app home is touched):
+  mods-local/<mod>/   -> mods/<mod>/   every mod folder; the opt-in mods only with their flag
+  mods-local/_lib/    -> mods/_lib/    the shared modules (mods import ../_lib/x.js)
+  themes-local/*.json -> themes/
+  layouts-local/*.json -> layouts/     only when missing: a layout that exists is never written
+  mods/role-set/      retired: saved in the backup and removed
+Mod folders are copied, never linked (a linked folder finds ../_lib beside its target), without
+test/, *.test.js, .gitignore, gpui-kit.d.ts, jsconfig.json and __pycache__/. A mod folder is
+replaced whole, so a file that the checkout no longer has does not stay. The app writes
+gpui-kit.d.ts and jsconfig.json into a mod folder when it loads the mod: they do not count as a
+change. A mod folder that is a symbolic link is replaced by a real folder; the backup keeps the
+link itself, and nothing is written through it.
+
+The opt-in mods and their flags: browser (--with-browser, needs a servo build), and the panels of
+the right rail todo-panel (--with-todo-panel) and timeline-panel (--with-timeline-panel). Without
+its flag, the plan names an opt-in mod as skipped. A flag of an opt-in mod whose folder this
+checkout does not have prints one line and installs nothing for it. An opt-in mod that an earlier
+install put in stays when its flag is left out, and is not updated then; rollback removes it.
+
+A mod folder that an earlier install put in and that this checkout no longer has is retired only
+while it is as the tool left it; else install leaves it and names it.
+
+Before it changes a target, install copies each folder and file that it replaces or retires to
+.local-mods-backups/<time>-<commit>/ in the app home, and checks the copy. Then it writes its
+intent to .local-mods-installed.json: for each target, the state before the tool, the backup and
+the step, marked as not finished. Directly before each step it checks that the target is as the
+plan saw it; else it stops ("changed since the plan: run the command again") and changes nothing
+more. It writes each folder beside its target (a name that starts with ".", which the app does not
+load) and renames it into place. Each such temporary name is new: when a file has that name, the
+tool takes the next number, and it removes only what its own run made. A run that is killed can
+leave a temporary file or folder (its name holds ".mods-local-"); no later run removes it. After
+each step the record marks it as done. A run that stops after it wrote its intent says for each
+target whether it changed, did not change, or is not known or not finished; a run that stops
+before says "stopped before any change". The next run and rollback settle a step that is not
+finished by the state that they find. When nothing differs, install writes nothing. The record
+keeps the state from before the first install, so rollback after several installs goes back to
+that state. The record names the real path of the app home that made it, and each settings.json
+entry names the app home that wrote it. Each command that reads the record checks it whole first:
+an entry with a path, a backup path or a kind that this tool does not write is refused, by name,
+and nothing changes.
+
+Personal layouts (layouts/*.json) and Claude Code settings change only with layout-plan --apply
+and claude-hook --apply, and go back with rollback. layout-plan also adds a hidden block of each
+installed panel (a folder mods/<panel>/ in the app home) to the right rail of the layout and of
+its hairline twin, for the rail button of flat-tabs. The tool writes only into the app home and
+the config folders named with --config, and a temporary folder of the system for the check of
+--bin. It starts no app and connects to nothing.
+
+Limit: the tool takes no lock. Another run of it, the app, or another program that writes into
+the app home while the tool runs can change a target between its check and its write: close the
+app and run one command at a time.
+
+Exit status: 0 done (diff: nothing to install and nothing found), 1 refused, failed or (diff)
+something to install or found, 2 a bad argument.
+"""
+import argparse
+import difflib
+import errno
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MODS_SRC = ROOT / "mods-local"
+THEMES_SRC = ROOT / "themes-local"
+LAYOUTS_SRC = ROOT / "layouts-local"
+MANIFEST = ".local-mods-installed.json"
+BACKUPS = ".local-mods-backups"
+SHARED = "_lib"
+# The opt-in panels of the right rail: mod -> (the id of its block, its title). The id and the
+# title are those of its entry in RAIL of mods-local/flat-tabs/rail-buttons.js.
+PANELS = {"todo-panel": ("todo-panel", "To-do"), "timeline-panel": ("timeline-panel", "Timeline")}
+# The mods that install puts in only with their flag --with-<mod>.
+OPT_IN = ("browser", *PANELS)
+# The node of the right rail (as the rail buttons of flat-tabs find it), and the size keys of a
+# panel block: those of the other blocks of the rail of layouts-local/ (min: their folded header).
+RAIL_NODE = "right"
+PANEL_SIZE = (("size", {"weight": 1}), ("min", 42))
+RETIRED = ("role-set",)
+SKIP_DIRS = {"test", "__pycache__"}
+SKIP_FILES = {".gitignore", "gpui-kit.d.ts", "jsconfig.json"}
+# The app writes these editor helpers into a mod folder when it loads the mod (src/mods.rs
+# as_shipped); Python writes __pycache__/ beside a module that it imports.
+APP_MADE_TOP = {"gpui-kit.d.ts", "jsconfig.json"}
+APP_MADE_DIRS = {"__pycache__"}
+HOOK_FILE = "mods/chat-pane/claude-session.py"
+HOOK_EVENTS = ("SessionStart", "SessionEnd")
+HAIRLINE_THEME = "obsidian-hairline"
+DIVIDER = {"width": 1, "color": "border"}
+CONTAINERS = ("row", "column", "stack")
+# Names of the folders that the tool puts beside a target while it swaps it.
+NEW_TAG, OLD_TAG, TMP_TAG = ".mods-local-new-", ".mods-local-old-", ".mods-local-tmp-"
+
+
+class Refuse(Exception):
+    """The command cannot go on; nothing more is written."""
+
+
+def say(text=""):
+    print(text, flush=True)
+
+
+# ---------------------------------------------------------------------------------------------
+# The app home, the checkout, and paths
+
+
+def default_home():
+    """The app's rule (src/mods.rs app_dir): a non-empty $HERDR_APP_HOME, else a non-empty
+    $XDG_CONFIG_HOME joined with herdr-app, else ~/.config/herdr-app. A value of the environment
+    is taken literally: no ~ expansion and no removal of "..", as the app does."""
+    env = lambda key: os.environ.get(key) or None
+    if env("HERDR_APP_HOME"):
+        return Path(env("HERDR_APP_HOME"))
+    config = Path(env("XDG_CONFIG_HOME")) if env("XDG_CONFIG_HOME") else Path(os.path.expanduser("~")) / ".config"
+    return config / "herdr-app"
+
+
+def app_home(arg):
+    """The app home as given (made absolute against the current folder, never normalized)."""
+    path = Path(os.path.expanduser(arg)) if arg else default_home()
+    return path if path.is_absolute() else Path.cwd() / path
+
+
+def real_home(home):
+    return os.path.realpath(home)
+
+
+def git(*args):
+    # --no-optional-locks: a status run writes no index refresh, so even a dry run writes nothing to git.
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        result = subprocess.run(["git", "--no-optional-locks", "-C", str(ROOT), *args], capture_output=True,
+                                text=True, timeout=30, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def checkout():
+    """(full commit or "unknown", True when the sources have uncommitted changes)."""
+    commit = git("rev-parse", "HEAD") or "unknown"
+    status = git("status", "--porcelain", "--", "mods-local", "themes-local", "layouts-local")
+    return commit, bool(status)
+
+
+def short(commit):
+    return commit[:12] if commit != "unknown" else "unknown"
+
+
+def header(home, commit, dirty, args=None, writes=False):
+    """Names the app home (and its real path when that differs), the checkout and, for a command
+    that writes with no --home, the home that it uses."""
+    say(f"app home: {home}")
+    real = real_home(home)
+    if real != str(home):
+        say(f"app home, real path: {real}")
+    if writes and args is not None and not args.home:
+        say(f"no --home: using {home}")
+    note = " (with uncommitted changes in mods-local/, themes-local/ or layouts-local/)" if dirty else ""
+    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    branch = f" on {branch}" if branch and branch != "HEAD" else ""
+    say(f"checkout: {short(commit)}{branch}{note}")
+
+
+def stamp():
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def require_home(home):
+    if not home.is_dir():
+        raise Refuse(f"no app home at {home}: start the app once, or name the home with --home")
+    known = [name for name in ("mods", "layouts", "themes", "settings.json", MANIFEST, BACKUPS) if os.path.lexists(home / name)]
+    if not known and any(os.scandir(home)):
+        raise Refuse(f"{home} holds files but no mods/, layouts/, themes/ or settings.json: it does not look like an app home")
+
+
+def real_dir(home, rel, create=False):
+    """The folder home/rel, each part a real folder (no link), made when `create` is set."""
+    path = home
+    for part in Path(rel).parts:
+        path = path / part
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            if not create:
+                return None
+            os.mkdir(path)
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise Refuse(f"{rel_to(home, path)} is a symbolic link: the tool writes only inside the app home")
+        if not stat.S_ISDIR(info.st_mode):
+            raise Refuse(f"{rel_to(home, path)} is no folder")
+    return path
+
+
+def rel_to(home, path):
+    try:
+        return Path(path).relative_to(home).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def is_exec(mode):
+    return bool(mode & stat.S_IXUSR)
+
+
+# ---------------------------------------------------------------------------------------------
+# States: what is at a path, as data that the record keeps and compares
+
+
+def walk_error(error):
+    """os.walk passes a folder that it cannot read here: a refusal, never an empty result."""
+    raise Refuse(f"cannot read the folder {error.filename}: {error.strerror}")
+
+
+def state_of(path, app_made=False):
+    """The state at `path`, never following a link: absent, link, file, dir or other. A dir holds
+    its files, links and empty folders. `app_made` leaves out what the app writes into a mod
+    folder (gpui-kit.d.ts and jsconfig.json at its top) and __pycache__/ folders."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return {"state": "absent"}
+    if stat.S_ISLNK(info.st_mode):
+        return {"state": "link", "target": os.readlink(path)}
+    if stat.S_ISREG(info.st_mode):
+        return {"state": "file", "sha256": sha256_file(path), "exec": is_exec(info.st_mode)}
+    if not stat.S_ISDIR(info.st_mode):
+        return {"state": "other"}
+    files = {}
+    for dirpath, dirnames, filenames in os.walk(path, onerror=walk_error):
+        rel_dir = Path(dirpath).relative_to(path)
+        keep, held = [], 0
+        for name in sorted(dirnames):
+            full = Path(dirpath) / name
+            if app_made and name in APP_MADE_DIRS:
+                continue
+            if full.is_symlink():
+                files[(rel_dir / name).as_posix()] = {"link": os.readlink(full)}
+                held += 1
+            else:
+                keep.append(name)
+        dirnames[:] = keep
+        for name in sorted(filenames):
+            rel = (rel_dir / name).as_posix()
+            if app_made and rel in APP_MADE_TOP:
+                continue
+            held += 1
+            full = Path(dirpath) / name
+            info = os.lstat(full)
+            if stat.S_ISLNK(info.st_mode):
+                files[rel] = {"link": os.readlink(full)}
+            elif stat.S_ISREG(info.st_mode):
+                files[rel] = {"sha256": sha256_file(full), "exec": is_exec(info.st_mode)}
+            else:
+                files[rel] = {"other": True}
+        if not keep and not held and str(rel_dir) != ".":
+            files[rel_dir.as_posix()] = {"dir": True}
+    return {"state": "dir", "files": files}
+
+
+def same_content(a, b):
+    """True when two states hold the same content (the exec bit of a file aside)."""
+    if a.get("state") != b.get("state"):
+        return False
+    if a["state"] == "file":
+        return a["sha256"] == b["sha256"]
+    if a["state"] == "dir":
+        fa, fb = a["files"], b["files"]
+        return fa.keys() == fb.keys() and all(
+            {k: v for k, v in fa[r].items() if k != "exec"} == {k: v for k, v in fb[r].items() if k != "exec"} for r in fa)
+    return a == b
+
+
+def differences(cur, now):
+    """The paths inside a folder whose content differs between two folder states."""
+    if cur.get("state") != "dir" or now.get("state") != "dir":
+        return [""]
+    a, b = cur["files"], now["files"]
+    strip = lambda v: {k: x for k, x in v.items() if k != "exec"}
+    return sorted(r for r in set(a) | set(b) if r not in a or r not in b or strip(a[r]) != strip(b[r]))
+
+
+def describe(state):
+    kind = state.get("state")
+    return {"absent": "nothing", "link": f"a link to {state.get('target')}", "file": "a file",
+            "dir": "a folder", "other": "a special file"}.get(kind, kind)
+
+
+# ---------------------------------------------------------------------------------------------
+# What this checkout installs
+
+
+def source_files(folder):
+    """rel path -> source path of the files of `folder` that install copies."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(folder, onerror=walk_error):
+        base = Path(dirpath)
+        for name in dirnames:
+            if (base / name).is_symlink():
+                raise Refuse(f"the checkout has a linked folder: {rel_to(ROOT, base / name)}")
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for name in sorted(filenames):
+            if name in SKIP_FILES or name.endswith(".test.js"):
+                continue
+            full = base / name
+            if full.is_symlink() or not full.is_file():
+                raise Refuse(f"the checkout has a link or a special file: {rel_to(ROOT, full)}")
+            out[full.relative_to(folder).as_posix()] = full
+    return out
+
+
+def is_mod_folder(folder):
+    return folder.is_dir() and any((folder / f).is_file() for f in ("main.js", "link.js", "mod.json"))
+
+
+def opted_in(args):
+    """The opt-in mods that the flags --with-<mod> of a command name."""
+    return {name for name in OPT_IN if getattr(args, "with_" + name.replace("-", "_"), False)}
+
+
+def wanted(opted):
+    """target rel path -> {kind, source, state} for everything that install manages, and the
+    names of the opt-in mods left out. `opted`: the opt-in mods that the flags name."""
+    out, left_out = {}, []
+    if not MODS_SRC.is_dir():
+        raise Refuse(f"no {rel_to(ROOT, MODS_SRC)}/ in this checkout")
+    for folder in sorted(p for p in MODS_SRC.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        name = folder.name
+        if name == SHARED:
+            kind = "lib"
+        elif name.startswith("_") or not is_mod_folder(folder):
+            continue
+        elif name in OPT_IN and name not in opted:
+            left_out.append(name)
+            continue
+        else:
+            kind = "mod"
+        files = source_files(folder)
+        state = {"state": "dir", "files": {rel: {"sha256": sha256_file(p), "exec": is_exec(os.stat(p).st_mode)}
+                                           for rel, p in files.items()}}
+        out[f"mods/{name}"] = {"kind": kind, "source": folder, "files": files, "state": state}
+    for src, dest, kind in ((THEMES_SRC, "themes", "theme"), (LAYOUTS_SRC, "layouts", "template")):
+        for path in sorted(p for p in src.glob("*.json") if not p.name.startswith(".")) if src.is_dir() else []:
+            if path.is_symlink() or not path.is_file():
+                raise Refuse(f"the checkout has a link or a special file: {rel_to(ROOT, path)}")
+            state = {"state": "file", "sha256": sha256_file(path), "exec": is_exec(os.stat(path).st_mode)}
+            out[f"{dest}/{path.name}"] = {"kind": kind, "source": path, "state": state}
+    return out, left_out
+
+
+# ---------------------------------------------------------------------------------------------
+# The record (.local-mods-installed.json)
+#
+# A run writes its intent first. Before the first change, the record holds, for each target of the
+# run, the state before the tool ("before", with its backup) and a mark "pending" with the state
+# that the step finds ("from") and the state that it makes ("to"). After each step the mark goes.
+# A run that stops removes the marks of the steps that did not change their target. The next run
+# and rollback settle a mark that stays by the state that they find.
+
+FORMAT = 2
+# The kind of a target -> the folder of the app home that holds it.
+KINDS = {"mod": "mods", "lib": "mods", "theme": "themes", "template": "layouts", "layout": "layouts", "twin": "layouts"}
+CREATED = ("mods", "themes", "layouts")
+CLAUDE_KIND = "claude-settings"
+SETTINGS = "settings.json"
+SETTINGS_BACKUP = "settings.json.before-mods-local-"
+STATES = ("absent", "link", "file", "dir", "other")
+
+
+class Changed(Refuse):
+    """A target is not in the state that the plan and the backup saw."""
+
+    def __init__(self, name):
+        super().__init__(f"{name} changed since the plan: run the command again")
+
+
+def bad(where, why):
+    raise Refuse(f"{MANIFEST} has a bad entry, {where}: {why}; nothing changed: fix the record or move it away")
+
+
+def one_part(name):
+    """A name that is one path part: not empty, no "." or "..", no separator, no leading dot."""
+    return (isinstance(name, str) and name not in ("", ".", "..") and not name.startswith(".")
+            and not any(c in name for c in "/\\\0"))
+
+
+def check_state(where, value, optional=False):
+    if value is None and optional:
+        return
+    if not isinstance(value, dict) or value.get("state") not in STATES:
+        bad(where, "a state that this tool does not write")
+    need = {"file": ("sha256", str), "link": ("target", str), "dir": ("files", dict)}.get(value["state"])
+    if need and not isinstance(value.get(need[0]), need[1]):
+        bad(where, f"a {value['state']} state without {need[0]}")
+
+
+def target_backup_ok(path, key):
+    """The backup of target `key` is .local-mods-backups/<run>/<key>."""
+    parts = path.split("/") if isinstance(path, str) else []
+    return len(parts) >= 3 and parts[0] == BACKUPS and one_part(parts[1]) and "/".join(parts[2:]) == key
+
+
+def claude_backup_ok(path, key):
+    """The backup of a settings.json is settings.json.before-mods-local-<...> beside it."""
+    return (isinstance(path, str) and "\0" not in path and os.path.isabs(path) and os.path.normpath(path) == path
+            and os.path.dirname(path) == os.path.dirname(key) and os.path.basename(path).startswith(SETTINGS_BACKUP))
+
+
+def check_entry(where, entry, backup_ok):
+    before = entry.get("before")
+    if not isinstance(before, dict) or before.get("state") not in ("absent", "saved"):
+        bad(where, "no state before the tool")
+    if before["state"] == "saved":
+        if not backup_ok(before.get("backup")):
+            bad(where, f"its backup {before.get('backup')!r} is not a backup path of this target")
+        check_state(where, before.get("was"))
+    saved = entry.get("edits_saved", [])
+    if not isinstance(saved, list) or not all(backup_ok(b) for b in saved):
+        bad(where, "edits_saved holds a path that is no backup path of this target")
+    # No "now": a run that stopped left the entry with no state that the tool made (settle: in neither state).
+    check_state(where, entry.get("now"), optional=True)
+    mark = entry.get("pending")
+    if mark is None:
+        return
+    if not isinstance(mark, dict) or mark.get("op") not in ("write", "rollback"):
+        bad(where, "a pending mark that this tool does not write")
+    check_state(where, mark.get("from"))
+    check_state(where, mark.get("to"))
+    if mark.get("backup") is not None and not backup_ok(mark["backup"]):
+        bad(where, f"its pending backup {mark['backup']!r} is not a backup path of this target")
+
+
+def validate_manifest(data):
+    """Checks the whole record before any use: each target is a direct managed path of its kind,
+    each backup is a backup path of its target, `created` names only the three folders, and each
+    entry outside the app home is the absolute path of a settings.json."""
+    if not isinstance(data, dict) or data.get("format") not in (1, FORMAT) or not isinstance(data.get("targets"), dict):
+        raise Refuse(f"{MANIFEST} is not a record of this tool")
+    for key, kind in (("claude", dict), ("backups", list), ("created", list)):
+        data.setdefault(key, kind())
+        if not isinstance(data[key], kind):
+            bad(key, f"no {kind.__name__}")
+    home = data.get("home")
+    if home is not None and not (isinstance(home, str) and os.path.isabs(home)):
+        bad("home", "no absolute path")
+    for run in data["backups"]:
+        parts = run.split("/") if isinstance(run, str) else []
+        if len(parts) != 2 or parts[0] != BACKUPS or not one_part(parts[1]):
+            bad(f"backups {run!r}", f"no folder of {BACKUPS}/")
+    for rel in data["created"]:
+        if rel not in CREATED:
+            bad(f"created {rel!r}", "only mods, themes and layouts can be there")
+    for key, entry in data["targets"].items():
+        where = f"targets {key!r}"
+        if not isinstance(entry, dict) or entry.get("kind") not in KINDS:
+            bad(where, "a kind that this tool does not write")
+        top, parts = KINDS[entry["kind"]], key.split("/")
+        if (len(parts) != 2 or parts[0] != top or not one_part(parts[1])
+                or (top != "mods" and (not parts[1].endswith(".json") or parts[1] == ".json"))):
+            bad(where, f"no direct path {top}/<name>{'' if top == 'mods' else '.json'} of its kind {entry['kind']}")
+        check_entry(where, entry, lambda b, key=key: target_backup_ok(b, key))
+    for key, entry in data["claude"].items():
+        where = f"claude {key!r}"
+        if not ("\0" not in key and os.path.isabs(key) and os.path.normpath(key) == key and os.path.basename(key) == SETTINGS):
+            bad(where, f"no absolute path of a {SETTINGS}")
+        if not isinstance(entry, dict) or entry.get("kind") != CLAUDE_KIND:
+            bad(where, "a kind that this tool does not write")
+        if data["format"] == 1:
+            entry["home"] = None  # a record of format 1 binds no entry outside the app home (null: not bound)
+        elif "home" not in entry:
+            bad(where, "no app home of its own")
+        if entry["home"] is not None and not (isinstance(entry["home"], str) and os.path.isabs(entry["home"])):
+            bad(where, "its app home is no absolute path")
+        mode = entry.get("before", {}).get("mode") if isinstance(entry.get("before"), dict) else None
+        if mode is not None and not (type(mode) is int and 0 <= mode <= 0o777):
+            bad(where, "a file mode that this tool does not write")
+        check_entry(where, entry, lambda b, key=key: claude_backup_ok(b, key))
+    return data
+
+
+def read_manifest(home):
+    path = home / MANIFEST
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise Refuse(f"{MANIFEST} is no plain file")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise Refuse(f"{MANIFEST} is no valid JSON ({error}): fix it or move it away first")
+    return validate_manifest(data)
+
+
+def new_manifest(commit, dirty, home):
+    return {"format": FORMAT, "tool": "scripts/mods-local", "home": real_home(home), "commit": commit, "dirty": dirty,
+            "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "backups": [], "created": [], "targets": {}, "claude": {}}
+
+
+# Each temporary path that this run made (path -> (tag, target)): the tool removes only these.
+MADE = {}
+NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+
+
+def fresh(target, tag, make):
+    """Makes a new path beside `target` with make(path), which raises FileExistsError when the
+    path exists: a name that exists is never touched, the next number is taken. Notes the path as
+    made by this run; returns (path, what make returned)."""
+    n = 1
+    while True:
+        path = target.parent / f".{target.name}{tag}{os.getpid()}{'' if n == 1 else f'-{n}'}"
+        try:
+            out = make(path)
+        except FileExistsError:
+            n += 1
+            continue
+        MADE[path] = (tag, target)
+        return path, out
+
+
+def unmake(path):
+    """Removes a path that this run made, when it is still there."""
+    if path is not None and MADE.pop(path, None) is not None and os.path.lexists(path):
+        remove_path(path)
+
+
+def fill(fd, data, mode, exact):
+    """Writes `data` to the new file `fd`; `exact` sets its mode with fchmod (the umask plays no part)."""
+    with os.fdopen(fd, "wb") as handle:
+        if exact:
+            os.fchmod(handle.fileno(), mode)
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def write_temp(path, data, mode, exact):
+    """A new temporary file beside `path` that holds `data`, created exclusively."""
+    temp, fd = fresh(path, TMP_TAG, lambda p: os.open(p, NEW_FILE, mode))
+    try:
+        fill(fd, data, mode, exact)
+    except BaseException:
+        unmake(temp)
+        raise
+    return temp
+
+
+def write_atomic(path, data, mode=0o644, exact=False):
+    """Writes `data` (bytes) to `path` through a new temporary file beside it and a rename: a link at
+    `path` is replaced, never written through."""
+    temp = write_temp(path, data, mode, exact)
+    try:
+        os.replace(temp, path)
+    except BaseException:
+        unmake(temp)
+        raise
+    MADE.pop(temp, None)
+
+
+def write_new(path, data, mode=0o644, exact=False):
+    """Writes a new file at `path`; fails (FileExistsError), and leaves what is there, when `path` exists."""
+    temp = write_temp(path, data, mode, exact)
+    try:
+        os.link(temp, path)
+    except FileExistsError:
+        raise
+    except OSError:
+        # A file system without hard links: create the file only when it is not there. A write
+        # that fails after the create removes that file, and the stop report does not call the
+        # step "not changed".
+        fd = os.open(path, NEW_FILE, mode)
+        try:
+            fill(fd, data, mode, exact)
+        except BaseException as error:
+            try:
+                os.unlink(path)
+                say(f"note: the write of {path} failed after the tool made the file; the tool removed it again")
+            except OSError:
+                say(f"note: the write of {path} failed after the tool made the file, and the tool cannot remove it: look at it")
+            error.unfinished = True
+            raise
+    finally:
+        unmake(temp)
+
+
+def write_manifest(home, manifest, commit, dirty):
+    """Writes the record; a record with no entry left goes."""
+    manifest["format"], manifest["commit"], manifest["dirty"] = FORMAT, commit, dirty
+    manifest["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    if not manifest["targets"] and not manifest["claude"] and not any(
+            os.path.isdir(home / rel) for rel in manifest.get("created", [])):
+        if os.path.lexists(home / MANIFEST):
+            os.unlink(home / MANIFEST)
+        return
+    write_atomic(home / MANIFEST, (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def target_path(home, area, key):
+    return Path(key) if area == "claude" else home / key
+
+
+def app_made_kind(entry):
+    return entry.get("kind") in ("mod", "lib")
+
+
+def bound_here(entry, here):
+    """True when an entry outside the app home names this app home (its real path) as the one that made it."""
+    return entry.get("home") == here
+
+
+def restores(home, area, entry):
+    """The state that a rollback of `entry` makes: absent, or its backup (None when that changed)."""
+    before = entry["before"]
+    if before["state"] == "absent":
+        return {"state": "absent"}
+    if area == "claude":
+        return {"state": "file", "sha256": before["was"]["sha256"], "exec": is_exec(before.get("mode", 0o600))}
+    src = home / before["backup"]
+    return state_of(src, app_made=app_made_kind(entry)) if same_content(state_of(src), before["was"]) else None
+
+
+def settle(home, manifest, here):
+    """Settles the pending marks of a run that stopped, by the state found (in memory only): the
+    new state in place makes the step done (a rollback step only when that state is what the entry
+    restores), the old state undoes the mark. Returns (area, key) of each target that is in neither
+    state, and of each entry with no state that the tool made ("now"; a stopped rollback can leave
+    one). Entries outside the home that are not bound to this home stay as they are."""
+    unknown = []
+    for area in ("targets", "claude"):
+        for key, entry in list(manifest[area].items()):
+            mark = entry.get("pending")
+            if area == "claude" and not bound_here(entry, here):
+                continue
+            if mark is not None:
+                cur = state_of(target_path(home, area, key), app_made=app_made_kind(entry))
+                if mark["op"] == "rollback" and mark["to"] != restores(home, area, entry):
+                    unknown.append((area, key))  # a rollback mark that does not lead to the state before
+                    continue
+                if cur == mark["to"] and mark["op"] == "write":
+                    entry["now"] = mark["to"]
+                    del entry["pending"]
+                elif cur == mark["to"]:
+                    del manifest[area][key]  # a rollback step that was done
+                    continue
+                elif cur == mark["from"]:
+                    del entry["pending"]
+                    if mark["op"] == "write" and "now" not in entry:
+                        del manifest[area][key]
+                        continue
+                else:
+                    unknown.append((area, key))
+                    continue
+            if "now" not in entry:
+                unknown.append((area, key))  # a rollback that stopped left it: no state that the tool made
+    return unknown
+
+
+def refuse_unknown(unknown, home):
+    if unknown:
+        names = " ".join(key if area == "claude" else rel_to(home, home / key) for area, key in unknown)
+        raise Refuse(f"a step of an earlier run did not finish and these targets are in neither the old nor the new "
+                     f"state: {names}; look at them, then run rollback (--force saves them first); nothing changed")
+
+
+def intend(manifest, area, key, kind, before, cur, to, backup=None, op="write"):
+    """Puts the intent of one step into the record (in memory): its entry, made with `before` when
+    it is new, and the pending mark. When the tool writes over a version that was edited after its
+    last write, the backup of that version is noted, so that rollback can name it."""
+    entry = manifest[area].get(key)
+    if entry is None:
+        entry = {"kind": kind, "before": before}
+        manifest[area][key] = entry
+    elif op == "write" and backup is not None and "now" in entry and not same_content(cur, entry["now"]):
+        entry.setdefault("edits_saved", []).append(backup)
+    entry["pending"] = {"op": op, "from": cur, "to": to, "backup": backup}
+    return entry
+
+
+def finish(manifest, step, commit):
+    """The record after a step: the mark goes (and the entry, after a step of rollback)."""
+    entry = manifest[step.area].get(step.key)
+    if entry is None or "pending" not in entry:
+        return  # done already: the record write after the step failed
+    if entry["pending"]["op"] == "rollback":
+        del manifest[step.area][step.key]
+        return
+    entry["now"], entry["commit"] = entry["pending"]["to"], commit
+    del entry["pending"]
+
+
+class Step:
+    """One change of a run: its target, the state that it finds and makes, and the act."""
+    __slots__ = ("area", "key", "name", "path", "app_made", "src", "dst", "act")
+
+    def __init__(self, area, key, name, path, app_made, src, dst, act):
+        self.area, self.key, self.name, self.path = area, key, name, path
+        self.app_made, self.src, self.dst, self.act = app_made, src, dst, act
+
+
+def run_steps(home, manifest, steps, what, commit, dirty):
+    """Writes the intent, then each step and its record. Returns the exit status; after a stop,
+    it says for each target what is true and settles the record."""
+    try:
+        write_manifest(home, manifest, commit, dirty)
+    except BaseException as error:
+        say(f"{what} stopped before any change: the record could not be written: {reason(error)}")
+        say("nothing changed")
+        return 130 if isinstance(error, KeyboardInterrupt) else 1
+    done, current = set(), None
+    try:
+        for step in steps:
+            current = step
+            step.act()
+            finish(manifest, step, commit)
+            write_manifest(home, manifest, commit, dirty)
+            done.add(id(step))
+            current = None
+    except BaseException as error:
+        report_stop(home, manifest, steps, done, current, error, what, commit, dirty)
+        return 130 if isinstance(error, KeyboardInterrupt) else 1
+    return 0
+
+
+def reason(error):
+    if isinstance(error, OSError) and error.strerror:
+        return f"{error.strerror}: {error.filename}" if error.filename else error.strerror
+    return str(error) or type(error).__name__
+
+
+def drop_mark(manifest, step):
+    """Takes the mark of a step that did not change its target out of the record (in memory)."""
+    entry = manifest[step.area].get(step.key)
+    if entry is None or "pending" not in entry:
+        return
+    op = entry.pop("pending")["op"]
+    if op == "write" and "now" not in entry:
+        del manifest[step.area][step.key]
+
+
+def report_stop(home, manifest, steps, done, current, error, what, commit, dirty):
+    """Says for each target of a stopped run what is true, and writes the record that says the same:
+    a step that did not change its target loses its mark; a step whose outcome is not known keeps it."""
+    say(f"{what} stopped: {reason(error)}")
+    touched = bool(done)
+    for step in steps:
+        if id(step) in done:
+            say(f"  changed      {step.name}")
+            continue
+        if step is not current:
+            drop_mark(manifest, step)
+            say(f"  not changed  {step.name}")
+            continue
+        if isinstance(error, Changed):
+            drop_mark(manifest, step)
+            say(f"  not changed  {step.name}: it changed since the plan; run the command again")
+            continue
+        if getattr(error, "unfinished", False):
+            touched = True
+            say(f"  not finished {step.name}: its write failed after the file was made (above); the record keeps its step as not finished")
+            continue
+        old = next((p for p, (tag, t) in MADE.items() if tag == OLD_TAG and t == step.path and os.path.lexists(p)), None)
+        try:
+            cur = state_of(step.path, app_made=step.app_made)
+        except (OSError, Refuse):
+            cur = None
+        if cur == step.src and old is None:
+            drop_mark(manifest, step)
+            say(f"  not changed  {step.name}")
+        elif cur == step.dst:
+            touched = True
+            finish(manifest, step, commit)
+            say(f"  changed      {step.name}")
+        else:
+            touched = True
+            look = f" and {rel_to(home, old)}" if old else ""
+            say(f"  not known    {step.name}: look at {rel_to(home, step.path)}{look}; the record keeps its step as not finished")
+    try:
+        write_manifest(home, manifest, commit, dirty)
+    except BaseException as again:
+        say(f"the record could not be updated ({reason(again)}): the next run and rollback settle it by the state that they find")
+        return
+    if not touched:
+        say("nothing changed")
+    elif os.path.lexists(home / MANIFEST):
+        say(f"{MANIFEST} keeps what is not rolled back yet: run rollback again" if what == "rollback"
+            else f"{MANIFEST} records what changed; rollback undoes it")
+
+
+# ---------------------------------------------------------------------------------------------
+# Copies, backups and swaps
+
+
+def copy_state(src, dest):
+    """Copies what is at `src` to `dest` as it is: a link as a link, a folder with its links."""
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dest)
+    elif os.path.isdir(src):
+        shutil.copytree(src, dest, symlinks=True)
+    else:
+        shutil.copy2(src, dest, follow_symlinks=False)
+
+
+def make_backup_dir(home, commit, suffix=""):
+    root = real_dir(home, BACKUPS, create=True)
+    name = f"{stamp()}-{short(commit)}{suffix}"
+    path, n = root / name, 2
+    while os.path.lexists(path):
+        path, n = root / f"{name}-{n}", n + 1
+    os.mkdir(path)
+    return path
+
+
+def back_up(home, backup, rel, plan=None, app_made=False):
+    """Copies home/rel into the backup folder and checks the copy, and that it holds the state
+    that the plan saw (`plan`). Returns its path below home."""
+    dest = backup / rel
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    copy_state(home / rel, dest)
+    if not same_content(state_of(home / rel), state_of(dest)):
+        raise Refuse(f"the backup copy of {rel} differs from the original")
+    if plan is not None and state_of(dest, app_made=app_made) != plan:
+        raise Changed(rel)
+    return rel_to(home, dest)
+
+
+def private_copy(src, base, sha):
+    """Copies the plain file `src` to a new file beside it, named `base` (base-2, base-3 ... when
+    that name exists, so that no file is replaced). The copy is created exclusively with mode 0600
+    or narrower, never wider than the mode of `src`, and its bytes are read back and compared.
+    `sha`: the SHA-256 that the plan saw (else Changed). Returns the path of the copy."""
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        data = handle.read()
+        mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode) & 0o600
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise Changed(str(src))
+    n = 1
+    while True:
+        dest = src.parent / (base if n == 1 else f"{base}-{n}")
+        try:
+            out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+            break
+        except FileExistsError:
+            n += 1
+    try:
+        with os.fdopen(out, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        with open(dest, "rb") as handle:
+            if handle.read() != data:
+                raise Refuse(f"the backup copy {dest} differs from {src}")
+    except BaseException:
+        os.unlink(dest)
+        raise
+    return dest
+
+
+def remove_path(path):
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+    else:
+        shutil.rmtree(path)
+
+
+def stage_dir(target, files):
+    """Writes the files (rel -> source) into a new folder beside `target`; returns its path."""
+    staged = fresh(target, NEW_TAG, os.mkdir)[0]
+    for rel, src in files.items():
+        dest = staged / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+    return staged
+
+
+def stage_copy(target, src):
+    """Copies what is at `src` (a backup) to a new path beside `target`; returns it."""
+    if os.path.islink(src):
+        return fresh(target, NEW_TAG, lambda p: os.symlink(os.readlink(src), p))[0]
+    if os.path.isdir(src):
+        staged = fresh(target, NEW_TAG, os.mkdir)[0]
+        shutil.copytree(src, staged, symlinks=True, dirs_exist_ok=True)
+        return staged
+    staged, fd = fresh(target, NEW_TAG, lambda p: os.open(p, NEW_FILE, 0o600))
+    with os.fdopen(fd, "wb") as out, open(src, "rb") as handle:
+        shutil.copyfileobj(handle, out)
+    shutil.copystat(src, staged)
+    return staged
+
+
+def move_to(src):
+    """A `make` of fresh(): renames `src` to a path that does not exist."""
+    def make(path):
+        if os.path.lexists(path):
+            raise FileExistsError(errno.EEXIST, "File exists", str(path))
+        os.rename(src, path)
+    return make
+
+
+def expect(path, state, name, app_made=False):
+    """Refuses (Changed) when `path` is not in `state`: directly before each write or removal."""
+    if state_of(path, app_made=app_made) != state:
+        raise Changed(name)
+
+
+def place(src, dst):
+    """Moves `src` to `dst`. A file or a link goes by a hard link and an unlink, so that a file that
+    appeared at `dst` is not replaced (FileExistsError); a folder goes by a rename."""
+    if os.path.isdir(src) and not os.path.islink(src):
+        return os.rename(src, dst)
+    try:
+        os.link(src, dst, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except (OSError, NotImplementedError):
+        move_to(src)(dst)  # no hard links here: a rename after a check
+        return
+    os.unlink(src)
+
+
+def put_back(old, target, name):
+    """Puts the copy that swap moved aside back while `target` is absent; else both stay, named."""
+    try:
+        if os.path.lexists(target):
+            raise FileExistsError(errno.EEXIST, "File exists", str(target))
+        place(old, target)
+    except OSError as error:
+        raise Refuse(f"{name} changed while the tool checked it ({reason(error)}): what was there is kept at {old}, "
+                     f"and {target} holds something new: look at both; this step stops")
+    MADE.pop(old, None)
+
+
+def swap(target, staged, src, name, app_made=False):
+    """Puts `staged` at `target` (or removes target when staged is None). What was at target is
+    moved aside first and checked against `src`, the state that the plan saw: when it differs or
+    cannot be read, it goes back and this step stops. It is removed only after the new one is in place."""
+    old = None
+    if os.path.lexists(target):
+        old = fresh(target, OLD_TAG, move_to(target))[0]
+        try:
+            same = state_of(old, app_made=app_made) == src
+        except (OSError, Refuse) as error:
+            put_back(old, target, name)
+            raise Refuse(f"{name} cannot be read to check it ({reason(error)}): it is back in place; this step stops")
+        if not same:
+            put_back(old, target, name)
+            unmake(staged)
+            raise Changed(name)
+    elif src.get("state") != "absent":
+        unmake(staged)
+        raise Changed(name)
+    if staged is not None:
+        try:
+            place(staged, target)
+        except BaseException:
+            if old is not None:
+                put_back(old, target, name)
+            elif os.path.lexists(target):
+                # Something appeared at a target that was absent: the move refused to replace it.
+                unmake(staged)
+                raise Changed(name)
+            raise
+        MADE.pop(staged, None)
+    if old is not None:
+        try:
+            unmake(old)
+        except OSError as error:
+            # The new one is in place and the backup has the old one: only a leftover stays.
+            say(f"note: could not remove the old copy {old.name} beside {target.name} ({error.strerror}); remove it by hand")
+
+
+def clean_staged(home):
+    """Removes the new copies and temporary files that this run made and left: only a path that
+    this run created, and only through folders of the app home that are no link. An old copy
+    stays: it can be the only copy of a target that a stopped swap could not put back."""
+    for path, (tag, _) in list(MADE.items()):
+        if tag == OLD_TAG or not os.path.lexists(path):
+            continue
+        try:
+            plain = real_dir(home, path.parent.relative_to(home).as_posix()) == path.parent
+        except (ValueError, Refuse):
+            plain = False
+        if plain:
+            unmake(path)
+        else:
+            say(f"note: {path} stays: its folder is no plain folder of the app home now")
+
+
+# ---------------------------------------------------------------------------------------------
+# The plan of install
+
+
+def plan_install(home, opted):
+    """The items of install, the opt-in mods left out, the record (settled in memory) and the
+    targets of an earlier stopped run that are in neither state."""
+    want, left_out = wanted(opted)
+    manifest = read_manifest(home)
+    unknown = settle(home, manifest, real_home(home)) if manifest else []
+    items = []
+    for rel, spec in want.items():
+        app_made = spec["kind"] in ("mod", "lib")
+        cur = state_of(home / rel, app_made=app_made)
+        item = {"rel": rel, "spec": spec, "cur": cur, "app_made": app_made}
+        if spec["kind"] == "template":
+            if cur["state"] == "absent":
+                items.append({**item, "action": "add"})
+            elif not same_content(cur, spec["state"]):
+                items.append({**item, "action": "keep"})
+            continue
+        if cur["state"] == "absent":
+            action = "add"
+        elif cur == spec["state"]:
+            continue
+        else:
+            action = "replace"
+        items.append({**item, "action": action})
+    retire = set(f"mods/{name}" for name in RETIRED)
+    # A mod folder that an earlier install put in and that this checkout no longer has: retired
+    # only while it is as the tool left it; else it stays, by name.
+    for rel, entry in (manifest or {}).get("targets", {}).items():
+        if (entry.get("kind") in ("mod", "lib") and rel not in want and "now" in entry
+                and entry["now"].get("state") != "absent" and rel.split("/", 1)[1] not in OPT_IN
+                and rel not in retire and os.path.lexists(home / rel)):
+            cur = state_of(home / rel, app_made=True)
+            if cur == entry["now"]:
+                retire.add(rel)
+            else:
+                items.append({"rel": rel, "action": "leave", "spec": None, "cur": cur, "app_made": True})
+    for rel in sorted(retire):
+        if os.path.lexists(home / rel):
+            items.append({"rel": rel, "action": "retire", "spec": None, "cur": state_of(home / rel, app_made=True),
+                          "app_made": True})
+    return items, left_out, manifest, unknown
+
+
+def file_changes(item):
+    """(added, changed, removed) rel paths inside a mod folder, or None for a single file."""
+    spec, cur = item["spec"], item["cur"]
+    if item["action"] == "retire":
+        files = cur.get("files", {}) if cur["state"] == "dir" else {}
+        return ([], [], sorted(files)) if files else None
+    if spec["state"]["state"] != "dir":
+        return None
+    new = spec["state"]["files"]
+    old = cur.get("files", {}) if cur["state"] == "dir" else {}
+    added = sorted(r for r in new if r not in old)
+    changed = sorted(r for r in new if r in old and old[r] != new[r])
+    removed = sorted(r for r in old if r not in new)
+    return added, changed, removed
+
+
+NOTE = {
+    "retire": " (saved in the backup, then removed)",
+    "leave": " (an earlier install put it in, this checkout no longer has it, and it changed since: install leaves it)",
+    "keep": " (the layout exists and differs from the template: install never writes over a layout)",
+}
+
+
+def print_plan(home, items, left_out, detail, opted=()):
+    # A flag of an opt-in mod that this checkout does not have (yet): one line, and nothing installed for it.
+    for name in sorted(n for n in opted if not is_mod_folder(MODS_SRC / n)):
+        say(f"missing  mods/{name}/ (--with-{name}: this checkout has no {rel_to(ROOT, MODS_SRC)}/{name}/, so nothing is installed for it)")
+    if not items:
+        say("nothing to install: the app home matches this checkout")
+    for item in items:
+        rel, action, cur, spec = item["rel"], item["action"], item["cur"], item["spec"]
+        folder = spec["state"]["state"] == "dir" if spec else cur["state"] == "dir"
+        note = NOTE.get(action, "")
+        if action == "replace" and folder and cur["state"] != "dir":
+            note = f" (now {describe(cur)}; the backup keeps it as it is)"
+        say(f"{action:<8} {rel}{'/' if folder else ''}{note}")
+        changes = file_changes(item) if detail and action not in ("keep", "leave") else None
+        if changes is None:
+            continue
+        for mark, names in zip("+~-", changes):
+            for name in names:
+                say(f"    {mark} {name}")
+    for name in left_out:
+        say(f"skip     mods/{name}/ (opt in with --with-{name})")
+
+
+# ---------------------------------------------------------------------------------------------
+# herdr-app check on a temporary copy (--bin)
+
+
+SCRATCH_UNSET = ("HERDR_APP_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+                 "MESA_SHADER_CACHE_DIR", "MESA_GLSL_CACHE_DIR")
+
+
+def check_with(binary, want):
+    """Runs `<binary> check` on a temporary copy of each mod that install puts in, with _lib
+    beside them. Returns the names that failed."""
+    binary = Path(binary).expanduser()
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        raise Refuse(f"--bin {binary}: no executable file")
+    failed = []
+    scratch = Path(tempfile.mkdtemp(prefix="mods-local-check-"))
+    try:
+        env = {k: v for k, v in os.environ.items() if k not in SCRATCH_UNSET}
+        for name in ("home", "tmp", "app-home"):
+            (scratch / name).mkdir()
+        env.update(HOME=str(scratch / "home"), TMPDIR=str(scratch / "tmp"), HERDR_APP_HOME=str(scratch / "app-home"))
+        mods = scratch / "mods"
+        mods.mkdir()
+        for rel, spec in want.items():
+            if spec["kind"] in ("mod", "lib"):
+                folder = mods / rel.split("/", 1)[1]
+                for sub, src in spec["files"].items():
+                    (folder / sub).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, folder / sub)
+        for rel, spec in sorted(want.items()):
+            if spec["kind"] != "mod":
+                continue
+            folder = mods / rel.split("/", 1)[1]
+            result = subprocess.run([str(binary), "check", str(folder)], cwd=scratch, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            prefix = "check passed: "
+            ok = result.returncode == 0 and any(
+                line.startswith(prefix) and (scratch / line[len(prefix):].strip()).resolve() == folder.resolve()
+                for line in result.stdout.splitlines())
+            say(f"  {'ok  ' if ok else 'FAIL'} {folder.name}")
+            if not ok:
+                failed.append(folder.name)
+                for line in result.stdout.rstrip().splitlines()[-20:]:
+                    say(f"       {line}")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return failed
+
+
+# ---------------------------------------------------------------------------------------------
+# install
+
+
+def install_act(home, item, rel, target):
+    """The act of one install step; each checks the target against the plan directly before it
+    writes."""
+    cur, app_made, spec = item["cur"], item["app_made"], item["spec"]
+
+    def act():
+        real_dir(home, str(Path(rel).parent), create=True)
+        if item["action"] == "retire":
+            swap(target, None, cur, rel, app_made)
+        elif spec["state"]["state"] == "dir":
+            expect(target, cur, rel, app_made)
+            staged = stage_dir(target, spec["files"])
+            if state_of(staged) != spec["state"]:
+                unmake(staged)
+                raise Refuse(f"the copy of {rel} differs from the checkout (did it change during the install?)")
+            swap(target, staged, cur, rel, app_made)
+        else:
+            src = spec["source"]
+            data = src.read_bytes()
+            if hashlib.sha256(data).hexdigest() != spec["state"]["sha256"]:
+                raise Refuse(f"{rel_to(ROOT, src)} changed during the install")
+            mode = stat.S_IMODE(os.stat(src).st_mode)
+            expect(target, cur, rel)
+            if cur["state"] == "absent":
+                try:
+                    write_new(target, data, mode)
+                except FileExistsError:
+                    raise Changed(rel)
+            else:
+                write_atomic(target, data, mode=mode)
+    return act
+
+
+def cmd_install(args):
+    home = app_home(args.home)
+    commit, dirty = checkout()
+    header(home, commit, dirty, args, writes=not args.dry_run)
+    require_home(home)
+    opted = opted_in(args)
+    items, left_out, manifest, unknown = plan_install(home, opted)
+    changes = [item for item in items if item["action"] not in ("keep", "leave")]
+    print_plan(home, items, left_out, detail=False, opted=opted)
+    refuse_unknown(unknown, home)
+    if not args.bin:
+        say("warning: no --bin: these mods need the fork build of local-dev (an older herdr-app does not load mods/_lib/)")
+    if not changes:
+        say("nothing written")
+        return 0
+    for top in ("mods", "themes", "layouts"):
+        real_dir(home, top)  # refuses a link, also in a dry run, before anything is written
+    if args.dry_run:
+        say("dry run: nothing written" + (" (the --bin check runs in a real install only)" if args.bin else ""))
+        return 0
+    if args.bin:
+        say(f"checking the mods with {args.bin} check, on a temporary copy:")
+        failed = check_with(args.bin, wanted(opted)[0])
+        if failed:
+            raise Refuse(f"herdr-app check failed for: {' '.join(failed)}; nothing written")
+    if manifest is None:
+        manifest = new_manifest(commit, dirty, home)
+    replace = [item for item in changes if item["cur"]["state"] != "absent"]
+    backup = None
+    try:
+        # The plan was made before the check of --bin: each target must still be as it saw it.
+        for item in changes:
+            expect(home / item["rel"], item["cur"], item["rel"], item["app_made"])
+        if replace:
+            backup = make_backup_dir(home, commit)
+            for item in replace:
+                item["backup"] = back_up(home, backup, item["rel"], item["cur"], item["app_made"])
+            manifest["backups"].append(rel_to(home, backup))
+            say(f"backup: {rel_to(home, backup)}/ ({len(replace)} saved)")
+    except (OSError, Refuse) as error:
+        say(f"install stopped before any change: {reason(error) if isinstance(error, OSError) else error}")
+        if backup:
+            say(f"{rel_to(home, backup)}/ may hold a part of the backup; nothing else was written")
+        return 1
+    created = manifest["created"]
+    for top in sorted({str(Path(item["rel"]).parent) for item in changes}):
+        if not os.path.lexists(home / top) and top not in created:
+            created.append(top)
+    steps = []
+    for item in changes:
+        rel, target = item["rel"], home / item["rel"]
+        if item["cur"]["state"] == "absent":
+            before = {"state": "absent"}
+        else:
+            before = {"state": "saved", "backup": item["backup"], "was": state_of(home / item["backup"])}
+        if item["action"] == "retire":
+            to, kind = {"state": "absent"}, manifest["targets"].get(rel, {}).get("kind", "mod")
+        else:
+            to, kind = item["spec"]["state"], item["spec"]["kind"]
+        intend(manifest, "targets", rel, kind, before, item["cur"], to, item.get("backup"))
+        steps.append(Step("targets", rel, rel, target, item["app_made"], item["cur"], to, install_act(home, item, rel, target)))
+    status = run_steps(home, manifest, steps, "install", commit, dirty)
+    clean_staged(home)
+    if status:
+        if backup:
+            say(f"the backup of what this install replaces is in {rel_to(home, backup)}/")
+        return status
+    say(f"installed: {len(steps)} changes from {short(commit)}; record: {MANIFEST}")
+    if (home / HOOK_FILE).is_file() and any(item["rel"] == "mods/chat-pane" for item in changes):
+        say("a Claude Code started by hand needs the chat-pane session hook in its settings: see claude-hook")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# Layouts: a small JSON parser that keeps the place of each value, so an edit changes only its
+# own bytes
+
+
+class J:
+    __slots__ = ("kind", "start", "end", "members", "items", "value")
+
+    def __init__(self, kind, start):
+        self.kind, self.start, self.end = kind, start, start
+        self.members, self.items, self.value = [], [], None
+
+    def member(self, key):
+        """The value of `key` (the last one, as JSON parsers read it), or None."""
+        found = [m for m in self.members if m[0] == key] if self.kind == "object" else []
+        return found[-1][2] if found else None
+
+    def member_count(self, key):
+        return sum(1 for m in self.members if m[0] == key)
+
+
+STRING_RE = re.compile(r'"(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*"')
+NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+WS_RE = re.compile(r"[ \t\n\r]*")
+
+
+def parse_json(text):
+    def ws(pos):
+        return WS_RE.match(text, pos).end()
+
+    def value(pos):
+        if pos >= len(text):
+            raise ValueError("unexpected end")
+        c = text[pos]
+        if c == "{":
+            node = J("object", pos)
+            pos = ws(pos + 1)
+            if text.startswith("}", pos):
+                node.end = pos + 1
+                return node
+            while True:
+                m = STRING_RE.match(text, pos)
+                if not m:
+                    raise ValueError(f"a key expected at {pos}")
+                key, key_start = json.loads(m.group(0)), pos
+                pos = ws(m.end())
+                if not text.startswith(":", pos):
+                    raise ValueError(f"':' expected at {pos}")
+                child = value(ws(pos + 1))
+                node.members.append((key, key_start, child))
+                pos = ws(child.end)
+                if text.startswith(",", pos):
+                    pos = ws(pos + 1)
+                elif text.startswith("}", pos):
+                    node.end = pos + 1
+                    return node
+                else:
+                    raise ValueError(f"',' or '}}' expected at {pos}")
+        if c == "[":
+            node = J("array", pos)
+            pos = ws(pos + 1)
+            if text.startswith("]", pos):
+                node.end = pos + 1
+                return node
+            while True:
+                child = value(pos)
+                node.items.append(child)
+                pos = ws(child.end)
+                if text.startswith(",", pos):
+                    pos = ws(pos + 1)
+                elif text.startswith("]", pos):
+                    node.end = pos + 1
+                    return node
+                else:
+                    raise ValueError(f"',' or ']' expected at {pos}")
+        node = J("scalar", pos)
+        for regex in (STRING_RE, NUMBER_RE):
+            m = regex.match(text, pos)
+            if m and m.end() > pos:
+                node.end, node.value = m.end(), json.loads(m.group(0))
+                return node
+        for word, val in (("true", True), ("false", False), ("null", None)):
+            if text.startswith(word, pos):
+                node.end, node.value = pos + len(word), val
+                return node
+        raise ValueError(f"a value expected at {pos}")
+
+    root = value(ws(0))
+    if ws(root.end) != len(text):
+        raise ValueError("text after the JSON value")
+    return root
+
+
+def apply_edits(text, edits):
+    """Applies (start, end, new text) edits that do not overlap."""
+    out, last = [], len(text)
+    for start, end, new in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
+        if end > last:
+            raise ValueError("two edits overlap")
+        out.append(text[end:last])
+        out.append(new)
+        last = start
+    out.append(text[:last])
+    return "".join(reversed(out))
+
+
+def line_indent(text, pos):
+    start = text.rfind("\n", 0, pos) + 1
+    return re.match(r"[ \t]*", text[start:]).group(0)
+
+
+def newline_of(text):
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def style_of(text, node):
+    """(multiline, indent of the children, indent unit, a space inside the brackets) of an
+    object or array, read from the text."""
+    starts = [m[1] for m in node.members] if node.kind == "object" else [i.start for i in node.items]
+    base = line_indent(text, node.start)
+    if starts:
+        between = text[node.start + 1:starts[0]]
+        multiline = "\n" in between
+        inner = between[between.rfind("\n") + 1:] if multiline else ""
+        pad = between.startswith(" ") and not multiline
+    else:
+        return "\n" in text, base + "  ", "  ", False
+    unit = inner[len(base):] if multiline and inner.startswith(base) and len(inner) > len(base) else "  "
+    if not multiline:
+        inner = base + unit
+    return multiline, inner, unit, pad
+
+
+class Raw(str):
+    """JSON text to put in as it is (a value copied from the file)."""
+
+
+def render(value, multiline, indent, unit, pad, nl):
+    """JSON text of `value` for a place whose lines start with `indent`."""
+    if isinstance(value, Raw):
+        return str(value)
+    if isinstance(value, dict) and not multiline:
+        inner = ", ".join(f"{json.dumps(k)}: {render(v, False, indent, unit, pad, nl)}" for k, v in value.items())
+        return f"{{ {inner} }}" if pad else f"{{{inner}}}"
+    if isinstance(value, dict) and any(isinstance(v, Raw) for v in value.values()):
+        lines = [f"{indent}{unit}{json.dumps(k)}: {render(v, True, indent + unit, unit, pad, nl)}" for k, v in value.items()]
+        return "{" + nl + ("," + nl).join(lines) + nl + indent + "}"
+    if not multiline:
+        return json.dumps(value, ensure_ascii=False, separators=(", ", ": "))
+    text = json.dumps(value, ensure_ascii=False, indent=unit)
+    return text.replace("\n", nl + indent)
+
+
+def insert_members(text, obj, pairs, at_start=False):
+    """An edit that puts the members (key, value) into an object, at its end or its start."""
+    nl = newline_of(text)
+    multiline, inner, unit, pad = style_of(text, obj)
+    parts = [f"{json.dumps(k)}: {render(v, multiline, inner, unit, pad, nl)}" for k, v in pairs]
+    if not obj.members:
+        base = line_indent(text, obj.start)
+        if multiline:
+            body = ("," + nl + inner).join(parts)
+            return (obj.start, obj.end, "{" + nl + inner + body + nl + base + "}")
+        return (obj.start, obj.end, "{" + (" " if pad else "") + ", ".join(parts) + (" " if pad else "") + "}")
+    if at_start:
+        if multiline:
+            return (obj.start + 1, obj.start + 1, "".join(nl + inner + p + "," for p in parts))
+        return (obj.members[0][1], obj.members[0][1], "".join(p + ", " for p in parts))
+    end = obj.members[-1][2].end
+    if multiline:
+        return (end, end, "".join("," + nl + inner + p for p in parts))
+    return (end, end, "".join(", " + p for p in parts))
+
+
+def insert_item_first(text, arr, value):
+    nl = newline_of(text)
+    multiline, inner, unit, pad = style_of(text, arr)
+    item = render(value, multiline, inner, unit, pad, nl)
+    if not arr.items:
+        base = line_indent(text, arr.start)
+        if multiline:
+            return (arr.start, arr.end, "[" + nl + inner + item + nl + base + "]")
+        return (arr.start, arr.end, "[" + item + "]")
+    if multiline:
+        return (arr.start + 1, arr.start + 1, nl + inner + item + ",")
+    return (arr.items[0].start, arr.items[0].start, item + ", ")
+
+
+def insert_items_last(text, arr, values):
+    """An edit that puts the values at the end of an array. A value goes on one line when the last
+    item of the array is on one line (with a space inside its braces when that item has one)."""
+    nl = newline_of(text)
+    multiline, inner, unit, pad = style_of(text, arr)
+    if arr.items:
+        last = arr.items[-1]
+        one_line = "\n" not in text[last.start:last.end]
+        pad = last.kind == "object" and text.startswith("{ ", last.start)
+    else:
+        one_line = not multiline
+    items = [render(v, not one_line, inner, unit, pad, nl) for v in values]
+    if not arr.items:
+        base = line_indent(text, arr.start)
+        if multiline:
+            return (arr.start, arr.end, "[" + nl + inner + ("," + nl + inner).join(items) + nl + base + "]")
+        return (arr.start, arr.end, "[" + ", ".join(items) + "]")
+    end = arr.items[-1].end
+    if multiline:
+        return (end, end, "".join("," + nl + inner + item for item in items))
+    return (end, end, "".join(", " + item for item in items))
+
+
+def remove_items(arr, indexes):
+    """Edits that take the items at `indexes` out of an array with their separators."""
+    items, gone = arr.items, sorted(set(indexes))
+    if len(gone) == len(items):
+        return [(arr.start + 1, arr.end - 1, "")]
+    n = len(items)
+    trailing = []
+    for i in reversed(gone):
+        if i == n - 1 - len(trailing):
+            trailing.append(i)
+        else:
+            break
+    edits = [(items[i].start, items[i + 1].start, "") for i in gone if i not in trailing]
+    if trailing:
+        first = min(trailing)
+        edits.append((items[first - 1].end, items[n - 1].end, ""))
+    return edits
+
+
+def remove_member(obj, index):
+    members = obj.members
+    if len(members) == 1:
+        return (obj.start + 1, obj.end - 1, "")
+    if index < len(members) - 1:
+        return (members[index][1], members[index + 1][1], "")
+    return (members[index - 1][2].end, members[index][2].end, "")
+
+
+def layout_nodes(node, parent=None, index=None, floating=False):
+    """Each node of a layout tree: (node, parent array, index, in floating)."""
+    if node.kind != "object":
+        return
+    yield node, parent, index, floating
+    for key in ("children", "floating"):
+        arr = node.member(key)
+        if arr is not None and arr.kind == "array":
+            for i, child in enumerate(arr.items):
+                yield from layout_nodes(child, arr, i, floating or key == "floating")
+
+
+def py_nodes(node):
+    if not isinstance(node, dict):
+        return
+    yield node
+    for key in ("children", "floating"):
+        children = node.get(key)
+        for child in children if isinstance(children, list) else []:
+            yield from py_nodes(child)
+
+
+def mods_of(node):
+    """The mods that a node names: its content, the header of its panes, its header."""
+    out = []
+    content = node.get("content") if isinstance(node.get("content"), dict) else {}
+    pane = content.get("pane") if isinstance(content.get("pane"), dict) else {}
+    pheader = pane.get("header") if isinstance(pane.get("header"), dict) else {}
+    nheader = node.get("header") if isinstance(node.get("header"), dict) else {}
+    for holder in (content, pheader.get("content"), nheader.get("content")):
+        if isinstance(holder, dict) and isinstance(holder.get("mod"), str):
+            out.append(holder["mod"])
+    return out
+
+
+def j_get(node, *keys):
+    for key in keys:
+        if node is None or node.kind != "object":
+            return None
+        node = node.member(key)
+    return node
+
+
+def block_mod(node):
+    mod = j_get(node, "content", "mod")
+    typ = j_get(node, "type")
+    if mod is None or mod.kind != "scalar" or typ is None or typ.value != "block":
+        return None
+    return mod.value
+
+
+def runner_first(root, mod):
+    """The first block of `mod` in the order that spaces-status reads the tree (children only)."""
+    def walk(node):
+        if node.kind != "object":
+            return None
+        if block_mod(node) == mod:
+            return node
+        arr = node.member("children")
+        for child in arr.items if arr is not None and arr.kind == "array" else []:
+            found = walk(child)
+            if found is not None:
+                return found
+        return None
+    return walk(root)
+
+
+def mod_of(content):
+    """The value of content.mod when it is a string, else None."""
+    mod = j_get(content, "mod")
+    return mod.value if mod is not None and mod.kind == "scalar" and isinstance(mod.value, str) else None
+
+
+def migrate(text):
+    """The layout text without its role-set blocks, with their helper moved to spaces-status.
+    Returns (new text, notes, (helper, id of the spaces-status block) when a helper moves). It
+    refuses what it cannot change safely, with what to edit by hand."""
+    root = parse_json(text)
+    if root.kind != "object":
+        raise Refuse("the layout is no JSON object")
+    notes, edits, by_array, blocks = [], [], {}, []
+    for node, parent, index, floating in layout_nodes(root):
+        ident = j_get(node, "id")
+        name = json.dumps(ident.value) if ident is not None and ident.kind == "scalar" else "(no id)"
+        for holder in (j_get(node, "content", "pane", "header", "content", "mod"), j_get(node, "header", "content", "mod")):
+            if holder is not None and holder.kind == "scalar" and holder.value in RETIRED:
+                raise Refuse(f"a header of the node {name} names role-set: take it out by hand, then run layout-plan again")
+        contents = [m[2] for m in node.members if m[0] == "content"]
+        mods = [mod_of(c) for c in contents]
+        if not any(m in RETIRED or m == "spaces-status" for m in mods):
+            continue
+        if len(contents) > 1:
+            raise Refuse(f"the block {name} has the key content twice: keep one by hand, then run layout-plan again")
+        content = contents[0]
+        for key in ("mod", "props"):
+            if content.member_count(key) > 1:
+                raise Refuse(f"the block {name} has the key content.{key} twice: keep one by hand, then run layout-plan again")
+        props = content.member("props")
+        if props is not None and props.kind == "object" and props.member_count("helper") > 1:
+            raise Refuse(f"the block {name} has the key content.props.helper twice: keep one by hand, then run layout-plan again")
+        if mods[0] not in RETIRED:
+            continue
+        if floating:
+            raise Refuse(f"the floating block {name} names role-set: remove it from \"floating\" by hand (and move its "
+                         "props.helper to the spaces-status block), then run layout-plan again")
+        typ = j_get(node, "type")
+        if parent is None or typ is None or typ.kind != "scalar" or typ.value != "block" or node.member_count("type") > 1:
+            raise Refuse(f"the node {name} names role-set but is no plain block of a children list: edit it by hand")
+        blocks.append(node)
+        by_array.setdefault(id(parent), (parent, []))[1].append(index)
+        notes.append(f"removes the block {name} of the retired mod role-set")
+        if props is not None and props.kind == "object":
+            for key, _, _ in props.members:
+                if key != "helper":
+                    notes.append(f"its props.{key} goes with it: spaces-status does not read it")
+        for key, _, _ in node.members:
+            if key not in ("id", "type", "content", "size", "hidden", "min", "max", "title"):
+                notes.append(f"its key {key!r} goes with it")
+    values = []
+    for node in blocks:
+        helper = j_get(node, "content", "props", "helper")
+        value = json.dumps(helper.value) if helper is not None and helper.kind == "scalar" else (
+            None if helper is None else text[helper.start:helper.end])
+        if value not in values:
+            values.append(value)
+    if len(values) > 1:
+        shown = ", ".join("no helper" if v is None else v for v in values)
+        raise Refuse(f"the role-set blocks have different props.helper values ({shown}): keep the one that you use "
+                     "in the spaces-status block and remove the others by hand, then run layout-plan again")
+    for parent, indexes in by_array.values():
+        edits.extend(remove_items(parent, indexes))
+    source = runner_first(root, "role-set")
+    helper = j_get(source, "content", "props", "helper") if source is not None else None
+    moved = None
+    if helper is not None and not (helper.kind == "scalar" and isinstance(helper.value, str) and helper.value.strip()):
+        notes.append("the role-set block has a helper that is no command text: it is not moved")
+        helper = None
+    if helper is not None:
+        target = runner_first(root, "spaces-status")
+        if target is None:
+            notes.append(f"no spaces-status block: the helper {helper.value!r} of role-set is not moved anywhere")
+        else:
+            content = j_get(target, "content")
+            props = content.member("props")
+            raw = Raw(text[helper.start:helper.end])
+            if props is not None and props.kind != "object":
+                raise Refuse("props of the spaces-status block is no object: fix it by hand")
+            if props is not None and props.member("helper") is not None:
+                have = props.member("helper")
+                if have.value != helper.value:
+                    notes.append(f"spaces-status keeps its own helper; the helper {helper.value!r} of role-set goes")
+            else:
+                notes.append(f"moves props.helper {helper.value!r} of role-set to the spaces-status block")
+                ident = j_get(target, "id")
+                moved = (helper.value, ident.value if ident is not None and ident.kind == "scalar" else None)
+                if props is None:
+                    edits.append(insert_members(text, content, [("props", {"helper": raw})]))
+                else:
+                    edits.append(insert_members(text, props, [("helper", raw)]))
+    new = apply_edits(text, edits)
+    expected = json.loads(text)
+    _migrate_py(expected)
+    if json.loads(new) != expected:
+        raise Refuse("the edit of the layout does not give the planned JSON (a bug of the tool): nothing written")
+    return new, notes, moved
+
+
+def _migrate_py(root):
+    """The same change on parsed JSON, to check the text edit."""
+    def first(node, mod):
+        if not isinstance(node, dict):
+            return None
+        content = node.get("content")
+        if node.get("type") == "block" and isinstance(content, dict) and content.get("mod") == mod:
+            return node
+        children = node.get("children")
+        for child in children if isinstance(children, list) else []:
+            found = first(child, mod)
+            if found is not None:
+                return found
+        return None
+    source = first(root, "role-set")
+    helper = None
+    if source is not None:
+        props = source["content"].get("props")
+        value = props.get("helper") if isinstance(props, dict) else None
+        helper = value if isinstance(value, str) and value.strip() else None
+    target = first(root, "spaces-status")
+    for node in list(py_nodes(root)):
+        for key in ("children", "floating"):
+            if isinstance(node.get(key), list):
+                node[key] = [c for c in node[key] if not (isinstance(c, dict) and c.get("type") == "block"
+                             and isinstance(c.get("content"), dict) and c["content"].get("mod") in RETIRED)]
+    if helper is not None and target is not None:
+        props = target["content"].setdefault("props", {})
+        props.setdefault("helper", helper)
+
+
+def installed_panels(home):
+    """The opt-in panels of the right rail that the app home has: a mod folder mods/<panel>/."""
+    return [name for name in PANELS if is_mod_folder(home / "mods" / name)]
+
+
+def child_paths(node, path=()):
+    """Each node from `node` down through "children" (not "floating"), with its path of indexes."""
+    if node.kind != "object":
+        return
+    yield node, path
+    arr = node.member("children")
+    for i, child in enumerate(arr.items if arr is not None and arr.kind == "array" else []):
+        yield from child_paths(child, path + (i,))
+
+
+def node_name(node):
+    ident = j_get(node, "id")
+    return json.dumps(ident.value) if ident is not None and ident.kind == "scalar" else "(no id)"
+
+
+def panel_block(mod):
+    ident, title = PANELS[mod]
+    return {"id": ident, "type": "block", "hidden": True, "content": {"mod": mod}, **dict(PANEL_SIZE), "title": title}
+
+
+def add_panels(text, panels):
+    """The layout text with a hidden block of each panel of `panels` that the layout does not show
+    yet, at the end of the blocks of its right rail: the first row, column or stack at or below the
+    node "right" (the first one through "children", as the rail buttons of flat-tabs find it) that
+    holds a block. Returns (new text, notes). A layout with no such place stays as it is, with a
+    note."""
+    if not panels:
+        return text, []
+    root = parse_json(text)
+    if root.kind != "object":
+        raise Refuse("the layout is no JSON object")
+    notes, todo = [], []
+    every = [node for node, _, _, _ in layout_nodes(root)]
+    for mod in panels:
+        ident = PANELS[mod][0]
+        have = next((node for node in every if mod_of(j_get(node, "content")) == mod), None)
+        if have is not None:
+            notes.append(f"the panel {mod} has a block already ({node_name(have)}): no second block")
+        elif any(node_name(node) == json.dumps(ident) for node in every):
+            notes.append(f"a node with the id {json.dumps(ident)} is there and shows no {mod}: the block of {mod} is not "
+                         "added; add it by hand with another id")
+        else:
+            todo.append(mod)
+    if not todo:
+        return text, notes
+    names = ", ".join(todo)
+    right = next(((node, path) for node, path in child_paths(root) if node_name(node) == json.dumps(RAIL_NODE)), None)
+    if right is None:
+        return text, notes + [f'no node "{RAIL_NODE}" (the right rail): the layout stays without the block of {names}']
+    place = None
+    for node, path in child_paths(*right):
+        typ, arr = j_get(node, "type"), node.member("children")
+        if (typ is not None and typ.value in CONTAINERS and arr is not None and arr.kind == "array"
+                and any(j_get(item, "type") is not None and j_get(item, "type").value == "block" for item in arr.items)):
+            place = (node, arr, path)
+            break
+    if place is None:
+        return text, notes + [f'the node "{RAIL_NODE}" holds no block: the layout stays without the block of {names}; '
+                              "add it by hand"]
+    node, arr, path = place
+    blocks = [panel_block(mod) for mod in todo]
+    where = f'the node "{RAIL_NODE}"' if node is right[0] else f'{node_name(node)} in the node "{RAIL_NODE}"'
+    for mod in todo:
+        notes.append(f"adds the hidden block {json.dumps(PANELS[mod][0])} of the installed panel {mod} after the blocks of {where}")
+    new = apply_edits(text, [insert_items_last(text, arr, blocks)])
+    expected = json.loads(text)
+    holder = expected
+    for i in path:
+        holder = holder["children"][i]
+    holder["children"].extend(blocks)
+    if json.loads(new) != expected:
+        raise Refuse("the edit of the layout does not give the planned JSON (a bug of the tool): nothing written")
+    return new, notes
+
+
+def zeroish(node):
+    if node.kind == "scalar":
+        return node.value == 0
+    if node.kind == "array":
+        return all(i.kind == "scalar" and i.value == 0 for i in node.items)
+    return False
+
+
+def hairline(text):
+    """The text of the hairline twin of a layout. Returns (text, a list of what it sets)."""
+    root = parse_json(text)
+    edits, ends, did = [], {}, []
+    theme = root.member("theme")
+    if theme is None:
+        ends.setdefault(id(root), (root, []))[1].append(("theme", HAIRLINE_THEME))
+        did.append(f'theme "{HAIRLINE_THEME}" (added)')
+    elif theme.value != HAIRLINE_THEME:
+        edits.append((theme.start, theme.end, json.dumps(HAIRLINE_THEME)))
+        did.append(f'theme {json.dumps(theme.value)} -> "{HAIRLINE_THEME}"')
+    for node, _, _, _ in layout_nodes(root):
+        typ = node.member("type")
+        typ = typ.value if typ is not None and typ.kind == "scalar" else None
+        ident = node.member("id")
+        name = ident.value if ident is not None and ident.kind == "scalar" else "?"
+        gap_was = node.member("gap")
+        for key in ("gap", "padding", "radius"):
+            if node.member_count(key) > 1:
+                raise Refuse(f"node {name!r} has the key {key} twice: fix it by hand")
+            value = node.member(key)
+            if value is not None and not zeroish(value):
+                edits.append((value.start, value.end, "0"))
+                did.append(f"{name}: {key} {text[value.start:value.end]} -> 0")
+        if typ in CONTAINERS and node.member("border") is not None:
+            index = max(i for i, m in enumerate(node.members) if m[0] == "border")
+            edits.append(remove_member(node, index))
+            did.append(f"{name}: border removed (the dividers draw the lines)")
+        if typ == "row" and gap_was is not None and not zeroish(gap_was):
+            divider = node.member("divider")
+            if divider is None:
+                ends.setdefault(id(node), (node, []))[1].append(("divider", DIVIDER))
+                did.append(f"{name}: divider 1 px in the place of its gap")
+            else:
+                did.append(f"{name}: keeps its own divider {text[divider.start:divider.end]} (its gap goes)")
+        pane = j_get(node, "content", "pane")
+        if pane is not None and pane.kind == "object":
+            for key in ("gap", "radius"):
+                value = pane.member(key)
+                if value is not None and not zeroish(value):
+                    edits.append((value.start, value.end, "0"))
+                    did.append(f"{name}: pane.{key} {text[value.start:value.end]} -> 0")
+    for node, pairs in ends.values():
+        edits.append(insert_members(text, node, pairs))
+    new = apply_edits(text, edits)
+    if _strip_look(json.loads(new)) != _strip_look(json.loads(text)) or not _is_hairline(json.loads(new)):
+        raise Refuse("the hairline edit does not give the planned JSON (a bug of the tool): nothing written")
+    return new, did
+
+
+def _strip_look(root):
+    """The layout without the keys that the hairline twin sets, to compare the two."""
+    root = json.loads(json.dumps(root))
+    root.pop("theme", None)
+    for node in py_nodes(root):
+        for key in ("gap", "padding", "radius", "divider"):
+            node.pop(key, None)
+        if node.get("type") in CONTAINERS:
+            node.pop("border", None)
+        pane = node.get("content", {}).get("pane") if isinstance(node.get("content"), dict) else None
+        if isinstance(pane, dict):
+            pane.pop("gap", None)
+            pane.pop("radius", None)
+    return root
+
+
+def _is_hairline(root):
+    zero = lambda v: v is None or v == 0 or (isinstance(v, list) and all(x == 0 for x in v))
+    for node in py_nodes(root):
+        pane = node.get("content", {}).get("pane") if isinstance(node.get("content"), dict) else None
+        if not all(zero(node.get(k)) for k in ("gap", "padding", "radius")):
+            return False
+        if isinstance(pane, dict) and not (zero(pane.get("gap")) and zero(pane.get("radius"))):
+            return False
+    return root.get("theme") == HAIRLINE_THEME
+
+
+def plan_layout(text, panels=()):
+    """The plan of layout-plan for one layout, in memory: (new text, notes, moved helper, twin
+    text, what the twin sets). `panels`: the installed opt-in panels. Refuses (Refuse,
+    ValueError) what layout-plan refuses."""
+    new, notes, moved = migrate(text)
+    new, added = add_panels(new, panels)
+    twin_text, did = hairline(new)
+    return new, notes + added, moved, twin_text, did
+
+
+def plan_twin(text, panels=()):
+    """The plan for a hairline twin that exists: the same edits as for its layout (the role-set
+    block goes, the blocks of the panels come), and no change of its look. (new text, notes)."""
+    new, notes, _ = migrate(text)
+    new, added = add_panels(new, panels)
+    return new, notes + added
+
+
+def unified(old, new, old_name, new_name, context=3):
+    lines = []
+    for line in difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                     old_name, new_name, n=context):
+        if line.endswith("\n"):
+            lines.append(line[:-1].rstrip("\r"))
+        else:
+            lines.append(line)
+            lines.append("\\ No newline at end of file")
+    return lines
+
+
+def layout_name(name):
+    name = name[:-5] if name.endswith(".json") else name
+    if not name or "/" in name or "\\" in name or name.startswith(".") or name in ("..",):
+        raise Refuse(f"{name!r} is no layout name: give the name of a file in layouts/ without .json")
+    return name
+
+
+def read_text(path, what):
+    try:
+        data = path.read_bytes()
+    except OSError as error:
+        raise Refuse(f"cannot read {what}: {error.strerror}")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refuse(f"{what} is no UTF-8 text")
+
+
+def sha_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def cmd_layout_plan(args):
+    home = app_home(args.home)
+    commit, dirty = checkout()
+    header(home, commit, dirty, args, writes=args.apply)
+    require_home(home)
+    name = layout_name(args.name)
+    rel, twin_rel = f"layouts/{name}.json", f"layouts/{name}-hairline.json"
+    path, twin = home / rel, home / twin_rel
+    if path.is_symlink() or not path.is_file():
+        raise Refuse(f"no layout {rel}" if not os.path.lexists(path) else f"{rel} is no plain file")
+    text = read_text(path, rel)
+    plan = state_of(path)
+    if plan.get("sha256") != sha_text(text):
+        raise Changed(rel)
+    panels = installed_panels(home)
+    try:
+        new, notes, _, made, did = plan_layout(text, panels)
+    except ValueError as error:
+        raise Refuse(f"{rel} is no JSON that the tool can edit: {error}")
+    # The twin: a new file (made), none (it would be byte for byte the new layout), or the file that
+    # is there with the same edits as the layout (edit, or same when they change nothing in it).
+    twin_plan, twin_old, twin_new, twin_notes = state_of(twin), None, None, []
+    if twin_plan["state"] == "file":
+        twin_old = read_text(twin, twin_rel)
+        if twin_plan["sha256"] != sha_text(twin_old):
+            raise Changed(twin_rel)
+        try:
+            twin_new, twin_notes = plan_twin(twin_old, panels)
+        except ValueError as error:
+            raise Refuse(f"{twin_rel} is no JSON that the tool can edit: {error}")
+        except Refuse as error:
+            raise Refuse(f"{twin_rel}: {error}")
+        twin_mode = "edit" if twin_new != twin_old else "same"
+    elif twin_plan["state"] != "absent":
+        raise Refuse(f"{twin_rel} is no plain file: move it away or edit both layouts by hand")
+    else:
+        twin_mode = "new" if made != new else "none"
+    say(f"layout plan for {rel}" + ("" if args.apply else " (nothing is written without --apply)"))
+    say("")
+    say(f"1. {rel}:" + ("" if new != text else " no change"))
+    for note in notes:
+        say(f"   - {note}")
+    for line in unified(text, new, f"a/{rel}", f"b/{rel}"):
+        say(line)
+    say("")
+    if twin_mode == "new":
+        say(f"2. {twin_rel} (a new file): the new {rel} with the look of layouts-local/tenant-hairline.json.")
+        say(f"   The new file is byte for byte the new {rel}, apart from these changes:")
+        for item in did:
+            say(f"   - {item}")
+        for line in unified(new, made, f"a/{rel} (after step 1)", f"b/{twin_rel} (new file)"):
+            say(line)
+    elif twin_mode == "none":
+        say(f"2. {twin_rel}: no new file: the new {rel} has the hairline look already, so its twin would be the same bytes")
+    else:
+        say(f"2. {twin_rel} (it exists): the same edits as in {rel}; every other byte stays."
+            + ("" if twin_mode == "edit" else " No change."))
+        for note in twin_notes:
+            say(f"   - {note}")
+        for line in unified(twin_old, twin_new, f"a/{twin_rel}", f"b/{twin_rel}"):
+            say(line)
+    if not args.apply:
+        return 0
+    if new == text and twin_mode in ("none", "same"):
+        say("")
+        say("nothing to write")
+        return 0
+    real_dir(home, "layouts")
+    manifest = read_manifest(home)
+    refuse_unknown(settle(home, manifest, real_home(home)) if manifest else [], home)
+    manifest = manifest or new_manifest(commit, dirty, home)
+    absent = {"state": "absent"}
+    replace = ([(rel, plan)] if new != text else []) + ([(twin_rel, twin_plan)] if twin_mode == "edit" else [])
+    saved = {}
+    if replace:
+        try:
+            backup = make_backup_dir(home, commit)
+            for key, state in replace:
+                saved[key] = back_up(home, backup, key, state)
+        except (OSError, Refuse) as error:
+            say(f"layout-plan stopped before any change: {reason(error) if isinstance(error, OSError) else error}")
+            return 1
+        manifest["backups"].append(rel_to(home, backup))
+        for key, _ in replace:
+            say(f"backup: {saved[key]}")
+    steps = []
+    mode = stat.S_IMODE(os.lstat(path).st_mode)
+    if new != text:
+        before = {"state": "saved", "backup": saved[rel], "was": state_of(home / saved[rel])}
+        to = {"state": "file", "sha256": sha_text(new), "exec": is_exec(mode)}
+        intend(manifest, "targets", rel, "layout", before, plan, to, saved[rel])
+
+        def write_layout():
+            # The twin is written next: it must still be as the plan saw it before the layout changes.
+            expect(twin, twin_plan, twin_rel)
+            expect(path, plan, rel)
+            write_atomic(path, new.encode("utf-8"), mode=mode)
+        steps.append(Step("targets", rel, rel, path, False, plan, to, write_layout))
+    if twin_mode == "new":
+        twin_to = {"state": "file", "sha256": sha_text(made), "exec": is_exec(mode)}
+        intend(manifest, "targets", twin_rel, "twin", absent, absent, twin_to)
+
+        def write_twin():
+            try:
+                write_new(twin, made.encode("utf-8"), mode=mode)
+            except FileExistsError:
+                raise Changed(twin_rel)
+        steps.append(Step("targets", twin_rel, twin_rel, twin, False, absent, twin_to, write_twin))
+    elif twin_mode == "edit":
+        twin_bits = stat.S_IMODE(os.lstat(twin).st_mode)
+        before = {"state": "saved", "backup": saved[twin_rel], "was": state_of(home / saved[twin_rel])}
+        twin_to = {"state": "file", "sha256": sha_text(twin_new), "exec": is_exec(twin_bits)}
+        intend(manifest, "targets", twin_rel, "layout", before, twin_plan, twin_to, saved[twin_rel])
+
+        def edit_twin():
+            expect(twin, twin_plan, twin_rel)
+            write_atomic(twin, twin_new.encode("utf-8"), mode=twin_bits)
+        steps.append(Step("targets", twin_rel, twin_rel, twin, False, twin_plan, twin_to, edit_twin))
+    status = run_steps(home, manifest, steps, "layout-plan --apply", commit, dirty)
+    if status:
+        return status
+    for step in steps:
+        say(f"written: {step.name}")
+    say(f"record: {MANIFEST}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# diff: the files that install changes, and an audit of the personal layouts
+
+
+def local_copies():
+    """shipped mod name -> local mod that copies it (mod.json cloned_from.name)."""
+    out = {}
+    for meta in sorted(MODS_SRC.glob("*/mod.json")):
+        try:
+            data = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        cloned = data.get("cloned_from") if isinstance(data, dict) else None
+        if isinstance(cloned, dict) and isinstance(cloned.get("name"), str):
+            out[cloned["name"]] = meta.parent.name
+    return out
+
+
+def audit_layout(text, copies, twin=None, panels=()):
+    """What the audit finds in one layout. It says what layout-plan does with this layout: the
+    whole plan runs (in memory), so a layout that the plan refuses is named as such. `twin`:
+    (name, text or None when it is no plain UTF-8 file) of its hairline twin when that exists:
+    layout-plan edits it too. `panels`: the installed opt-in panels."""
+    try:
+        root = json.loads(text)
+    except ValueError as error:
+        return [f"is no valid JSON: {error}"]
+    refusal, moved = None, None
+    try:
+        moved = plan_layout(text, panels)[2]
+    except Refuse as error:
+        refusal = str(error)
+    except ValueError as error:
+        refusal = f"the tool cannot edit this JSON: {error}"
+    if refusal is None and twin is not None:
+        name, twin_text = twin
+        try:
+            if twin_text is None:
+                raise Refuse("no plain UTF-8 file")
+            plan_twin(twin_text, panels)
+        except Refuse as error:
+            refusal = f"its twin {name}: {error}"
+        except ValueError as error:
+            refusal = f"its twin {name}: the tool cannot edit this JSON: {error}"
+        if refusal is not None:
+            moved = None
+    found = []
+    for node in py_nodes(root):
+        ident = json.dumps(node.get("id")) if "id" in node else "(no id)"
+        for mod in mods_of(node):
+            if mod in RETIRED:
+                found.append(f"block {ident} names the retired mod {mod}: "
+                             + ("layout-plan removes it" if refusal is None else "edit it by hand (layout-plan refuses this layout, below)"))
+            elif mod in copies:
+                found.append(f"block {ident} names the shipped mod {mod}; this checkout has its local copy {copies[mod]}")
+    if refusal is not None:
+        found.append(f"layout-plan refuses this layout: {refusal}")
+    for node in py_nodes(root):
+        content = node.get("content") if isinstance(node.get("content"), dict) else {}
+        if node.get("type") == "block" and content.get("mod") == "spaces-status":
+            props = content.get("props") if isinstance(content.get("props"), dict) else {}
+            if "helper" not in props:
+                ident = json.dumps(node.get("id")) if "id" in node else "(no id)"
+                how = (f"layout-plan moves the helper {moved[0]!r} of role-set here" if moved and moved[1] == node.get("id")
+                       else "it uses the default helper herdr-role-set")
+                found.append(f"block {ident} (spaces-status) has no props.helper: {how}")
+                if moved and moved[1] == node.get("id"):
+                    moved = None  # the plan moves the helper to the first such block only
+    return found
+
+
+def cmd_diff(args):
+    home = app_home(args.home)
+    commit, dirty = checkout()
+    header(home, commit, dirty)
+    require_home(home)
+    opted = opted_in(args)
+    items, left_out, _, unknown = plan_install(home, opted)
+    say("")
+    say("install would (+ add, ~ change, - remove; the app's gpui-kit.d.ts and jsconfig.json are not listed):")
+    print_plan(home, items, left_out, detail=True, opted=opted)
+    for area, key in unknown:
+        say(f"not known {key}: a step of an earlier run did not finish, and it is in neither the old nor the new state")
+    templates = {}
+    for path in sorted(LAYOUTS_SRC.glob("*.json")) if LAYOUTS_SRC.is_dir() else []:
+        templates[path.read_bytes()] = path.name
+    copies = local_copies()
+    panels = installed_panels(home)
+    findings = len(unknown) + sum(1 for item in items if item["action"] == "leave")
+    say("")
+    say("personal layouts (only those with a finding are named):")
+    layouts = home / "layouts"
+    paths = sorted(p for p in layouts.glob("*.json") if not p.name.startswith(".")) if layouts.is_dir() else []
+    audited = clean = 0
+    for path in paths:
+        rel = rel_to(home, path)
+        if path.is_symlink() or not path.is_file():
+            say(f"  {rel}: no plain file, not read")
+            continue
+        data = path.read_bytes()
+        if data in templates:
+            continue  # a template of this checkout, unchanged
+        audited += 1
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            say(f"  {rel}: no UTF-8 text")
+            findings += 1
+            continue
+        twin_path, twin = path.with_name(f"{path.stem}-hairline.json"), None
+        if os.path.lexists(twin_path):
+            twin_text = None
+            if twin_path.is_file() and not twin_path.is_symlink():
+                try:
+                    twin_text = twin_path.read_bytes().decode("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    pass
+            twin = (rel_to(home, twin_path), twin_text)
+        found = audit_layout(text, copies, twin, panels)
+        if not found:
+            clean += 1
+            continue
+        say(f"  {rel}:")
+        for line in found:
+            say(f"    - {line}")
+        findings += len(found)
+    if clean:
+        say(f"  {clean} other layout{'' if clean == 1 else 's'}: nothing found")
+    if not audited:
+        say("  none")
+    changes = [item for item in items if item["action"] not in ("keep", "leave")]
+    return 1 if changes or findings else 0
+
+
+# ---------------------------------------------------------------------------------------------
+# claude-hook: the chat-pane session hook in the settings of named Claude Code config folders
+
+
+def hook_command(home):
+    path = str(home / HOOK_FILE)
+    return "python3 -I '" + path.replace("'", "'\\''") + "'"
+
+
+def has_hook(arr, command):
+    for group in arr.items:
+        hooks = group.member("hooks") if group.kind == "object" else None
+        for hook in hooks.items if hooks is not None and hooks.kind == "array" else []:
+            cmd = hook.member("command") if hook.kind == "object" else None
+            if cmd is not None and cmd.kind == "scalar" and cmd.value == command:
+                return True
+    return False
+
+
+def hook_plan(text, command):
+    """The settings text with the hook added (or the same text), and the events it adds to."""
+    try:
+        value = json.loads(text)
+        root = parse_json(text)
+    except ValueError as error:
+        raise Refuse(f"no valid JSON ({error}): nothing changed")
+    if not isinstance(value, dict) or root.kind != "object":
+        raise Refuse("no JSON object: nothing changed")
+    entry = {"hooks": [{"type": "command", "command": command}]}
+    edits, added = [], []
+    if root.member_count("hooks") > 1:
+        raise Refuse('the key "hooks" is there twice: nothing changed')
+    hooks = root.member("hooks")
+    if hooks is None:
+        edits.append(insert_members(text, root, [("hooks", {e: [entry] for e in HOOK_EVENTS})], at_start=True))
+        added = list(HOOK_EVENTS)
+    elif hooks.kind != "object":
+        raise Refuse('"hooks" is no object: nothing changed')
+    else:
+        missing = []
+        for event in HOOK_EVENTS:
+            if hooks.member_count(event) > 1:
+                raise Refuse(f'the key "{event}" is there twice: nothing changed')
+            arr = hooks.member(event)
+            if arr is None:
+                missing.append(event)
+            elif arr.kind != "array":
+                raise Refuse(f'"hooks.{event}" is no list: nothing changed')
+            elif not has_hook(arr, command):
+                edits.append(insert_item_first(text, arr, entry))
+                added.append(event)
+        if missing:
+            edits.append(insert_members(text, hooks, [(e, [entry]) for e in missing], at_start=True))
+            added.extend(missing)
+    new = apply_edits(text, edits)
+    expected = json.loads(text)
+    for event in added:
+        expected.setdefault("hooks", {}).setdefault(event, []).insert(0, entry)
+    if json.loads(new) != expected:
+        raise Refuse("the edit does not give the planned JSON (a bug of the tool): nothing changed")
+    return new, added, edits
+
+
+def cmd_claude_hook(args):
+    home = app_home(args.home)
+    commit, dirty = checkout()
+    header(home, commit, dirty, args, writes=args.apply)
+    command = hook_command(home)
+    say(f"hook command: {command}")
+    installed = (home / HOOK_FILE).is_file()
+    if not installed:
+        say(f"warning: {HOOK_FILE} is not in this app home: install first (this checkout's chat-pane "
+            + ("has it)" if (MODS_SRC / "chat-pane" / "claude-session.py").is_file() else "does not have it yet)"))
+    plans, user_home, seen = [], Path(os.path.expanduser("~")).resolve(), set()
+    for arg in args.config:
+        folder = Path(os.path.abspath(os.path.expanduser(arg)))
+        if not folder.is_dir():
+            raise Refuse(f"no Claude Code config folder at {folder}; nothing changed")
+        folder = folder.resolve()
+        if folder in seen:
+            continue
+        seen.add(folder)
+        if folder == user_home:
+            raise Refuse(f"{folder} is the home folder, not a Claude Code config folder; nothing changed")
+        path = folder / SETTINGS
+        if path.is_symlink():
+            raise Refuse(f"{path} is a symbolic link: name the folder that holds the file itself; nothing changed")
+        if os.path.lexists(path) and not path.is_file():
+            raise Refuse(f"{path} is no plain file; nothing changed")
+        text = read_text(path, str(path)) if path.exists() else None
+        plan = state_of(path)
+        if text is not None and plan.get("sha256") != hashlib.sha256(text.encode("utf-8")).hexdigest():
+            raise Changed(str(path))
+        try:
+            new, added, _ = hook_plan(text if text is not None else "{}\n", command)
+        except Refuse as error:
+            raise Refuse(f"{path}: {error}")
+        if text is None:
+            new = json.dumps({"hooks": {e: [{"hooks": [{"type": "command", "command": command}]}] for e in HOOK_EVENTS}},
+                             indent=2) + "\n"
+        mode = stat.S_IMODE(os.lstat(path).st_mode) if text is not None else 0o600
+        if mode > 0o777:
+            raise Refuse(f"{path} has the mode {mode:o}, with a bit above 777 that rollback cannot restore; nothing changed")
+        plans.append((path, text, new, added, plan, mode))
+    # The preview is built from the hook alone: no line and no part of a line of a settings file
+    # is printed (a settings file can hold secrets).
+    entry = json.dumps({"hooks": [{"type": "command", "command": command}]}, indent=2, ensure_ascii=False)
+    for path, text, new, added, *_ in plans:
+        say("")
+        if text is not None and new == text:
+            say(f"{path}: the hook is there; no change")
+            continue
+        lists = " and ".join(f"hooks.{event}" for event in added)
+        say(f"{path}: " + (f"a new file with only {lists}, each holding this entry:" if text is None
+                           else f"adds this entry first to {lists} (the file is not shown; its other keys stay):"))
+        for line in entry.splitlines():
+            say(f"  + {line}")
+    todo = [p for p in plans if p[1] is None or p[2] != p[1]]
+    if not args.apply:
+        if todo:
+            say("")
+            say("nothing written: --apply writes this")
+        return 0
+    if not todo:
+        return 0
+    if not installed:
+        raise Refuse(f"{HOOK_FILE} is not in the app home: the hook would name a missing file; nothing changed")
+    require_home(home)
+    here = real_home(home)
+    manifest = read_manifest(home)
+    refuse_unknown(settle(home, manifest, here) if manifest else [], home)
+    manifest = manifest or new_manifest(commit, dirty, home)
+    for path, *_ in todo:
+        entry_now = manifest["claude"].get(str(path))
+        if entry_now is not None and not bound_here(entry_now, here):
+            raise Refuse(f"the record holds {path} for another app home ({entry_now.get('home') or 'not named'}): this home "
+                         "is a copy of it; nothing changed")
+    # Every backup first, each made and checked, before the first edit of any settings file.
+    backups = {}
+    try:
+        for path, text, _, _, plan, _ in todo:
+            if text is not None:
+                backups[path] = private_copy(path, f"{SETTINGS_BACKUP}{stamp()}-{short(commit)}", plan["sha256"])
+                say(f"backup: {backups[path]}")
+    except (OSError, Refuse) as error:
+        say(f"claude-hook stopped before any change: {reason(error) if isinstance(error, OSError) else error}")
+        for path in backups:
+            say(f"the backup {backups[path]} stays")
+        return 1
+    steps = []
+    for path, text, new, _, plan, mode in todo:
+        data = new.encode("utf-8")
+        if text is not None:
+            before = {"state": "saved", "backup": str(backups[path]), "was": state_of(backups[path]), "mode": mode}
+        else:
+            before = {"state": "absent"}
+        to = {"state": "file", "sha256": hashlib.sha256(data).hexdigest(), "exec": is_exec(mode)}
+        entry_now = intend(manifest, "claude", str(path), CLAUDE_KIND, before, plan,
+                           to, str(backups[path]) if path in backups else None)
+        entry_now["home"] = entry_now.get("home", here)
+
+        def act(path=path, data=data, mode=mode, plan=plan):
+            expect(path, plan, str(path))
+            if plan["state"] == "absent":
+                try:
+                    write_new(path, data, mode, exact=True)
+                except FileExistsError:
+                    raise Changed(str(path))
+            else:
+                write_atomic(path, data, mode=mode, exact=True)
+        steps.append(Step("claude", str(path), str(path), path, False, plan, to, act))
+    status = run_steps(home, manifest, steps, "claude-hook --apply", commit, dirty)
+    if status:
+        return status
+    for step in steps:
+        say(f"written: {step.name}")
+    say(f"record: {MANIFEST}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# rollback
+
+
+def read_backup(src, sha):
+    """The bytes of a settings backup, checked against the record."""
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        data = handle.read()
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise Refuse(f"the backup {src} changed")
+    return data
+
+
+def rollback_act(home, area, key, path, entry, cur, app_made):
+    """The act of one rollback step; each checks the target against the check of rollback
+    directly before it writes or removes."""
+    before = entry["before"]
+
+    def act():
+        if area == "targets":
+            real_dir(home, str(Path(key).parent), create=before["state"] == "saved")
+        if before["state"] == "absent":
+            expect(path, cur, key, app_made)
+            if cur["state"] != "absent":
+                swap(path, None, cur, key, app_made)
+        elif area == "claude":
+            data = read_backup(Path(before["backup"]), before["was"]["sha256"])
+            expect(path, cur, key)
+            if cur["state"] == "absent":
+                try:
+                    write_new(path, data, before.get("mode", 0o600), exact=True)
+                except FileExistsError:
+                    raise Changed(key)
+            else:
+                # A mode that was narrowed since the tool wrote the file stays narrow: no bit comes back.
+                narrowed = stat.S_IMODE(os.lstat(path).st_mode)
+                write_atomic(path, data, mode=before.get("mode", 0o600) & narrowed, exact=True)
+        else:
+            expect(path, cur, key, app_made)
+            staged = stage_copy(path, home / before["backup"])
+            if not same_content(state_of(staged), before["was"]):
+                unmake(staged)
+                raise Refuse(f"the copy of the backup of {key} differs from the record")
+            swap(path, staged, cur, key, app_made)
+    return act
+
+
+def cmd_rollback(args):
+    home = app_home(args.home)
+    commit, dirty = checkout()
+    header(home, commit, dirty, args, writes=not args.dry_run)
+    require_home(home)
+    manifest = read_manifest(home)
+    if manifest is None:
+        say(f"no {MANIFEST}: nothing to roll back")
+        return 0
+    here = real_home(home)
+    say(f"record of {short(manifest.get('commit', 'unknown'))}, last written {manifest.get('updated', '?')}")
+    unknown = set(settle(home, manifest, here))
+    plan, edited, kept, missing, skipped = [], [], [], [], []
+    for area in ("targets", "claude"):
+        for key, entry in sorted(manifest[area].items()):
+            if area == "claude" and not bound_here(entry, here):
+                skipped.append((key, entry.get("home")))
+                continue
+            path = target_path(home, area, key)
+            app_made = app_made_kind(entry)
+            before = entry["before"]
+            if area == "claude":
+                folder = str(path.parent)
+                if not os.path.isdir(folder) or os.path.realpath(folder) != folder:
+                    missing.append(f"{key}: its folder is gone or is a link now")
+                    continue
+            if before["state"] == "saved":
+                src = Path(before["backup"]) if area == "claude" else home / before["backup"]
+                try:
+                    chain = area == "claude" or real_dir(home, str(Path(before["backup"]).parent)) is not None
+                except Refuse:
+                    chain = False
+                if not chain or not same_content(state_of(src), before["was"]):
+                    missing.append(f"{key}: its backup {before['backup']} is missing or changed")
+                    continue
+            cur = state_of(path, app_made=app_made)
+            if (area, key) in unknown:
+                edited.append(f"{key} (a step of a run that stopped: in neither the old nor the new state)")
+                plan.append((area, key, path, entry, cur, True))
+            elif same_content(cur, entry["now"]):
+                plan.append((area, key, path, entry, cur, False))
+            elif entry.get("kind") in ("template", "twin") and before["state"] == "absent":
+                kept.append(key)
+            else:
+                edited.extend(f"{key}/{r}" if r else key for r in differences(cur, entry["now"]))
+                plan.append((area, key, path, entry, cur, True))
+    for line in missing:
+        say(f"cannot restore {line}")
+    if missing:
+        raise Refuse("a backup or a folder is missing or changed: nothing written")
+    for name in kept:
+        say(f"keep     {name}: the install added it and it was edited since")
+    for area in ("targets", "claude"):
+        for key, entry in sorted(manifest[area].items()):
+            for saved in entry.get("edits_saved", []):
+                say(f"note     {key}: a version edited between two runs of the tool is kept in {saved}; rollback restores the state from before the first run")
+    for key, made in skipped:
+        say(f"skip     {key}: the record was made in the app home {made or '(not named)'}, not in this one ({here}); "
+            "a copy of a home does not change files outside it: roll it back from that home")
+    if edited and not args.force:
+        for name in edited:
+            say(f"edited   {name}: changed, added or removed after the install")
+        raise Refuse("files were changed after the install: nothing written; --force saves them and rolls back")
+    for area, key, path, entry, cur, was_edited in plan:
+        what = "remove" if entry["before"]["state"] == "absent" else "restore"
+        say(f"{what:<8} {key}" + (" (changed after the install: saved first)" if was_edited and cur["state"] != "absent" else ""))
+    created = list(manifest.get("created", []))
+    if args.dry_run:
+        say("dry run: nothing written")
+        return 1 if skipped else 0
+    # --force: each edited version is saved and checked before the first change.
+    saved_dir = None
+    try:
+        for area, key, path, entry, cur, was_edited in plan:
+            if not was_edited or cur["state"] == "absent":
+                continue
+            if area == "claude":
+                if cur["state"] != "file":
+                    raise Refuse(f"{key} is no plain file now: look at it by hand")
+                # A settings file can hold secrets: its copy stays in its own folder.
+                dest = private_copy(path, f"{SETTINGS}.edited-before-rollback-{stamp()}", cur["sha256"])
+            else:
+                saved_dir = saved_dir or make_backup_dir(home, commit, suffix="-rollback")
+                dest = Path(back_up(home, saved_dir, key, cur, app_made_kind(entry)))
+                dest = home / dest
+            say(f"saved    {key} -> {rel_to(home, dest)}")
+    except (OSError, Refuse) as error:
+        say(f"rollback stopped before any change: {reason(error) if isinstance(error, OSError) else error}")
+        return 1
+    steps = []
+    for area, key, path, entry, cur, _ in plan:
+        before, app_made, to = entry["before"], app_made_kind(entry), restores(home, area, entry)
+        if to is None:
+            raise Refuse(f"the backup of {key} changed: nothing more written")
+        intend(manifest, area, key, entry["kind"], before, cur, to, op="rollback")
+        steps.append(Step(area, key, key, path, app_made, cur, to, rollback_act(home, area, key, path, entry, cur, app_made)))
+    status = run_steps(home, manifest, steps, "rollback", manifest.get("commit", commit), manifest.get("dirty", False))
+    clean_staged(home)
+    if status:
+        return status
+    # The folders that install made (mods/, themes/, layouts/ of an empty home), when empty again.
+    for rel in sorted(created, key=lambda r: -len(Path(r).parts)):
+        path = home / rel
+        if path.is_dir() and not path.is_symlink() and not any(os.scandir(path)):
+            os.rmdir(path)
+    done = f"rolled back: {len(steps)} restored or removed"
+    backups = f"; the backups stay in {BACKUPS}/" if os.path.lexists(home / BACKUPS) else ""
+    if skipped:
+        manifest["targets"], manifest["created"] = {}, []
+        manifest["claude"] = {key: manifest["claude"][key] for key, _ in skipped}
+        write_manifest(home, manifest, manifest.get("commit", commit), manifest.get("dirty", False))
+        say(f"{done} inside this home{backups}; {len(skipped)} outside it skipped (above); {MANIFEST} keeps them")
+        return 1
+    if os.path.lexists(home / MANIFEST):
+        os.unlink(home / MANIFEST)
+    say(f"{done}; {MANIFEST} removed{backups}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="scripts/mods-local", description=__doc__.split("\n\n")[0],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 2)[2])
+    sub = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    def add(name, help_text, description=None):
+        p = sub.add_parser(name, help=help_text, description=description or help_text,
+                           formatter_class=argparse.RawDescriptionHelpFormatter)
+        p.add_argument("--home", metavar="PATH", help="the app home (default: the one that the app uses)")
+        return p
+
+    two_runs = ("\nLimit: the tool takes no lock: another run of it, the app, or another program that writes into the\n"
+                "app home while it runs can change a target between its check and its write. Close the app and\n"
+                "run one command at a time.")
+    p = add("install", "install the mods, _lib, themes and missing layout templates of this checkout",
+            "Install the mods, _lib, themes and missing layout templates of this checkout (see scripts/mods-local\n"
+            "--help for what it manages, its backups and its record).\n"
+            "Limit: an install while the app runs is not stopped, and the app can load a mod folder in the\n"
+            "moment of its swap, so reopen the app after the install.\n"
+            "Limit: under a umask that takes away the owner's exec bit, a theme of the checkout with that bit\n"
+            "is planned again at each install, and a stopped step that wrote such a theme or layout template\n"
+            "counts as not known." + two_runs)
+    p.add_argument("--dry-run", action="store_true", help="print the plan and write nothing at all")
+    p.add_argument("--with-browser", action="store_true", help="also install the browser mod (needs a servo build)")
+    for name in PANELS:
+        p.add_argument(f"--with-{name}", action="store_true",
+                       help=f"also install the panel mod {name} (layout-plan then adds its block to a layout)")
+    p.add_argument("--bin", metavar="PATH", help="run `PATH check` on a temporary copy of each mod first, and refuse on a failure")
+    p = add("diff", "show what install would add, change and remove, file by file, and audit the personal layouts (writes nothing)",
+            "Show what install would add, change and remove, file by file, and audit the personal layouts.\n"
+            "Only a layout with a finding is named. The audit runs the plan of layout-plan in memory and says\n"
+            "what it does with each layout, also when layout-plan refuses it. diff writes nothing.\n"
+            "Exit 1: something to install or a finding, and also a failure: read the output.")
+    p.add_argument("--with-browser", action="store_true", help="count the browser mod in")
+    for name in PANELS:
+        p.add_argument(f"--with-{name}", action="store_true", help=f"count the panel mod {name} in")
+    p = add("layout-plan", "print the exact change of one personal layout and its hairline twin",
+            "Print the exact unified diff of two changes and write nothing without --apply:\n"
+            "1. layouts/NAME.json: the hidden role-set block goes, and its props.helper moves to the\n"
+            "   spaces-status block when that block has none. Each installed panel of the right rail (a\n"
+            "   folder mods/todo-panel/ or mods/timeline-panel/ of the app home) gets a hidden block with\n"
+            "   the id of its rail button in flat-tabs, after the blocks of the rail: the first row, column\n"
+            "   or stack at or below the node \"right\" that holds a block. A panel that has a block in the\n"
+            "   layout gets no second one. A layout with no such place, or with another node of that id,\n"
+            "   stays without the block, and the plan says so. Every other byte stays.\n"
+            "2. layouts/NAME-hairline.json. When it is absent, a new file: the new NAME.json with the look\n"
+            "   of layouts-local/tenant-hairline.json (theme obsidian-hairline; gap, padding, radius,\n"
+            "   pane gap and pane radius 0; no border on a row, column or stack). A row with a non-zero\n"
+            "   gap and no divider gets a 1 px divider; a row that has its own divider keeps it, and the\n"
+            "   plan names that row. No new file when it would be byte for byte the new NAME.json (the\n"
+            "   layout has the hairline look already). When it exists: the edits of step 1, made in its\n"
+            "   own text; its look and every other byte stay.\n"
+            "It refuses a layout or a twin that it cannot change safely, and says what to edit by hand: a\n"
+            "role-set block in \"floating\", a role-set node that is no plain block of a children list,\n"
+            "role-set blocks with different props.helper values, a content, props or helper key twice in a\n"
+            "role-set or spaces-status block, a gap, padding or radius key twice in a node, a header that\n"
+            "names role-set, or a twin that is no plain file.\n"
+            "--apply saves each file that it changes in .local-mods-backups/ first and records each file\n"
+            "that it writes for rollback, which takes them back to their state before the first run of\n"
+            "the tool.\n"
+            "Directly before each write it checks that the layout and the twin are as the plan saw them." + two_runs)
+    p.add_argument("name", metavar="NAME", help="the layout: a file layouts/NAME.json of the app home")
+    p.add_argument("--apply", action="store_true", help="write the changed files (after a backup)")
+    p = add("claude-hook", "add the chat-pane session hook to the settings.json of named Claude Code config folders",
+            "Print the plan for <DIR>/settings.json of each --config DIR and write nothing without --apply.\n"
+            "The plan names the file, the events that it adds to (one or both) and the entry, or says that the\n"
+            "hook is there; it prints no line of the file. The plan reads no record of the app home.\n"
+            "The hook is SessionStart and SessionEnd: python3 -I '<app home>/mods/chat-pane/claude-session.py',\n"
+            "the same text that a Desktop Chat of the + menu passes, so Claude Code runs it one time.\n"
+            "Adding it again changes nothing; every other key stays. --apply first makes and checks every\n"
+            "backup, settings.json.before-mods-local-<time>-<commit> beside each file, created new with mode\n"
+            "0600 or narrower (never wider than the file); then it records them for rollback and writes.\n"
+            "A DIR with no settings.json gets a new settings.json (mode 0600) that holds only the two hooks;\n"
+            "rollback removes it again, and names it as edited when Claude Code wrote into it since.\n"
+            "A settings.json that is a symbolic link (for example to the file of another config folder) is\n"
+            "refused, and the run changes nothing: name the folder that holds the file itself, and each\n"
+            "folder that links to it sees the hook too.\n"
+            "A settings.json that is no valid JSON object, or whose mode has a bit above 0777, is refused.\n"
+            "~/.claude.json is never read or written. --apply and rollback give the file its mode as it\n"
+            "was, whatever the umask; a mode that was narrowed after --apply stays narrow at rollback.\n"
+            "Limit: a hook command with other quoting is not recognized, so the hook can run twice; a hook\n"
+            "inside a group with a \"matcher\" counts as present. The times and extended attributes of a\n"
+            "settings.json are not restored." + two_runs)
+    p.add_argument("--config", metavar="DIR", action="append", required=True,
+                   help="a Claude Code config folder (the default ~/.claude, or a CLAUDE_CONFIG_DIR); give it once per folder")
+    p.add_argument("--apply", action="store_true", help="write the settings (after a backup)")
+    p = add("rollback", "put back what install, layout-plan --apply and claude-hook --apply changed",
+            "Check each file that the tool wrote against .local-mods-installed.json, then remove what the\n"
+            "tool added and restore the backups (also a retired role-set, a changed layout and a changed\n"
+            "Claude Code settings.json), and remove the record. A file changed after the install is\n"
+            "refused, by name, unless --force: then it is saved and checked first, to\n"
+            ".local-mods-backups/<time>-rollback (a Claude Code settings.json to\n"
+            "settings.json.edited-before-rollback-<time> beside it, mode 0600 or narrower). A target of a\n"
+            "stopped run that is in neither the old nor the new state counts as changed.\n"
+            "In an installed mod folder, a file or folder that the install did not write counts as an edit;\n"
+            "only the app's gpui-kit.d.ts and jsconfig.json at the top of the folder and __pycache__/\n"
+            "folders do not. A folder that cannot be read is a refusal.\n"
+            "Only the app home (its real path) that a settings.json entry names rolls that file back: in a\n"
+            "copy of an app home, rollback restores only what is inside the home, names each settings.json\n"
+            "outside it as skipped, keeps them in the record, and exits 1.\n"
+            "A layout that the tool added and that was edited since stays. The backups stay.\n"
+            "The app's own state is not touched: shared.json (with the chat-pane keys\n"
+            "chat-pane.draft-claims and chat-pane.draft-tabs), data/ and layouts/.state/ stay as they are.\n"
+            "Limit: an edit inside the app-made gpui-kit.d.ts or jsconfig.json of a mod folder is not seen,\n"
+            "and rollback removes it with the folder.\n"
+            "Limit: after a run that was killed (it printed no stop report), a file that someone then puts at\n"
+            "one of its targets with the bytes that the run planned counts as written by the tool, and\n"
+            "rollback removes it; the same holds for an empty mods/, themes/ or layouts/ folder made then." + two_runs)
+    p.add_argument("--dry-run", action="store_true", help="print what rollback does and write nothing")
+    p.add_argument("--force", action="store_true", help="also roll back files changed after the install (saved first)")
+    args = parser.parse_args()
+    commands = {"install": cmd_install, "diff": cmd_diff, "layout-plan": cmd_layout_plan,
+                "claude-hook": cmd_claude_hook, "rollback": cmd_rollback}
+    try:
+        return commands[args.command](args)
+    except Refuse as error:
+        say(f"refused: {error}")
+        return 1
+    except OSError as error:
+        say(f"failed: {error}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

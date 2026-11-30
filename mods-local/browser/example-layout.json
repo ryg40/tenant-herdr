@@ -1,0 +1,23 @@
+{
+  "id": "root",
+  "type": "row",
+  "background": "canvas",
+  "link_handlers": ["browser"],
+  "children": [
+    {
+      "id": "work",
+      "type": "column",
+      "children": [
+        { "id": "tabs", "type": "block", "size": { "px": 38 }, "content": { "mod": "tabs" } },
+        { "id": "main", "type": "block", "content": { "tab": "active" } }
+      ]
+    },
+    {
+      "id": "browser",
+      "type": "block",
+      "size": { "px": 640 },
+      "min": 320,
+      "content": { "mod": "browser", "props": { "url": "about:blank" } }
+    }
+  ]
+}

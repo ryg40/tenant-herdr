@@ -1,0 +1,324 @@
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -445,6 +445,13 @@
+     /* only used in generators. Current stack pointer value. NULL if
+        the function is running. */
+     JSValue *cur_sp;
++    /* HERDR: from quickjs-ng 7955cfd. */
++    /* only set for coroutine frames (async function / generator /
++       async generator): the GC object owning this heap-allocated frame,
++       NULL for ordinary C-stack frames. Lets a var_ref capturing one of
++       the coroutine's locals keep the (suspended) coroutine reachable by
++       the cycle collector. */
++    struct JSGCObjectHeader *cur_gc_obj;
+ } JSStackFrame;
+-
++
+ #ifdef CONFIG_JIT_ABI
+@@ -500,6 +507,22 @@
+             uint8_t is_const; /* only used with global variables */
+         };
+     };
++    /* HERDR: from quickjs-ng 7955cfd. In 0.15.1 the flags above fill the
++       last bytes of the GC header, so this flag follows the union. */
++    /* Set at creation for an open var_ref that captures a local of a
++       coroutine (async function / generator / async generator): such a
++       var_ref holds a counted reference to that coroutine's GC object and
++       is itself a GC object, so the cycle collector can see the closure ->
++       var_ref -> coroutine edge and keep the suspended coroutine (hence the
++       captured variable it points into) alive. The coroutine is recovered
++       as stack_frame->cur_gc_obj (valid while open). The flag says whether
++       this var_ref holds that reference; it is NOT rederived from
++       cur_gc_obj at read time. For a generator, cur_gc_obj is only set
++       after the initial resume: the var_refs created before that (mapped
++       `arguments`, closures in parameter initialisers) are adopted by
++       async_func_set_gc_obj() (HERDR: from quickjs-ng 9520aeb). Cleared
++       when the var_ref is detached; the ref is released on detach/free. */
++    uint8_t is_coro;
+     JSValue *pvalue; /* pointer to the value, either on the stack or
+                         to 'value' */
+     union {
+@@ -1509,6 +1532,9 @@
+ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
+                                  JSValueConst options);
+ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref);
++/* HERDR: from quickjs-ng 7955cfd. */
++static void js_async_function_free(JSRuntime *rt, JSAsyncFunctionData *s);
++static void js_release_coro(JSRuntime *rt, JSGCObjectHeader *coro);
+ static JSValue js_new_promise_capability(JSContext *ctx,
+                                          JSValue *resolving_funcs,
+                                          JSValueConst ctor);
+@@ -7864,6 +7890,24 @@
+     return NULL;
+ }
+-
++
++/* HERDR: from quickjs-ng 7955cfd. */
++/* Release a counted reference an open var_ref held on the coroutine
++   (async function / generator / async generator) owning the frame it
++   points into. */
++static void js_release_coro(JSRuntime *rt, JSGCObjectHeader *coro)
++{
++    switch (coro->gc_obj_type) {
++    case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
++        js_async_function_free(rt, (JSAsyncFunctionData *)coro);
++        break;
++    case JS_GC_OBJ_TYPE_JS_OBJECT: /* generator / async generator */
++        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, (JSObject *)coro));
++        break;
++    default:
++        abort();
++    }
++}
++
+ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
+ {
+     if (var_ref) {
+@@ -7876,6 +7920,13 @@
+                 JSStackFrame *sf = var_ref->stack_frame;
+                 assert(sf->var_refs[var_ref->var_ref_idx] == var_ref);
+                 sf->var_refs[var_ref->var_ref_idx] = NULL;
++                /* HERDR: from quickjs-ng 7955cfd. */
++                /* an open coroutine var_ref is itself a GC object and holds
++                   a counted ref to its coroutine (sf->cur_gc_obj) */
++                if (var_ref->is_coro) {
++                    js_release_coro(rt, sf->cur_gc_obj);
++                    remove_gc_object(&var_ref->header);
++                }
+             }
+             js_free_rt(rt, var_ref);
+         }
+@@ -7974,7 +8025,11 @@
+         if (var_refs) {
+             for(i = 0; i < b->closure_var_count; i++) {
+                 JSVarRef *var_ref = var_refs[i];
+-                if (var_ref && var_ref->is_detached) {
++                /* HERDR: from quickjs-ng 7955cfd. */
++                /* Detached var_refs are GC objects; open var_refs are GC
++                   objects only when they capture a coroutine local (see
++                   get_var_ref). Only those may be marked. */
++                if (var_ref && (var_ref->is_detached || var_ref->is_coro)) {
+                     mark_func(rt, &var_ref->header);
+                 }
+             }
+@@ -8257,7 +8312,9 @@
+                             if (pr->u.getset.setter)
+                                 mark_func(rt, &pr->u.getset.setter->header);
+                         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
+-                            if (pr->u.var_ref->is_detached) {
++                            /* HERDR: from quickjs-ng 7955cfd. */
++                            if (pr->u.var_ref->is_detached ||
++                                pr->u.var_ref->is_coro) {
+                                 /* Note: the tag does not matter
+                                    provided it is a GC object */
+                                 mark_func(rt, &pr->u.var_ref->header);
+@@ -8299,9 +8356,18 @@
+     case JS_GC_OBJ_TYPE_VAR_REF:
+         {
+             JSVarRef *var_ref = (JSVarRef *)gp;
+-            /* only detached variable referenced are taken into account */
+-            assert(var_ref->is_detached);
+-            JS_MarkValue(rt, *var_ref->pvalue, mark_func);
++            /* HERDR: from quickjs-ng 7955cfd. */
++            if (var_ref->is_detached) {
++                /* the var_ref owns its value */
++                JS_MarkValue(rt, *var_ref->pvalue, mark_func);
++            } else {
++                /* open var_ref: the value lives in the coroutine's frame
++                   and is marked by the coroutine itself; only keep that
++                   coroutine reachable. (Open var_refs are GC objects only
++                   when they capture a coroutine local.) */
++                assert(var_ref->is_coro);
++                mark_func(rt, var_ref->stack_frame->cur_gc_obj);
++            }
+         }
+         break;
+     case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
+@@ -17645,8 +17711,13 @@
+         int i;
+         if (var_refs) {
+             for(i = 0; i < p->u.array.count; i++) {
+-                if (var_refs[i] && var_refs[i]->is_detached)
+-                    mark_func(rt, &var_refs[i]->header);
++                /* HERDR: from quickjs-ng 7955cfd. */
++                /* mapped arguments hold a counted ref to each var_ref; the
++                   ones that are GC objects (detached, or open capturing a
++                   coroutine local) must be marked, like the other holders */
++                JSVarRef *vr = var_refs[i];
++                if (vr && (vr->is_detached || vr->is_coro))
++                    mark_func(rt, &vr->header);
+             }
+         }
+     }
+@@ -18434,6 +18505,8 @@
+         return NULL;
+     var_ref->header.ref_count = 1;
+     var_ref->is_detached = true;
++    /* HERDR: from quickjs-ng 7955cfd. */
++    var_ref->is_coro = false;
+     var_ref->value = JS_UNDEFINED;
+     var_ref->pvalue = &var_ref->value;
+     if (is_gc_object)
+@@ -18484,6 +18557,20 @@
+         var_ref->stack_frame = sf;
+         sf->var_refs[var_ref_idx] = var_ref;
+         var_ref->pvalue = pvalue;
++        /* HERDR: from quickjs-ng 7955cfd. */
++        /* If this local belongs to a coroutine (async function, generator or
++           async generator), keep the coroutine reachable for as long as a
++           closure references the variable: make the open var_ref a GC object
++           holding a counted reference to the coroutine (sf->cur_gc_obj).
++           Otherwise (ordinary C-stack frame, cur_gc_obj == NULL) the running
++           function is a GC root and no extra bookkeeping is needed. Snapshot
++           the decision in is_coro now (cur_gc_obj may become non-NULL later);
++           the coroutine itself is recovered via stack_frame->cur_gc_obj. */
++        var_ref->is_coro = (sf->cur_gc_obj != NULL);
++        if (sf->cur_gc_obj) {
++            sf->cur_gc_obj->ref_count++;
++            add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
++        }
+         return var_ref;
+     } else {
+         /* Variable is not captured (e.g., from eval closures on uncaptured vars).
+@@ -18493,6 +18580,8 @@
+             return NULL;
+         var_ref->header.ref_count = 1;
+         var_ref->is_detached = true;
++        /* HERDR: from quickjs-ng 7955cfd. */
++        var_ref->is_coro = false;
+         var_ref->value = js_dup(*pvalue);
+         var_ref->pvalue = &var_ref->value;
+         add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+@@ -18728,11 +18817,28 @@
+-
++
+ static void close_var_ref(JSRuntime *rt, JSVarRef *var_ref)
+ {
++    /* HERDR: from quickjs-ng 7955cfd. */
++    JSGCObjectHeader *coro;
++    /* Already closed. This can happen during reentrant coroutine teardown:
++       closing one var_ref can drop the coroutine's refcount to zero and
++       re-enter close_var_refs on the same frame. Once detached, the union
++       holds 'value' rather than stack_frame, so we must not touch it. */
++    if (var_ref->is_detached)
++        return;
++    /* Read the coroutine (if any) before js_dup() overwrites the union
++       member that aliases stack_frame with 'value'. */
++    coro = var_ref->is_coro ? var_ref->stack_frame->cur_gc_obj : NULL;
+     var_ref->value = js_dup(*var_ref->pvalue);
+     var_ref->pvalue = &var_ref->value;
+     /* the reference is no longer to a local variable */
+     var_ref->is_detached = true;
+-    add_gc_object(rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
++    var_ref->is_coro = false;
++    /* an open coroutine var_ref is already a GC object and holds a
++       reference to its coroutine; drop it now that it is detached. */
++    if (coro)
++        js_release_coro(rt, coro);
++    else
++        add_gc_object(rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+ }
+-
++
+ static void close_var_refs(JSRuntime *rt, JSStackFrame *sf)
+@@ -21593,6 +21699,9 @@
+     sf->var_ref_count = b->var_ref_count;
+     for(i = 0; i < b->var_ref_count; i++)
+         sf->var_refs[i] = NULL;
++    /* HERDR: from quickjs-ng 7955cfd. */
++    /* ordinary C-stack frame: not owned by a coroutine GC object */
++    sf->cur_gc_obj = NULL;
+     sp = stack_buf;
+     pc = b->byte_code_buf;
+     /* sf->cur_pc must we set to pc before any recursive calls to JS_CallInternal. */
+@@ -25265,6 +25374,9 @@
+     sf->arg_count = arg_buf_len;
+     sf->var_buf = sf->arg_buf + arg_buf_len;
+     sf->cur_sp = sf->var_buf + b->var_count;
++    /* HERDR: from quickjs-ng 7955cfd. */
++    /* set by the caller once the owning coroutine GC object exists */
++    sf->cur_gc_obj = NULL;
+ #ifdef CONFIG_JIT_ABI
+     sf->var_refs = (JSVarRef **)(sf->cur_sp + b->stack_size +
+                                  JS_JIT_HELPER_SCRATCH_SLOTS);
+@@ -25285,7 +25397,34 @@
+ #endif
+     return 0;
+ }
+-
++
++/* HERDR: from quickjs-ng 9520aeb, with the 0.15.1 header field
++   (gc_obj->ref_count for JS_REF_COUNT). */
++/* Set the GC object that owns the frame of a generator, once it exists.
++   The generator object is created after the function prologue has run
++   (up to OP_initial_yield), and the prologue can already create open
++   var_refs: it builds the mapped arguments object and evaluates the
++   parameter initialisers, which may create closures. Those var_refs were
++   created without an owner. Make them hold a reference to the generator
++   like the ones created later, otherwise nothing keeps the frame they
++   point into alive. */
++static void async_func_set_gc_obj(JSRuntime *rt, JSAsyncFunctionState *s,
++                                  JSGCObjectHeader *gc_obj)
++{
++    JSStackFrame *sf = &s->frame;
++    int i;
++
++    sf->cur_gc_obj = gc_obj;
++    for(i = 0; i < sf->var_ref_count; i++) {
++        JSVarRef *var_ref = sf->var_refs[i];
++        if (var_ref && !var_ref->is_coro) {
++            var_ref->is_coro = true;
++            gc_obj->ref_count++;
++            add_gc_object(rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
++        }
++    }
++}
++
+ static void async_func_mark(JSRuntime *rt, JSAsyncFunctionState *s,
+                             JS_MarkFunc *mark_func)
+ {
+@@ -25511,6 +25650,11 @@
+     if (JS_IsException(obj))
+         goto fail;
+     JS_SetOpaqueInternal(obj, s);
++    /* HERDR: from quickjs-ng 7955cfd and 9520aeb. */
++    /* root captured locals against the generator object from now on,
++       including those captured while the prologue ran */
++    async_func_set_gc_obj(ctx->rt, &s->func_state,
++                          &JS_VALUE_GET_OBJ(obj)->header);
+     return obj;
+  fail:
+     free_generator_stack_rt(ctx->rt, s);
+@@ -25710,6 +25854,10 @@
+         return JS_EXCEPTION;
+     }
+     s->is_active = true;
++    /* HERDR: from quickjs-ng 7955cfd. */
++    /* the body runs immediately (up to the first await), so the frame must
++       already know its owning coroutine to root captured locals */
++    s->func_state.frame.cur_gc_obj = &s->header;
+-
++
+     if (!js_async_function_resume(ctx, s))
+         goto fail;
+@@ -26156,6 +26304,10 @@
+     if (JS_IsException(obj))
+         goto fail;
+     s->generator = JS_VALUE_GET_OBJ(obj);
++    /* HERDR: from quickjs-ng 7955cfd and 9520aeb. */
++    /* root captured locals against the async generator object from now
++       on, including those captured while the prologue ran */
++    async_func_set_gc_obj(ctx->rt, &s->func_state, &s->generator->header);
+     JS_SetOpaqueInternal(obj, s);
+     return obj;
+  fail:
+@@ -35251,6 +35403,8 @@
+         var_ref->value = JS_UNDEFINED;
+     var_ref->pvalue = &var_ref->value;
+     var_ref->is_detached = true;
++    /* HERDR: from quickjs-ng 7955cfd. */
++    var_ref->is_coro = false;
+     add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+     return var_ref;
+ }

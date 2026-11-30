@@ -1,0 +1,159 @@
+# Checks for the sanitized portable snapshot in ryg40/tenant-herdr.
+# Runs on GitHub-hosted Linux and macOS runners with read-only permissions and no secrets.
+name: portable-checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: 1.95.0
+  ZIG_VERSION: 0.16.0
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_PROFILE_TEST_DEBUG: "1"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  checks:
+    if: github.repository == 'ryg40/tenant-herdr'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-22.04 }
+          - { platform: macos-aarch64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # Keep the action's own compiler archive cache, and disable the Zig build cache.
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ env.ZIG_VERSION }}
+          use-cache: false
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          scripts/ci-apt \
+            pkg-config clang libclang-dev \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev
+      - name: Install Bun
+        run: curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4"
+      - name: Bun tests
+        run: |
+          ~/.bun/bin/bun test \
+            scripts/changes.test.ts \
+            scripts/files.test.ts \
+            scripts/machine-add.test.ts \
+            scripts/picker.test.ts \
+            scripts/palette.test.ts \
+            scripts/agents.test.ts \
+            scripts/spaces.test.ts \
+            scripts/mod-storage.test.ts \
+            scripts/worktree.test.ts \
+            scripts/settings.test.ts \
+            scripts/tabs.test.ts
+      # Linux only so far: no test of this step is known to need Linux now (the Walkr page lookup
+      # of mods-local/walkr/walkr_read.py reads no /proc, and its test refuses /proc), but the
+      # step has not run on macOS yet. Add macOS after a run there passes.
+      - name: Local mod tests
+        if: runner.os == 'Linux'
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_test_mods.py
+          scripts/test-mods --unit
+      # The install, diff and rollback tool of the local mods; checked on Linux only so far.
+      - name: Local mod install tool tests
+        if: runner.os == 'Linux'
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_mods_local.py
+      # The isolation of the sandbox fixture, with a fake display, core and window: it needs bash,
+      # /proc, setsid and a writable /var/tmp, so Linux only. No test needs a user namespace: the
+      # fail-closed test puts an unshare that refuses first on PATH, the others use the host network
+      # or stop before the network setup.
+      - name: Sandbox fixture tests
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: python3 -I scripts/sandbox-fixtures/test_sandbox_fixture.py
+      - name: Rust tests
+        if: ${{ !cancelled() }}
+        run: |
+          only=()
+          if [ "$RUNNER_OS" != Linux ]; then
+            for t in tests/*.rs; do
+              name=$(basename "$t" .rs)
+              [ "$name" = shot_pixels ] || only+=(--test "$name")
+            done
+            only+=(--bins)
+          fi
+          threads=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            threads=(-- --test-threads 4)
+          fi
+          cargo test --locked --config 'profile.dev.package."*".opt-level=0' "${only[@]}" "${threads[@]}"
+      # The Rust tests build target/debug/herdr-app for tests/*.rs. When they built none (a compile
+      # failure, already red above), the check is skipped and the step says so.
+      - name: Local mod checks
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          if [ -f target/debug/herdr-app ] && [ -x target/debug/herdr-app ]; then
+            scripts/test-mods --check --bin target/debug/herdr-app
+          else
+            echo "skip: no executable target/debug/herdr-app, so no mod check ran"
+          fi
+      - name: Screenshot pixels
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        timeout-minutes: 5
+        env:
+          HERDR_SHOT_NATIVE_TEST: "1"
+        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' --test shot_pixels
+
+  # A job of its own: an advisory in a dependency must not hide the result of the tests.
+  audit:
+    if: github.repository == 'ryg40/tenant-herdr'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust dependency audit
+        env:
+          CARGO_AUDIT_VERSION: 0.23.0
+          CARGO_AUDIT_SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+        run: |
+          archive="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz"
+          url="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/${archive}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "$tmp/$archive" "$url"
+          echo "${CARGO_AUDIT_SHA256}  $tmp/$archive" | sha256sum -c -
+          tar -xzf "$tmp/$archive" -C "$tmp"
+          # Advisories with no upgrade inside the pinned dependency tree. Remove an ID when its pin moves.
+          ignore=(
+            # cookie 0.16.2: webdriver 0.54.0 of the pinned Servo revision needs cookie 0.16 (servo feature only).
+            --ignore RUSTSEC-2026-0594
+            # libsqlite3-sys 0.36.0: rusqlite 0.38 of the pinned Servo revision (servo feature only).
+            --ignore RUSTSEC-2026-0459
+            # rsa 0.10.0-rc.18: llrt_crypto asks for the sha2 feature that rsa 0.10.0 removed.
+            --ignore RUSTSEC-2023-0071
+          )
+          "$tmp/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit" audit --file Cargo.lock "${ignore[@]}"

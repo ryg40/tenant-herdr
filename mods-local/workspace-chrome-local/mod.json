@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "cloned_from": {
+    "name": "workspace-chrome",
+    "version": "0.1.17",
+    "commit": "7772c34bf6a36db46f8e3d6695047e77d1682740"
+  }
+}

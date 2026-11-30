@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "main": "test/workspace-chrome.test.js"
+}

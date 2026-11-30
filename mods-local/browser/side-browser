@@ -1,0 +1,5 @@
+#!/bin/sh
+# side-browser: see README.md ("The side-browser command"). Runs from a link too.
+set -eu
+dir=$(dirname -- "$(readlink -f -- "$0")")
+exec node "$dir/side-browser.js" "$@"

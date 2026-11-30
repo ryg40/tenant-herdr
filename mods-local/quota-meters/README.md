@@ -1,0 +1,209 @@
+# Quota meters
+
+The subscription meters of the left rail, directly above the Agents section. They show the quota rows of
+the tenant-pi operations footer (`ops-footer`) as chips: one row for each account, one chip for each usage
+window. The mod only reads files that other programs write. It sends no request and writes no file.
+
+## What it shows
+
+- A section label: `Quota` in the tokyo pill look, `QUOTA` in the obsidian hairline look. A hover on the
+  label shows which subscription has a shared reading now.
+- One row for each account, in identity order: `Codex1`, `Codex2`, ... then `Claude` (or `Claude1` and
+  `Claude2`), then `Copilot`, then `Antigravity`. `*` marks the Claude slot of the last `claude-account`
+  switch. Percent, state and reset time never change the order.
+- Row labels take their provider color from the theme via the shared `_lib/provider-color.js` helper
+  (matching the role tiles): Codex in green (`ansi2`), Claude in red (`ansi1`, including the `*` mark on
+  the active slot), and Antigravity in blue (`ansi4`), each with a fallback when the theme lacks that
+  token. Any other provider (such as `Copilot`) keeps `muted`.
+- The rows that show: an account with a reading, and an account whose last collection failed (`✗ error`).
+  An account with no reading and no error takes no row. A Codex account with no login takes no row, as in
+  the Claude Code status line.
+- One chip for each window. The fill has the width of the remaining percent.
+
+| State | Chip | Theme token |
+| --- | --- | --- |
+| Normal | `5h 80%` | `working` |
+| Low, 25 % or less | `⚠ 5h 20%` | `blocked` |
+| Exhausted, 10 % or less | `✗ 5h 2%` | `ansi1` |
+| Unavailable: no percent, or the reset of the window has passed | `7d n/a`, dim, full width | `dim` |
+
+- `stale`: the row is older than its lifetime (see "Freshness"). The row keeps its chips.
+- `✗ error`: the last collection of the account failed.
+- Columns: one label column as wide as the longest label (monospace), then 3 chip columns. When the widest
+  chip text of all rows does not fit, every row uses 2 columns (or 1). A row with more windows than
+  columns wraps under the same columns, so the chips stay in columns.
+- The free cells of the last line of a row show `stale`, else the relative reset of the lowest window
+  (`↺ 2h 47m`). With no free cell, `stale` takes a line of its own, and the reset is only in the details.
+- A hover on a row shows its details: for each window the percent left, the absolute reset time and the
+  relative one; the plan of a Codex account; the saved subscription period end of a Codex account with a
+  token file, with the footer's words (`period end 2026-12-05 (cached)`, `(cached, stale)`,
+  `(cached, past)`; a cached date, never a billing date); the age of the reading and its files.
+- Times are local. The JavaScript of the app has no `Intl`, so the zone shows as the UTC offset (`UTC-5`),
+  not as a zone name (`EST`).
+
+## Sources
+
+Every reading is a file in one of two folders below the home folder: `~/.cache/claude-pi-footer/` (the
+shared folder of the tenant-pi writers) and `~/.local/state/claude-accounts/` (the account store). The mod
+follows no folder from the environment (`XDG_CACHE_HOME`, `XDG_STATE_HOME`, `PI_CODING_AGENT_DIR`) and
+reads no settings file. A writer that uses another folder is not read.
+
+| Account | File | Shape | Writer |
+| --- | --- | --- | --- |
+| `Claude` | `usage.json`, `rate-limits.json` | `{ attemptAt, at, limits }`, and `{ at, limits }` of the status line | `anthropic-usage` in Pi; the Claude Code status line `~/.claude/statusline-pi-footer.mjs` |
+| `Claude1`, `Claude2` | `usage-<slot>.json`, `rate-limits-<slot>.json`, with the store `state.json` | The same; a usage file also holds `account`, a 12-character hash | The same writers, with the account store of `claude-account` |
+| `Codex<n>` | `codex-usage.json` | `{ attemptAt, at, goodAt, snapshot }`; `snapshot` is the `CodexStatusSnapshot` of tenant-pi | The Claude Code status line `~/.claude/statusline-pi-footer.mjs`, in a version that writes this file |
+| `Copilot` | `copilot-usage.json` | `{ attemptAt, at, snapshot }`; `snapshot` is the `CopilotStatusSnapshot` of tenant-pi | The same status line |
+| `Antigravity` | `antigravity-usage.json` | `{ attemptAt, at, windows, other, backoffAt, backoffUntil }` | `ops-footer` in Pi (`agy -p "/usage"`, one run in 5 minutes for the computer) |
+
+- An older version of the status line writes no `codex-usage.json` and no `copilot-usage.json`. With it,
+  the Codex and Copilot rows stay absent.
+- Claude: the usage reading holds every window of the usage endpoint. The status line reading (`5h` and
+  `7d` only) is newer while a Claude Code session runs. Each window comes from the newest reading that has
+  it (the usage reading on a tie). A reading that gives no window does not count, not even its age.
+- Two accounts in one slot: when both readings of a slot hold an account hash and the two hashes differ,
+  the slot changed its login between them, and the slot takes no row until the hashes agree. This holds
+  also when one of the readings is older than a day: the age only selects the windows. A newer time
+  does not prove which account the slot holds now: a late usage poll of the old account can end after a
+  session reading of the new one. No permitted file names the account of a slot (see "Known limits").
+- The store: when `state.json` names slot `1` or `2`, the rows are `Claude1` and `Claude2`, each from its
+  own slot files. Else one `Claude` row from `usage.json` and `rate-limits.json`.
+- Codex: an account with `login: false` takes no row. After a credential failure the status line keeps the
+  last good reading of the account as `unknown`; its age is the time in `goodAt`. Without a valid time
+  there, its percents show as `n/a`: a cached percent of an unknown age is no reading.
+- A back-off of the Antigravity reading, or an empty reading (an API-key sign-in), gives no row, as in the
+  footer.
+- The mod never runs `agy`. The footer runs it, and only with a sign-in file or with the footer setting
+  `antigravityUsage` `"on"`.
+
+## Freshness
+
+A row is `stale` when its age is its lifetime or more. A row whose reading is older than a day takes no
+row.
+
+| Account | Age | Lifetime |
+| --- | --- | --- |
+| Claude | The time of the oldest reading that gives a window of the row | 2 x 300 s (the default poll period) + 45 s |
+| Codex | `checkedAt` of the snapshot; for the cached percents of an `unknown` account, its time in `goodAt`, when a chip shows one of them (a percent whose reset has passed shows `n/a` and does not count) | `staleAfter` (at most 2 hours), at least 2 x 300 s + 33 s (the Codex poll of the status line), + 45 s |
+| Copilot | `checkedAt` of the snapshot | `staleAfter` (at most 2 hours), at least 153 s, + 45 s |
+| Antigravity | `at` | 15 minutes + 45 s |
+
+The 45 s are one refresh of the mod. The mod reads no `pollSeconds`: a longer poll period in the Pi
+settings can show a row as `stale` before its next reading.
+
+Known limits:
+
+- The `*` mark comes from `active` in `state.json`: the slot of the last switch. The footer compares the
+  live login with the slot logins, which needs the credential files; this mod never opens them. The two
+  differ only after a login outside `claude-account`.
+- The account hash check needs a hash in both readings of a slot. Today only the usage files hold one: the
+  status lines write none into `rate-limits-<slot>.json`. So after a `claude-account login` of another
+  account into a slot, the row can show windows of the old account beside windows of the new one until
+  the next reading (5 minutes by default). No permitted file names the account of a slot now, so two
+  different hashes hide the slot. The proposals:
+  - the status line writes `account` into `rate-limits-<slot>.json`, as the usage writers do;
+  - `claude-account` writes a non-secret slot id, the 12-character account hash of each slot, into
+    `state.json`. Then the mod can show the reading of the account of the slot instead of no row, and it
+    needs no credential file for that.
+- An older status line writes no `codex-usage.json` and no `copilot-usage.json` (see above).
+
+## Validation
+
+The rules of the footer adapters (`extensions/ops-footer/adapters.ts`), so no free text of a provider
+reaches the view. The reader checks each field with the same lists before it writes its answer, and
+`sources.js` checks each value again:
+
+- Account labels come from fixed ids, never from a label in a file: `openai-codex` is `Codex1`,
+  `openai-codex-<n>` is `Codex<n>` (n below 900); the slots `1` and `2`; any other id gives no row.
+- Window labels: Claude `5h`, `7d`, `opus`, `sonnet`, `fable`. Codex: a duration of 1 to 3 digits with `m`,
+  `h` or `d`, or `week`, `weekly` (shown as `week`) and `daily` (shown as `24h`); any other label shows as
+  `window`. Copilot `premium`, `chat`, `compl`. Antigravity `5h`, `7d`.
+- Percents: numbers in 0 to 100. A string is not a percent.
+- Times: a reading time after 2001 and at most 5 minutes after the clock. An ISO reset needs a real
+  calendar date and a zone (`Z` or `+hh:mm`). A reset more than 400 days from now is no reset.
+- The plan shows only for Codex, from its list of normalized plans. Summaries, error texts, group names,
+  account hashes and other fields never cross.
+
+## Refresh
+
+The mod runs the reader again every 45 seconds (`REFRESH_MS` in `sources.js`). A failed run, or an answer
+that lacks one of the 10 files or has a value of the wrong type, keeps the last files, so their rows turn
+`stale` and then go. Only a complete answer replaces them: then a file that is gone takes its row with it.
+`render()` reads no file, runs no program and makes no request: it draws the rows of the last read, with
+the relative times of now, in the look of the theme now (`_lib/look.js` takes the theme name from
+`settings()`). A theme change draws the mod again, so the new look shows at once.
+
+## Add the block to a personal layout
+
+In a layout that has the `sidebar-lists` column, for example a personal layout in `~/.config/herdr-app/layouts/`, the column can be
+inside `sidebar` > `sidebar-body`, a stack of an older personal form. A block `role-set` of the retired mod there
+goes: `scripts/mods-local layout-plan` takes it out (`mods-local/spaces-status/README.md`). Add this block to
+the `children` of the column, between the block `spaces` (the mod `spaces-status`) and the block `agents`. The templates of
+`layouts-local/` have no stack: `sidebar` > `sidebar-lists`, with `hosts` between `quota` and `agents`. The
+block, as the templates have it:
+
+```json
+{
+  "id": "quota",
+  "type": "block",
+  "content": { "mod": "quota-meters" },
+  "size": { "weight": 0.42 },
+  "min": 60
+}
+```
+
+The tenant layouts in `layouts-local/` give `spaces`, `quota` and `agents` weights inside `sidebar-lists`
+so that you can drag either boundary and resize only the two blocks beside it (a fixed `px` block between
+two weighted blocks shifts the other boundary too when dragged).
+
+For a fixed height (`"size": { "px": ... }`), or to judge the height a given row count needs without
+scrolling, count 1 px for the top border, 34 px for the label (30 px in the hairline look), 22 px for each
+line, and 8 px at the bottom (43 + 22 per line in pill, 39 + 22 per line in hairline). For example,
+`Claude1` on one line and `Claude2*` on two: 109 px in pill, 105 px in hairline. With three Codex rows more,
+each on one line: 175 px in pill, 171 px in hairline.
+
+## Install
+
+Linux is Tier 1. macOS is supported next. Windows is not supported.
+
+Install with `scripts/mods-local install` from this checkout: it copies each mod of
+`mods-local/` (`browser` only with `--with-browser`), the shared modules of `mods-local/_lib/`,
+the local themes and the missing layout templates into the app home (`~/.config/herdr-app` by
+default), and saves what it replaces for `scripts/mods-local rollback`. Close the app first,
+and read `scripts/mods-local diff` before (it writes nothing).
+`scripts/mods-local --help` names the limits.
+
+The folder name counts: the mod runs `mods/quota-meters/quota_read.py` of the app folder. The app loads
+the mod when the layout names it, and again when its files change.
+
+## Privacy
+
+- One reader opens the files: `quota_read.py`, run as `python3 -I` with no argument. Its list of files is
+  fixed: the 10 files of the Sources table, in the two folders below home. It opens nothing else and
+  writes nothing.
+- The reader parses each file and writes only the fields that `sources.js` reads, each after its check:
+  numbers in their range, strict times (a real calendar date, clock and zone offset, the checks of
+  `sources.js`), the ids of the Codex accounts, the short account hash and fixed
+  labels. No other text of a file leaves the reader: not an error text, an account label, a summary, or a
+  plan or model name outside the fixed lists. A file that is not a JSON object is no reading.
+- A file name is not proof of a file. Each step below home opens with `O_NOFOLLOW`, so a symbolic link
+  refuses its folder or its file at the time it opens. The reader also refuses a file that is not a
+  regular file, a file with a second hard link, a file of another user, a file over 64 KiB and a text that
+  is not UTF-8. A refused file is no reading. Links in the path to the home folder itself are followed.
+- The mod reads no settings file and no credential file: not `~/.claude/.credentials.json`, not
+  `~/.claude.json`, not the Pi `auth.json`, not a Codex token file, not the sign-in file of `agy`.
+- The shared files hold times and percents. A slot file also holds a short account hash; the mod only
+  compares it, and it never reaches the view. The details name only file names.
+- It sends no request, writes no file and keeps no state on disk. The one program that it runs is the
+  reader.
+
+## Check and test
+
+```sh
+node --check mods-local/quota-meters/main.js
+node --test mods-local/quota-meters/test/*.test.js
+herdr-app check <mod folder>    # with HERDR_APP_HOME set to a scratch home
+```
+
+The tests need `python3`: they run the reader on made-up homes. They use made-up fixtures only. On Node 24,
+`node --test` with the folder `test` finds no test file; name the files as above.

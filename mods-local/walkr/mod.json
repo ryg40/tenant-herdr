@@ -1,0 +1,6 @@
+{
+  "place": "right",
+  "size": 320,
+  "title": "Walkr",
+  "overlay": { "kind": "dialog", "width": 420, "height": 560 }
+}

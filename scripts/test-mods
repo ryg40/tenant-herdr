@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Run the tests of the local mods in mods-local/, and check each mod in a temporary copy.
+
+    scripts/test-mods [--unit] [--check] [--bin PATH] [--with-browser]
+
+--unit   Runs the Node tests of each folder of mods-local/ (also _lib/): every *.test.js file
+         at any depth of the folder, outside node_modules. One generated entry module imports
+         them all, and Node's module cache loads each file one time, also when test files
+         import each other, so each test runs one time. Then it runs
+         scripts/check-upstream-forks.mjs: it fails when a shipped mod that a local mod copies
+         changed since mods-local/UPSTREAM-BASES.json. When only one of these two files exists,
+         the run fails; when neither exists (a small test tree), the guard is skipped.
+--check  Runs `herdr-app check` on each mod of a temporary copy of mods-local/: the check
+         writes gpui-kit.d.ts and jsconfig.json into the folder that it checks, and the copy
+         keeps them out of the repository. A folder whose name starts with "_" is no mod.
+         A mod passes only when the binary exits 0 and prints `check passed: <folder>`.
+         browser needs a build with the servo feature, so it runs only with --with-browser.
+--bin    The herdr-app binary of --check. The default is ~/.local/share/herdr-app-fork/herdr-app
+         when that file exists.
+
+With neither --unit nor --check, both run. Each run has a scratch HOME and TMPDIR, removed at
+the end. Exit status: 0 when everything passes, 1 when a test or a check fails, 2 when the
+command cannot run (a bad argument, no binary, no node).
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MODS = ROOT / "mods-local"
+# The upgrade guard of the local copies of shipped mods and its record, run by --unit.
+GUARD = ROOT / "scripts/check-upstream-forks.mjs"
+RECORD = MODS / "UPSTREAM-BASES.json"
+DEFAULT_BIN = Path.home() / ".local/share/herdr-app-fork/herdr-app"
+# The summary lines of the spec reporter, for example "ℹ tests 90", after the color codes go.
+SUMMARY = re.compile(r"^\S+ (tests|pass|fail) (\d+)\s*$", re.M)
+COLOR = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+COUNTS = ("tests", "pass", "fail")
+# Without these the scratch HOME decides where the app, Mesa's shader cache and the tests write.
+UNSET = ("HERDR_APP_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+         "MESA_SHADER_CACHE_DIR", "MESA_GLSL_CACHE_DIR")
+
+
+def scratch_env(base):
+    env = {key: value for key, value in os.environ.items() if key not in UNSET}
+    for name in ("home", "tmp"):
+        (base / name).mkdir(parents=True)
+    env["HOME"] = str(base / "home")
+    env["TMPDIR"] = str(base / "tmp")
+    return env
+
+
+def folders(root):
+    return sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("."))
+
+
+def present(path):
+    """True when the path exists, also as a broken link."""
+    return path.exists() or path.is_symlink()
+
+
+def test_files(folder):
+    return sorted(p for p in folder.rglob("*.test.js") if "node_modules" not in p.relative_to(folder).parts)
+
+
+def unit(scratch):
+    totals = {key: 0 for key in COUNTS}
+    failed, unknown = [], []
+    for folder in folders(MODS):
+        name = folder.name
+        paths = test_files(folder)
+        if not paths:
+            print(f"--   {name}: no tests")
+            continue
+        base = scratch / "unit" / name
+        env = scratch_env(base)
+        entry = base / "entry.mjs"
+        entry.write_text("".join(f'import "{path.as_uri()}";\n' for path in paths), encoding="utf-8")
+        command = ["node", "--test", "--test-reporter=spec", str(entry)]
+        result = subprocess.run(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        counts = dict(SUMMARY.findall(COLOR.sub("", result.stdout)))
+        complete = all(key in counts for key in COUNTS)
+        if complete:
+            for key in COUNTS:
+                totals[key] += int(counts[key])
+            line = ", ".join(f"{counts[key]} {key}" for key in COUNTS)
+        else:
+            unknown.append(name)
+            line = "no complete test summary, counts unknown"
+        if result.returncode == 0 and complete:
+            print(f"ok   {name}: {line}")
+        else:
+            failed.append(name)
+            print(f"FAIL {name}: {line} (node exit {result.returncode})")
+            print(result.stdout.rstrip())
+    # A real checkout has both files. A missing guard must fail there, not pass in silence.
+    if present(GUARD) or present(RECORD):
+        if not GUARD.is_file():
+            failed.append("upstream-forks")
+            print("FAIL upstream-forks: scripts/check-upstream-forks.mjs is missing or no plain file")
+        else:
+            result = subprocess.run(["node", str(GUARD)], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if result.returncode == 0:
+                print("ok   upstream-forks: the shipped mods of the local copies are unchanged")
+            else:
+                failed.append("upstream-forks")
+                print(f"FAIL upstream-forks (exit {result.returncode})")
+                print(result.stdout.rstrip())
+    if unknown:
+        summary = f"counts unknown (no complete summary: {' '.join(unknown)})"
+    else:
+        summary = ", ".join(f"{totals[key]} {key}" for key in COUNTS)
+    print(f"unit: {summary}" + (f"; failed: {' '.join(failed)}" if failed else ""))
+    return not failed
+
+
+def passed(output, mod, cwd):
+    """True when the check, run in cwd, printed its completion line for this folder."""
+    prefix = "check passed: "
+    return any(line.startswith(prefix) and (cwd / line[len(prefix):].strip()).resolve() == mod.resolve()
+               for line in output.splitlines())
+
+
+def check(binary, with_browser, scratch):
+    copy = scratch / "mods"
+    shutil.copytree(MODS, copy, ignore=shutil.ignore_patterns("gpui-kit.d.ts", "jsconfig.json", "__pycache__"))
+    env = scratch_env(scratch / "check")
+    env["HERDR_APP_HOME"] = str(scratch / "check" / "app-home")
+    checked, failed = 0, []
+    for mod in folders(copy):
+        if mod.name.startswith("_"):
+            continue
+        if mod.name == "browser" and not with_browser:
+            print("--   browser: skipped, it needs a servo build (--with-browser checks it)")
+            continue
+        checked += 1
+        result = subprocess.run([str(binary), "check", str(mod)], cwd=scratch, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode == 0 and passed(result.stdout, mod, scratch):
+            print(f"ok   {mod.name}")
+        else:
+            failed.append(mod.name)
+            reason = f"exit {result.returncode}" if result.returncode else "exit 0, no `check passed` line for it"
+            print(f"FAIL {mod.name} ({reason})")
+            print(result.stdout.rstrip())
+    print(f"check: {checked} mods, {len(failed)} failed" + (f": {' '.join(failed)}" if failed else ""))
+    return not failed
+
+
+def stop(message):
+    print(f"test-mods: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def binary_of(path):
+    if path is None:
+        if not DEFAULT_BIN.is_file():
+            stop(f"no herdr-app binary at {DEFAULT_BIN}; pass --bin <path>")
+        return DEFAULT_BIN
+    binary = Path(path).expanduser().resolve()
+    if not (binary.is_file() and os.access(binary, os.X_OK)):
+        stop(f"--bin {path}: no executable file")
+    return binary
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="scripts/test-mods", description="Run the tests and checks of mods-local/.")
+    parser.add_argument("--unit", action="store_true", help="run the Node tests of each mod one time")
+    parser.add_argument("--check", action="store_true", help="run herdr-app check on a temporary copy of each mod")
+    parser.add_argument("--bin", metavar="PATH", help="the herdr-app binary of --check")
+    parser.add_argument("--with-browser", action="store_true", help="also check browser (needs a servo build)")
+    args = parser.parse_args()
+    run_unit = args.unit or not args.check
+    run_check = args.check or not args.unit
+    binary = binary_of(args.bin) if run_check else None
+    if run_unit and shutil.which("node") is None:
+        stop("no node on PATH")
+    scratch = Path(tempfile.mkdtemp(prefix="test-mods-"))
+    try:
+        ok = True
+        if run_unit:
+            ok = unit(scratch) and ok
+        if run_check:
+            ok = check(binary, args.with_browser, scratch) and ok
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+        if scratch.exists():
+            print(f"test-mods: could not remove {scratch}", file=sys.stderr)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

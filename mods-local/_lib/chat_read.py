@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+"""Read-only incremental transcript reader, shared in mods/_lib (chat-pane runs it).
+
+Standard library only. Prints one JSON object to stdout:
+  {
+    "ok": true,
+    "path": "/abs/path/to/session.jsonl" | null,
+    "reason": null | "no_claude_session" | "no_pi_session" | "ambiguous_pi_session"
+              | "no_agy_session" | "no_agy_transcript" | "agy_unsupported_system",
+    "guessed": false | true,
+    "found_by": "open_files" | "log"   (only for --agent agy with a path),
+    "file_id": "dev:ino" | null,
+    "reset": false,
+    "offset": 12345,
+    "size": 12345,
+    "eof": true,
+    "lines": ["{...}", ...]
+  }
+
+"guessed" is true only when a manually attached Pi session was found by the folder and time
+fallback (find_pi_transcript step 2): a best match, not proof. The chat sends nothing then.
+
+A Claude Code session is found by its ID only (--claude-id: the menu's launch ID, or the ID that
+the session reported in its desktop-chat record): <config root>/projects/*/<id>.jsonl, where the
+roots are CLAUDE_CONFIG_DIR and ~/.claude, or the path that the session reported (--claude-path)
+when it has that shape. No process of the computer is inspected.
+
+An agy (Antigravity CLI) session is found from its process, on Linux only (find_agy_transcript):
+--pid is the foreground process of the terminal and --shell-pid the process of the terminal. The
+reader reads only /proc of that process and of its parents, and ~/.gemini/antigravity-cli. It
+writes nothing.
+On another system it gives "agy_unsupported_system" and no session.
+"""
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import re
+import signal
+import stat
+import sys
+
+TIMEOUT_SECONDS = 8
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024
+HEADER_MAX_BYTES = 65536
+SKIP_SCAN_CHUNK = 65536
+CLOCK_SLACK = 2
+PI_HARNESSES = ("pi", "pi-bolt")
+SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9-]+\Z")
+SKIPPED_LONG_ENTRY = json.dumps({"type": "chat_pane_skipped", "reason": "long_entry"})
+# agy 1.5.20: the files of a conversation in the agy home, and the log line of the conversation that
+# the process shows (written at its start, after /fork and after /resume).
+AGY_HOME = ("~", ".gemini", "antigravity-cli")
+AGY_TRANSCRIPT = (".system_generated", "logs", "transcript_full.jsonl")
+# A log line: "I1129 05:15:40.059450    1512 conversation_manager.go:1282] Streaming conversation <id>".
+AGY_STREAMING_RE = re.compile(rb"[IWEF]\d{4} [0-9:.]+ +\d+ [^\]\s]+\] Streaming conversation ([A-Za-z0-9-]+)\s*\Z")
+AGY_LOG_MAX_BYTES = 16 * 1024 * 1024
+PROC_MAX_DEPTH = 64
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False))
+    sys.stdout.write("\n")
+
+
+def fail(error, code=1):
+    emit({"ok": False, "error": str(error), "guessed": False})
+    sys.exit(code)
+
+
+def parse_iso_epoch(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value / 1000.0 if value > 1e12 else float(value)
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def claude_config_roots():
+    """Claude Code's config folders: CLAUDE_CONFIG_DIR when set, then ~/.claude."""
+    out = []
+    for raw in (os.environ.get("CLAUDE_CONFIG_DIR"), "~/.claude"):
+        if not raw:
+            continue
+        try:
+            root = pathlib.Path(os.path.expanduser(raw)).resolve()
+        except OSError:
+            continue
+        if root not in out and root.is_dir():
+            out.append(root)
+    return out
+
+
+def claude_file_session(path):
+    """The sessionId of the first record that names one (within HEADER_MAX_BYTES), or None."""
+    try:
+        with open(path, "rb") as f:
+            return first_session_id(f)
+    except OSError:
+        return None
+
+
+def first_session_id(f):
+    """From the start of the open binary file `f`."""
+    seen = 0
+    while seen < HEADER_MAX_BYTES:
+        line = f.readline(HEADER_MAX_BYTES)
+        if not line:
+            return None
+        seen += len(line)
+        try:
+            d = json.loads(line)
+        except ValueError:
+            return None
+        if isinstance(d, dict) and "sessionId" in d:
+            return d["sessionId"] if isinstance(d["sessionId"], str) else None
+    return None
+
+
+def find_claude_transcript(session_id, hint_path):
+    """The transcript of Claude Code session `session_id`, found by its ID only.
+
+    Candidates: <root>/projects/*/<id>.jsonl for each config root (claude_config_roots), and
+    `hint_path` (the path that the session reported itself) when it has that same shape. A
+    candidate counts only when its first record that names a session names this one. Exactly one
+    distinct file: its path. None or more than one: no session (never a guess by folder or time).
+    """
+    if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(session_id):
+        return None, "no_claude_session"
+    name = f"{session_id}.jsonl"
+    cands = []
+    if isinstance(hint_path, str) and os.path.isabs(hint_path):
+        hint = pathlib.Path(hint_path)
+        if hint.name == name and hint.parent.parent.name == "projects":
+            cands.append(hint)
+    for root in claude_config_roots():
+        cands.extend(pathlib.Path(root, "projects").glob(f"*/{name}"))
+    found = set()
+    for cand in cands:
+        try:
+            real = cand.resolve()
+        except OSError:
+            continue
+        if real.name == name and real.is_file() and claude_file_session(real) == session_id:
+            found.add(str(real))
+    if len(found) == 1:
+        return found.pop(), None
+    return None, "no_claude_session"
+
+
+def pi_session_dir_name(cwd):
+    return "--" + re.sub(r"[/\\:]", "-", re.sub(r"^[/\\]", "", cwd)) + "--"
+
+
+def pi_agent_dirs():
+    home = pathlib.Path.home()
+    raw_dirs = [os.environ.get("PI_CODING_AGENT_DIR"), home / ".pi" / "agent"]
+    profiles = home / ".pi" / "profiles"
+    if profiles.is_dir():
+        raw_dirs.extend(sorted(profiles.glob("*")))
+    out = []
+    for d in raw_dirs:
+        if not d:
+            continue
+        try:
+            resolved = pathlib.Path(os.path.expanduser(str(d))).resolve()
+        except OSError:
+            continue
+        if resolved not in out and resolved.is_dir():
+            out.append(resolved)
+    return out
+
+
+def is_under_pi_roots(path, agent_dirs):
+    try:
+        resolved = pathlib.Path(path).resolve()
+    except OSError:
+        return False
+    if not resolved.is_file():
+        return False
+    for agent_dir in agent_dirs:
+        root = (agent_dir / "sessions").resolve()
+        try:
+            resolved.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def pi_header(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            first = f.readline(HEADER_MAX_BYTES)
+        d = json.loads(first)
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) and d.get("type") == "session" else None
+
+
+def pi_header_cwd(header):
+    if not isinstance(header, dict) or not header.get("cwd"):
+        return None
+    try:
+        return os.path.realpath(str(header["cwd"]))
+    except OSError:
+        return None
+
+
+def pi_newer_session(path, started, agent_dirs):
+    """True when another session file in the same session folder has a later header timestamp."""
+    folder = pathlib.Path(path).parent
+    try:
+        me = pathlib.Path(path).resolve()
+    except OSError:
+        return True
+    search_dirs = {folder} | {pathlib.Path(a, "sessions", folder.name) for a in agent_dirs}
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for other in d.glob("*.jsonl"):
+            try:
+                if other.resolve() == me:
+                    continue
+            except OSError:
+                continue
+            when = parse_iso_epoch((pi_header(other) or {}).get("timestamp"))
+            if when is not None and when > started:
+                return True
+    return False
+
+
+def saved_pi_record_path(address, name, created_ms, real_cwds, agent_dirs):
+    """Validate a saved Herdr-skill Pi session record using _common.py rules.
+
+    The core can give the address to a new terminal later, so the record counts only when it is
+    not earlier than the start of this terminal (`created_ms`, CLOCK_SLACK seconds of slack), as
+    _common.py core_record does. Without a creation time the record cannot be tied to this
+    terminal and does not count.
+    """
+    if not address or not real_cwds:
+        return None
+    if isinstance(created_ms, bool) or not isinstance(created_ms, (int, float)) or not created_ms > 0:
+        return None
+    state_dir = os.environ.get("HERDR_SKILL_STATE_DIR") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+        "herdr-skill",
+    )
+    rec_path = os.path.join(state_dir, "panes", address.replace(":", "_").replace("/", "_") + ".json")
+    try:
+        with open(rec_path, encoding="utf-8") as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    saved = rec.get("pi_session")
+    if (
+        not isinstance(saved, dict)
+        or rec.get("pane_id") != address
+        or saved.get("pane_id") != address
+        or rec.get("harness") not in PI_HARNESSES
+    ):
+        return None
+    rec_name = rec.get("name")
+    if name is not None and rec_name != name:
+        return None
+    if rec_name is not None and name is None:
+        return None
+    path = saved.get("path")
+    if not isinstance(path, str) or not os.path.isfile(path) or not is_under_pi_roots(path, agent_dirs):
+        return None
+    hdr = pi_header(path)
+    hcwd = pi_header_cwd(hdr)
+    if hcwd is None or hcwd != saved.get("cwd") or hcwd not in real_cwds:
+        return None
+    started = parse_iso_epoch((hdr or {}).get("timestamp"))
+    created = rec.get("created_at_epoch")
+    if (
+        started is None
+        or isinstance(created, bool)
+        or not isinstance(created, (int, float))
+        or not created >= created_ms / 1000.0 - CLOCK_SLACK
+        or started < created - CLOCK_SLACK
+        or pi_newer_session(path, started, agent_dirs)
+    ):
+        return None
+    return os.path.realpath(path)
+
+
+def find_pi_transcript(address, name, created_ms, cwds):
+    """Fail-closed Pi session discovery. Returns (path, reason, guessed).
+
+    1. Validated saved record (matching _common.py rules, bounded to Pi session roots), not
+       earlier than this terminal (created_ms). An older record is of an earlier terminal with
+       the same address and does not count.
+    2. Otherwise accept ONLY when exactly ONE session file with the terminal's cwd in its
+       header was written at or after the terminal's start (created_ms). This is a guess
+       (guessed=True): another Pi of the same folder can have written that file.
+    Never chooses by newest write time.
+    """
+    real_cwds = set()
+    for c in cwds:
+        try:
+            real_cwds.add(os.path.realpath(c))
+        except OSError:
+            pass
+    if not real_cwds:
+        return None, "no_pi_session", False
+    agent_dirs = pi_agent_dirs()
+    saved = saved_pi_record_path(address, name, created_ms, real_cwds, agent_dirs)
+    if saved:
+        return saved, None, False
+
+    if isinstance(created_ms, bool) or not isinstance(created_ms, (int, float)) or not created_ms > 0:
+        return None, "no_pi_session", False
+    start_epoch = created_ms / 1000.0
+
+    names = {pi_session_dir_name(c) for c in set(cwds) | real_cwds if c}
+    matches = []
+    seen = set()
+    for agent_dir in agent_dirs:
+        for dir_name in names:
+            folder = pathlib.Path(agent_dir, "sessions", dir_name)
+            if not folder.is_dir():
+                continue
+            for cand in folder.glob("*.jsonl"):
+                try:
+                    key = cand.resolve()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    st = cand.stat()
+                except OSError:
+                    continue
+                if not is_under_pi_roots(key, agent_dirs):
+                    continue
+                if st.st_mtime < start_epoch - CLOCK_SLACK:
+                    continue
+                hdr = pi_header(cand)
+                if pi_header_cwd(hdr) not in real_cwds:
+                    continue
+                started = parse_iso_epoch((hdr or {}).get("timestamp"))
+                if started is None or started < start_epoch - CLOCK_SLACK:
+                    continue
+                matches.append(str(key))
+    if len(matches) == 1:
+        return matches[0], None, True
+    if len(matches) > 1:
+        return None, "ambiguous_pi_session", False
+    return None, "no_pi_session", False
+
+
+def proc_is_agy(pid):
+    """True when /proc/<pid> runs agy: its comm, or the file name of its argv[0]."""
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+            if f.read().strip() == "agy":
+                return True
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv0 = f.read().split(b"\0", 1)[0].decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    return os.path.basename(argv0) == "agy"
+
+
+def proc_parent(pid):
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            fields = f.read().rsplit(")", 1)[-1].split()
+        return int(fields[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def proc_in_terminal(pid, shell_pid):
+    """True when `pid` is the process of the terminal (`shell_pid`) or one of its descendants."""
+    cur = pid
+    for _ in range(PROC_MAX_DEPTH):
+        if cur == shell_pid:
+            return True
+        cur = proc_parent(cur)
+        if not cur:
+            return False
+    return False
+
+
+def agy_open_ids(pid, home):
+    """(lock IDs, database IDs): the presence/<id>.lock and conversations/<id>.db files that `pid`
+    holds open in the agy home, or (None, None) when its open files cannot be read."""
+    fd_dir = f"/proc/{pid}/fd"
+    try:
+        names = os.listdir(fd_dir)
+    except OSError:
+        return None, None
+    locks, dbs = set(), set()
+    kinds = ((os.path.join(home, "presence"), ".lock", locks), (os.path.join(home, "conversations"), ".db", dbs))
+    for name in names:
+        try:
+            target = os.readlink(os.path.join(fd_dir, name))
+        except OSError:
+            continue
+        folder, leaf = os.path.split(target)
+        for kind_folder, suffix, found in kinds:
+            # A deleted file reads as "<path> (deleted)" and matches no suffix.
+            if folder == kind_folder and leaf.endswith(suffix) and SESSION_ID_RE.fullmatch(leaf[: -len(suffix)]):
+                found.add(leaf[: -len(suffix)])
+    return locks, dbs
+
+
+def agy_log_id(pid, home):
+    """The ID of the last `Streaming conversation <id>` line of the process log, or None.
+
+    agy writes its log to the file of its stdout and stderr in <agy home>/log/.
+    """
+    log_dir = os.path.join(home, "log")
+    seen = set()
+    last = None
+    for fd in ("2", "1"):
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target in seen or os.path.dirname(target) != log_dir:
+            continue
+        seen.add(target)
+        try:
+            with open(target, "rb") as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_size > AGY_LOG_MAX_BYTES:
+                    f.seek(st.st_size - AGY_LOG_MAX_BYTES)
+                    f.readline()
+                for line in f:
+                    m = AGY_STREAMING_RE.match(line)
+                    if m:
+                        last = m.group(1).decode("ascii")
+        except OSError:
+            continue
+        if last:
+            return last
+    return last
+
+
+def find_agy_transcript(pid, shell_pid):
+    """The transcript of the agy conversation of a terminal. Returns (path, reason, found_by).
+
+    Linux only. `pid` (the foreground process of the terminal) must run agy and be `shell_pid` (the
+    process of the terminal) or one of its descendants. Else there is no session: the reader never
+    looks for another conversation of the folder. The conversation is
+      1. the one presence lock that the process holds open ("open_files"); with no lock open, the
+         one conversation database, but only when the log names no conversation;
+      2. else the last `Streaming conversation <id>` line of the process log ("log"), when that
+         conversation is open or none is.
+    The transcript is <agy home>/brain/<id>/.system_generated/logs/transcript_full.jsonl.
+    """
+    if not sys.platform.startswith("linux") or not os.path.isdir("/proc/self/fd"):
+        return None, "agy_unsupported_system", None
+    if not (isinstance(pid, int) and pid > 0 and isinstance(shell_pid, int) and shell_pid > 0):
+        return None, "no_agy_session", None
+    if not proc_is_agy(pid) or not proc_in_terminal(pid, shell_pid):
+        return None, "no_agy_session", None
+    home = os.path.realpath(os.path.expanduser(os.path.join(*AGY_HOME)))
+    locks, dbs = agy_open_ids(pid, home)
+    if locks is None:
+        return None, "no_agy_session", None
+    conv, found_by = None, None
+    if len(locks) == 1:
+        conv, found_by = next(iter(locks)), "open_files"
+    else:
+        logged = agy_log_id(pid, home)
+        open_ids = locks or dbs
+        if logged and (not open_ids or logged in open_ids):
+            conv, found_by = logged, "log"
+        elif not logged and not locks and len(dbs) == 1:
+            conv, found_by = next(iter(dbs)), "open_files"
+    # The process can end during the search, and its ID go to another process.
+    if conv is None or not proc_is_agy(pid) or not proc_in_terminal(pid, shell_pid):
+        return None, "no_agy_session", None
+    path = os.path.join(home, "brain", conv, *AGY_TRANSCRIPT)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None, "no_agy_transcript", None
+    if not stat.S_ISREG(st.st_mode) or os.path.realpath(path) != path:
+        return None, "no_agy_transcript", None
+    return path, None, found_by
+
+
+def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, verify_only=False, claude_id=None):
+    """Open once, fstat the open file, verify identity, and return only complete records."""
+    try:
+        f = open(path, "rb")
+    except OSError as exc:
+        fail(f"cannot open transcript: {exc}")
+    with f:
+        try:
+            st = os.fstat(f.fileno())
+        except OSError as exc:
+            fail(f"cannot stat transcript: {exc}")
+        if pi_id is not None:
+            # Check the same open file we read, including for a pre-send identity check.
+            try:
+                header = json.loads(f.readline(HEADER_MAX_BYTES))
+            except (ValueError, OSError):
+                header = None
+            if not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != pi_id:
+                fail("Pi session header does not match the live agent.")
+        if claude_id is not None:
+            # The file of the read names the session too, not only the file that the search found.
+            try:
+                named = first_session_id(f)
+            except OSError:
+                named = None
+            if named != claude_id:
+                fail("Claude Code session file does not match the live agent.")
+        file_id = f"{st.st_dev}:{st.st_ino}"
+        size = st.st_size
+        if verify_only:
+            return [], offset, size, True, False, file_id
+        reset = False
+        if expected_file_id and expected_file_id != file_id:
+            offset = 0
+            reset = True
+        elif offset < 0 or offset > size:
+            offset = 0
+            reset = True
+        if offset == size:
+            return [], offset, size, True, reset, file_id
+
+        to_read = min(max_bytes, size - offset)
+        try:
+            f.seek(offset)
+            chunk = f.read(to_read)
+        except OSError as exc:
+            fail(f"cannot read transcript: {exc}")
+
+        last_nl = chunk.rfind(b"\n")
+        if last_nl != -1:
+            complete = chunk[: last_nl + 1]
+            next_offset = offset + len(complete)
+            lines = []
+            for raw_line in complete.splitlines():
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if text:
+                    lines.append(text)
+            return lines, next_offset, size, next_offset >= size, reset, file_id
+
+        # No newline in chunk: either a short incomplete tail at EOF, or a record exceeding max_bytes.
+        if len(chunk) < max_bytes:
+            return [], offset, size, True, reset, file_id
+
+        # Oversized single record: scan forward in the open file to its newline and emit a skip marker.
+        pos = offset + len(chunk)
+        while pos < size:
+            try:
+                more = f.read(min(SKIP_SCAN_CHUNK, size - pos))
+            except OSError as exc:
+                fail(f"cannot read transcript: {exc}")
+            if not more:
+                break
+            nl = more.find(b"\n")
+            if nl != -1:
+                next_offset = pos + nl + 1
+                return [SKIPPED_LONG_ENTRY], next_offset, size, next_offset >= size, reset, file_id
+            pos += len(more)
+
+        # Oversized line has no terminating newline yet; wait without returning a fragment.
+        return [], offset, size, True, reset, file_id
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--agent", choices=("claude", "pi", "agy"), default=None)
+    p.add_argument("--pi-id")
+    p.add_argument("--pi-path")
+    p.add_argument("--claude-id")
+    p.add_argument("--claude-path")
+    p.add_argument("--verify-only", action="store_true")
+    p.add_argument("--file", default=None)
+    p.add_argument("--path", default=None)
+    p.add_argument("--file-id", default=None)
+    p.add_argument("--created-ms", type=float, default=None)
+    p.add_argument("--name", default=None)
+    p.add_argument("--cwd", default=None)
+    p.add_argument("--fg-cwd", default=None)
+    p.add_argument("--address", default=None)
+    p.add_argument("--pid", type=int, default=None)
+    p.add_argument("--shell-pid", type=int, default=None)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+    return p.parse_args(argv)
+
+
+def main(argv=None):
+    if hasattr(signal, "SIGALRM"):
+        signal.signal(signal.SIGALRM, lambda *_: fail("timed out", code=4))
+        signal.alarm(TIMEOUT_SECONDS)
+
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    max_bytes = max(4096, min(args.max_bytes, 6 * 1024 * 1024))
+    guessed = False
+    found_by = None
+
+    if args.file:
+        target_path = os.path.expanduser(args.file)
+        if not os.path.isfile(target_path):
+            fail("transcript file not found")
+    else:
+        if not args.agent:
+            fail("missing --agent or --file", code=2)
+        cwds = [c for c in (args.fg_cwd, args.cwd) if c]
+        if args.agent == "claude":
+            target_path, missing_reason = find_claude_transcript(args.claude_id, args.claude_path)
+        elif args.agent == "agy":
+            target_path, missing_reason, found_by = find_agy_transcript(args.pid, args.shell_pid)
+        elif args.pi_id is not None or args.pi_path is not None:
+            if not args.pi_id or not args.pi_path or not os.path.isabs(args.pi_path):
+                fail("Incomplete Pi session binding.")
+            target_path = os.path.realpath(args.pi_path)
+            missing_reason = "no_pi_session"
+            if not os.path.exists(target_path):
+                target_path = None
+            elif not is_under_pi_roots(target_path, pi_agent_dirs()):
+                fail("Pi session is outside the supported session folders.")
+        else:
+            target_path, missing_reason, guessed = find_pi_transcript(
+                args.address, args.name, args.created_ms, cwds
+            )
+        if not target_path:
+            emit({
+                "ok": True,
+                "path": None,
+                "reason": missing_reason,
+                "guessed": False,
+                "file_id": None,
+                "reset": False,
+                "offset": 0,
+                "size": 0,
+                "eof": True,
+                "lines": [],
+            })
+            return
+
+    known_path = args.path or ""
+    offset = args.offset
+    expected_file_id = args.file_id or None
+    reset_from_switch = False
+    if known_path and known_path != target_path:
+        offset = 0
+        expected_file_id = None
+        reset_from_switch = True
+
+    lines, next_offset, size, eof, reset_from_file, file_id = read_from_offset(
+        target_path, offset, expected_file_id, max_bytes, args.pi_id, args.verify_only,
+        args.claude_id if args.agent == "claude" and not args.file else None,
+    )
+    out = {
+        "ok": True,
+        "path": target_path,
+        "reason": None,
+        "guessed": guessed,
+        "file_id": file_id,
+        "reset": reset_from_switch or reset_from_file,
+        "offset": next_offset,
+        "size": size,
+        "eof": eof,
+        "lines": lines,
+    }
+    if found_by:
+        out["found_by"] = found_by
+    emit(out)
+
+
+if __name__ == "__main__":
+    main()

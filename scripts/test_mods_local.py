@@ -1,0 +1,369 @@
+"""Tests of scripts/mods-local, on a copy of the tool beside a small checkout, with a temporary
+app home, HOME, TMPDIR and Claude Code config folder.
+
+Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_mods_local.py
+"""
+import json
+import os
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent / "mods-local"
+# Runs the tool with a stand-in for a full disk: the first write of the record after the file
+# WATCHED (in a target of the install) changed in the home fails.
+RECORD_FAILS = """
+import errno, os, runpy, sys
+tool, watched = sys.argv[1], sys.argv[2]
+first, real, fired = open(watched, "rb").read(), os.replace, []
+def changed():
+    try:
+        with open(watched, "rb") as handle:
+            return handle.read() != first
+    except OSError:
+        return False
+def replace(src, dst, *args, **kwargs):
+    if os.path.basename(os.fspath(dst)) == ".local-mods-installed.json" and not fired and changed():
+        fired.append(True)
+        raise OSError(errno.ENOSPC, "No space left on device (a stand-in of the test)")
+    return real(src, dst, *args, **kwargs)
+os.replace = replace
+sys.argv = [tool] + sys.argv[3:]
+runpy.run_path(tool, run_name="__main__")
+"""
+TEMPLATE = {"id": "root", "type": "row", "theme": "tokyo-pill", "gap": 8, "children": [
+    {"id": "spaces", "type": "block", "content": {"mod": "spaces-status", "props": {"helper": "h"}}}]}
+
+
+def personal_layout(with_role_set):
+    children = [{"id": "spaces", "type": "block", "content": {"mod": "spaces-status"}}]
+    if with_role_set:
+        children.append({"id": "rs-block", "type": "block", "content": {"mod": "role-set", "props": {"helper": "my-helper"}},
+                         "size": {"px": 0}, "hidden": True})
+    return json.dumps({"id": "root", "type": "row", "theme": "tokyo-pill", "gap": 8, "children": children}, indent=2) + "\n"
+
+
+def rail_layout():
+    """A pill layout whose right rail (the node right) holds one block, as in layouts-local/."""
+    rail = {"id": "right-panels", "type": "column", "gap": 8, "children": [
+        {"id": "walkr", "type": "block", "content": {"mod": "walkr"}, "size": {"weight": 1}, "min": 42}]}
+    return json.dumps({"id": "root", "type": "row", "theme": "tokyo-pill", "gap": 8, "children": [
+        {"id": "spaces", "type": "block", "content": {"mod": "spaces-status"}},
+        {"id": "right", "type": "stack", "active": "right-panels", "children": [rail]}]}, indent=2) + "\n"
+
+
+def panel_blocks(path):
+    """(mod, inside the node right, hidden) of each block of a panel mod in a layout file."""
+    def walk(node, in_rail):
+        in_rail = in_rail or node.get("id") == "right"
+        content = node.get("content") if isinstance(node.get("content"), dict) else {}
+        if node.get("type") == "block" and content.get("mod") in ("todo-panel", "timeline-panel"):
+            yield content["mod"], in_rail, node.get("hidden") is True
+        for child in node.get("children", []) + node.get("floating", []):
+            yield from walk(child, in_rail)
+    return sorted(walk(json.loads(path.read_text(encoding="utf-8")), False))
+
+
+def tree(root, times=False):
+    """Each entry below root, without following a link: its type and content (and times)."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(dirpath) / name
+            info = os.lstat(path)
+            rel = path.relative_to(root).as_posix()
+            if stat.S_ISLNK(info.st_mode):
+                out[rel] = ("link", os.readlink(path))
+            elif stat.S_ISDIR(info.st_mode):
+                out[rel] = ("dir", info.st_mtime_ns if times else None)
+            else:
+                out[rel] = ("file", path.read_bytes(), stat.S_IMODE(info.st_mode), info.st_mtime_ns if times else None)
+    if times:
+        out["."] = os.lstat(root).st_mtime_ns
+    return out
+
+
+class ModsLocal(unittest.TestCase):
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="mods-local-test-"))
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
+        self.repo = self.scratch / "repo"
+        (self.repo / "scripts").mkdir(parents=True)
+        shutil.copy2(TOOL, self.repo / "scripts/mods-local")
+        self.src("mods-local/_lib/shared.js", "export const shared = 1;\n")
+        self.src("mods-local/a/main.js", 'import { shared } from "../_lib/shared.js";\nexport default shared;\n')
+        self.src("mods-local/a/mod.json", "{}\n")
+        self.src("mods-local/a/test/a.test.js", "// not installed\n")
+        self.src("mods-local/a/.gitignore", "gpui-kit.d.ts\n")
+        self.src("mods-local/chat-pane/main.js", "export default {};\n")
+        self.src("mods-local/chat-pane/mod.json", "{}\n")
+        self.src("mods-local/chat-pane/claude-session.py", "import sys\nsys.exit(0)\n")
+        self.src("mods-local/spaces-status/main.js", "export default {};\n")
+        self.src("mods-local/spaces-status/mod.json", "{}\n")
+        self.src("mods-local/UPSTREAM-BASES.json", "{}\n")
+        self.src("themes-local/t.json", '{"name": "t"}\n')
+        self.src("layouts-local/tenant-pill.json", json.dumps(TEMPLATE, indent=2) + "\n")
+        # The ' in the name checks the quoting of the hook command.
+        self.home = self.scratch / "app home's"
+        self.home.mkdir()
+        self.config = self.scratch / "claude-config"
+        self.config.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if k not in ("HERDR_APP_HOME", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")}
+        for name in ("user-home", "tmp"):
+            (self.scratch / name).mkdir()
+        self.env.update(HOME=str(self.scratch / "user-home"), TMPDIR=str(self.scratch / "tmp"),
+                        PYTHONDONTWRITEBYTECODE="1", GIT_CEILING_DIRECTORIES=str(self.scratch))
+
+    def src(self, rel, text):
+        self.write(self.repo / rel, text)
+
+    def write(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def tool(self, *args, home=True):
+        command = [sys.executable, str(self.repo / "scripts/mods-local"), *args]
+        if home:
+            command += ["--home", str(self.home)]
+        return subprocess.run(command, capture_output=True, text=True, env=self.env, timeout=120)
+
+    def ok(self, *args):
+        result = self.tool(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def home_state(self):
+        state = tree(self.home)
+        return {k: v for k, v in state.items() if not k.startswith(".local-mods-backups")}
+
+    def outside_home(self):
+        """The scratch folder without the app home: what a command must not change."""
+        name = self.home.name
+        return {k: v for k, v in tree(self.scratch, times=True).items() if k != name and not k.startswith(name + "/")}
+
+    def panels(self):
+        for name in ("todo-panel", "timeline-panel"):
+            self.src(f"mods-local/{name}/main.js", f"// a stand-in of {name}\nexport default {{}};\n")
+            self.src(f"mods-local/{name}/mod.json", "{}\n")
+
+    def test_a_panel_flag_installs_its_panel_and_without_the_flag_the_panel_is_skipped(self):
+        self.panels()
+        self.ok("install")
+        self.assertTrue((self.home / "mods/a/main.js").is_file())
+        for name in ("todo-panel", "timeline-panel", "browser"):
+            self.assertFalse(os.path.lexists(self.home / "mods" / name), name)
+        self.ok("install", "--with-todo-panel")
+        self.assertEqual((self.home / "mods/todo-panel/main.js").read_bytes(),
+                         (self.repo / "mods-local/todo-panel/main.js").read_bytes())
+        self.assertFalse(os.path.lexists(self.home / "mods/timeline-panel"))
+
+    def test_layout_plan_adds_one_hidden_block_of_each_installed_panel_and_rollback_restores_the_layout(self):
+        self.panels()
+        layout, twin = self.home / "layouts/personal.json", self.home / "layouts/personal-hairline.json"
+        self.write(layout, rail_layout())
+        before, outside = self.home_state(), self.outside_home()
+        self.ok("install", "--with-todo-panel")
+        self.ok("layout-plan", "personal", "--apply")
+        # The twin is a new file, made from the new layout: it gets the same block.
+        for path in (layout, twin):
+            self.assertEqual(panel_blocks(path), [("todo-panel", True, True)], path.name)
+        self.ok("layout-plan", "personal", "--apply")
+        for path in (layout, twin):
+            self.assertEqual(panel_blocks(path), [("todo-panel", True, True)], f"second run: {path.name}")
+        # A panel installed later: its block goes into the layout and into the twin that exists now.
+        self.ok("install", "--with-todo-panel", "--with-timeline-panel")
+        self.ok("layout-plan", "personal", "--apply")
+        for path in (layout, twin):
+            self.assertEqual(panel_blocks(path), [("timeline-panel", True, True), ("todo-panel", True, True)], path.name)
+        self.ok("rollback")
+        self.assertEqual(self.home_state(), before)
+        self.assertEqual(self.outside_home(), outside)
+
+    def test_plans_without_apply_write_nothing(self):
+        self.ok("install")  # a home with a record, for rollback --dry-run
+        self.src("mods-local/a/main.js", "export default 2;\n")  # the checkout moves on
+        self.write(self.home / "mods/role-set/main.js", "old\n")
+        self.write(self.home / "layouts/personal.json", personal_layout(with_role_set=True))
+        self.write(self.config / "settings.json", '{\n  "model": "x"\n}\n')
+        before = tree(self.scratch, times=True)
+        for args, codes in ((("install", "--dry-run"), {0}), (("diff",), {1}), (("layout-plan", "personal"), {0}),
+                            (("claude-hook", "--config", str(self.config)), {0}), (("rollback", "--dry-run"), {0})):
+            result = self.tool(*args)
+            self.assertIn(result.returncode, codes, f"{args}: {result.stdout}{result.stderr}")
+            self.assertEqual(tree(self.scratch, times=True), before, f"{args} wrote something")
+
+    def test_install_keeps_a_personal_layout_and_a_second_install_changes_nothing(self):
+        mine = '{"id": "root", "type": "column", "children": []}\n'
+        self.write(self.home / "layouts/tenant-pill.json", mine)
+        self.ok("install")
+        self.assertEqual((self.home / "layouts/tenant-pill.json").read_text(encoding="utf-8"), mine)
+        self.assertTrue((self.home / "mods/a/main.js").is_file())
+        first = self.home_state()
+        self.ok("install")
+        self.assertEqual(self.home_state(), first)
+
+    def test_diff_names_a_stale_role_set_block(self):
+        self.ok("install")
+        layout = self.home / "layouts/personal.json"
+        self.write(layout, personal_layout(with_role_set=False).replace('"spaces-status"', '"spaces-status", "props": {"helper": "h"}'))
+        result = self.tool("diff")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.write(layout, personal_layout(with_role_set=True))
+        result = self.tool("diff")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("layouts/personal.json", result.stdout)
+        self.assertIn("rs-block", result.stdout)
+
+    def test_rollback_restores_the_home_and_refuses_after_an_edit(self):
+        self.write(self.home / "mods/role-set/main.js", "the retired mod\n")
+        self.write(self.home / "mods/a/main.js", "an older a\n")
+        self.write(self.home / "mods/a/stale.js", "a file that the checkout no longer has\n")
+        self.write(self.home / "themes/t.json", '{"name": "older t"}\n')
+        self.write(self.home / "layouts/personal.json", personal_layout(with_role_set=True))
+        before = self.home_state()
+        self.ok("install")
+        self.assertFalse(os.path.lexists(self.home / "mods/role-set"))
+        self.assertFalse(os.path.lexists(self.home / "mods/a/stale.js"))
+        installed = self.home / "mods/a/main.js"
+        text = installed.read_text(encoding="utf-8")
+        installed.write_text(text + "// an edit after the install\n", encoding="utf-8")
+        edited = tree(self.home)
+        result = self.tool("rollback")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(tree(self.home), edited)
+        installed.write_text(text, encoding="utf-8")
+        self.ok("rollback")
+        self.assertEqual(self.home_state(), before)
+
+    def test_install_replaces_a_linked_mod_folder_and_writes_nothing_through_the_link(self):
+        outside = self.scratch / "outside/a"
+        self.write(outside / "main.js", "a mod folder outside the home\n")
+        (self.home / "mods").mkdir()
+        (self.home / "mods/a").symlink_to(outside, target_is_directory=True)
+        out_before = tree(self.scratch / "outside", times=True)
+        self.ok("install")
+        self.assertEqual(tree(self.scratch / "outside", times=True), out_before)
+        target = self.home / "mods/a"
+        self.assertFalse(target.is_symlink())
+        self.assertEqual((target / "main.js").read_bytes(), (self.repo / "mods-local/a/main.js").read_bytes())
+        self.ok("rollback")
+        self.assertEqual(os.readlink(target), str(outside))
+        self.assertEqual(tree(self.scratch / "outside", times=True), out_before)
+
+    def test_claude_hook_keeps_the_other_settings_and_adds_the_hook_once(self):
+        self.ok("install")
+        settings = self.config / "settings.json"
+        other = {"model": "x", "env": {"A": "b"}, "permissions": {"allow": ["Bash(ls)"]},
+                 "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]}],
+                           "SessionStart": [{"hooks": [{"type": "command", "command": "other"}]}]}}
+        self.write(settings, json.dumps(other, indent=2) + "\n")
+        os.chmod(settings, 0o644)
+        first = settings.read_bytes()
+        self.ok("claude-hook", "--config", str(self.config), "--apply")
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        for key in ("model", "env", "permissions"):
+            self.assertEqual(data[key], other[key])
+        self.assertEqual(data["hooks"]["PreToolUse"], other["hooks"]["PreToolUse"])
+        # The text of the + menu (chat-pane startup.js claudeHookSettings): the same text runs once.
+        hook = str(self.home / "mods/chat-pane/claude-session.py")
+        command = "python3 -I '" + hook.replace("'", "'\\''") + "'"
+        for event in ("SessionStart", "SessionEnd"):
+            commands = [h["command"] for group in data["hooks"][event] for h in group["hooks"]]
+            self.assertEqual(commands.count(command), 1, event)
+        self.assertIn(other["hooks"]["SessionStart"][0], data["hooks"]["SessionStart"])
+        written = settings.read_bytes()
+        self.ok("claude-hook", "--config", str(self.config), "--apply")
+        self.assertEqual(settings.read_bytes(), written)
+        # The owner narrows the mode after the hook went in: rollback gives the bytes back, no bit.
+        os.chmod(settings, 0o600)
+        self.ok("rollback")
+        self.assertEqual(settings.read_bytes(), first)
+        self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+
+    def test_rollback_in_a_copy_of_the_home_leaves_the_settings_of_the_first_home(self):
+        self.ok("install")
+        self.ok("claude-hook", "--config", str(self.config), "--apply")
+        settings = self.config / "settings.json"
+        written = settings.read_bytes()
+        clone = self.scratch / "a copy of the home"
+        shutil.copytree(self.home, clone, symlinks=True)
+        result = self.tool("rollback", "--home", str(clone), home=False)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(os.path.lexists(clone / "mods/a"), result.stdout)
+        self.assertTrue(settings.is_file(), result.stdout)
+        self.assertEqual(settings.read_bytes(), written)
+
+    def test_a_record_that_names_a_path_outside_the_managed_folders_is_refused(self):
+        record = self.home / ".local-mods-installed.json"
+        victim = self.scratch / "an empty folder of the owner"
+        outside = self.scratch / "outside"
+        for damage in ("created", "target"):
+            with self.subTest(damage):
+                if not record.exists():
+                    self.ok("install")
+                    good = json.loads(record.read_text(encoding="utf-8"))
+                data = json.loads(json.dumps(good))
+                victim.mkdir(exist_ok=True)
+                shutil.copytree(self.home / "mods/a", outside / "a", dirs_exist_ok=True)
+                if damage == "created":
+                    data["created"] = data.get("created", []) + [os.path.relpath(victim, self.home)]
+                else:
+                    data["targets"][os.path.relpath(outside / "a", self.home)] = data["targets"].pop("mods/a")
+                record.write_text(json.dumps(data), encoding="utf-8")
+                home_before, outside_before = tree(self.home), tree(outside, times=True)
+                result = self.tool("rollback")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(victim.is_dir())
+                self.assertEqual(tree(outside, times=True), outside_before)
+                self.assertEqual(tree(self.home), home_before)
+
+    def test_an_install_whose_record_cannot_be_written_can_be_rolled_back(self):
+        self.write(self.home / "mods/a/main.js", "an older a\n")
+        self.write(self.home / "themes/t.json", '{"name": "older t"}\n')
+        (self.home / ".local-mods-backups").mkdir()
+        before = self.home_state()
+        if os.geteuid() != 0:
+            with self.subTest("the home root is read-only: the record cannot be written at all"):
+                os.chmod(self.home, 0o555)
+                try:
+                    result = self.tool("install")
+                finally:
+                    os.chmod(self.home, 0o755)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.ok("rollback")
+                self.assertEqual(self.home_state(), before)
+        with self.subTest("the record write after mods/a changed fails (a stand-in for a full disk)"):
+            runner = self.scratch / "record-fails.py"
+            runner.write_text(RECORD_FAILS, encoding="utf-8")
+            command = [sys.executable, str(runner), str(self.repo / "scripts/mods-local"), str(self.home / "mods/a/main.js"),
+                       "install", "--home", str(self.home)]
+            result = subprocess.run(command, capture_output=True, text=True, env=self.env, timeout=120)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.ok("rollback")
+            self.assertEqual(self.home_state(), before)
+
+    def test_a_target_that_changes_after_the_plan_is_not_overwritten(self):
+        self.write(self.home / "mods/a/main.js", "an older a\n")
+        (self.home / "themes").mkdir()
+        edit = "the owner edits a after the plan\n"
+        theme = '{"name": "a theme that the owner made after the plan"}\n'
+        # A stand-in for herdr-app check: it passes, and the home changes while it runs.
+        stand_in = self.scratch / "check-stand-in"
+        stand_in.write_text("#!/bin/sh\n"
+                            f"printf '%s' {shlex.quote(edit)} > {shlex.quote(str(self.home / 'mods/a/main.js'))}\n"
+                            f"printf '%s' {shlex.quote(theme)} > {shlex.quote(str(self.home / 'themes/t.json'))}\n"
+                            'echo "check passed: $2"\n', encoding="utf-8")
+        stand_in.chmod(0o755)
+        result = self.tool("install", "--bin", str(stand_in))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.home / "mods/a/main.js").read_text(encoding="utf-8"), edit, result.stdout)
+        self.assertEqual((self.home / "themes/t.json").read_text(encoding="utf-8"), theme, result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

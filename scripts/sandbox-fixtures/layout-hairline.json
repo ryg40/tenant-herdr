@@ -1,0 +1,115 @@
+{
+  "id": "root",
+  "type": "row",
+  "theme": "obsidian-hairline",
+  "background": "canvas",
+  "titlebar": "none",
+  "gap": 0,
+  "padding": 0,
+  "divider": { "width": 1, "color": "border" },
+  "children": [
+    {
+      "id": "sidebar",
+      "type": "column",
+      "size": { "px": 260 },
+      "min": 44,
+      "max": 480,
+      "background": "chrome",
+      "resizable": false,
+      "radius": 0,
+      "children": [
+        { "id": "brand", "type": "block", "content": { "mod": "workspace-chrome-local" }, "size": { "px": 46 }, "window_drag": true },
+        { "id": "overview-entry", "type": "block", "content": { "mod": "overview", "props": { "view": "entry" } }, "size": { "px": 34 } },
+        { "id": "overview", "type": "block", "title": "Overview", "hidden": true, "content": { "mod": "overview", "props": { "view": "panel", "close_on_focus": true } }, "size": { "weight": 0.5 } },
+        {
+          "id": "sidebar-lists",
+          "type": "column",
+          "size": { "weight": 1 },
+          "children": [
+            { "id": "sidebar-switches", "type": "block", "content": { "mod": "sidebar-switches" }, "size": { "px": 32 }, "min": 32, "max": 32 },
+            { "id": "spaces", "type": "block", "content": { "mod": "spaces-status", "props": { "helper": "herdr-role-set-stub" } }, "size": { "weight": 1 }, "min": 90 },
+            { "id": "quota", "type": "block", "content": { "mod": "quota-meters" }, "size": { "weight": 0.42 }, "min": 60 },
+            { "id": "hosts", "type": "block", "content": { "mod": "overview", "props": { "view": "hosts" } }, "size": { "weight": 1 }, "min": 90 },
+            { "id": "agents", "type": "block", "hidden": true, "content": { "mod": "agents-local" }, "size": { "weight": 1 }, "min": 90 }
+          ]
+        },
+        { "id": "sidebar-footer", "type": "block", "content": { "mod": "workspace-chrome-local", "props": { "footer": true } }, "size": { "px": 69 } }
+      ]
+    },
+    {
+      "id": "work",
+      "type": "column",
+      "resizable": false,
+      "gap": 0,
+      "children": [
+        { "id": "tabs", "type": "block", "content": { "mod": "flat-tabs" }, "size": { "px": 42 }, "window_drag": true },
+        {
+          "id": "work-body",
+          "type": "row",
+          "gap": 0,
+          "divider": { "width": 1, "color": "border" },
+          "children": [
+            {
+              "id": "work-main",
+              "type": "column",
+              "resizable": false,
+              "gap": 0,
+              "children": [
+                {
+                  "id": "main",
+                  "type": "block",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "header": { "content": { "mod": "pane" }, "reveal": "always", "height": 30, "position": "top" },
+                      "background": "background",
+                      "border": { "width": 1, "color": "border" },
+                      "focus": { "width": 1, "color": "accent" },
+                      "radius": 0,
+                      "gap": 0,
+                      "lone": true
+                    }
+                  }
+                },
+                {
+                  "id": "owner-rail",
+                  "type": "block",
+                  "content": { "mod": "owner-rail", "props": { "address": "ws://127.0.0.1:@RAIL_PORT@/a2ui", "block": "owner-rail" } },
+                  "size": { "px": 0 }
+                }
+              ]
+            },
+            {
+              "id": "right",
+              "type": "stack",
+              "active": "right-panels",
+              "size": { "px": 340 },
+              "min": 240,
+              "max": 900,
+              "children": [
+                {
+                  "id": "right-panels",
+                  "type": "column",
+                  "title": "Panels",
+                  "gap": 0,
+                  "children": [
+                    { "id": "tree", "type": "block", "content": { "mod": "rail-files" }, "size": { "weight": 2 }, "min": 42, "title": "Files" },
+                    { "id": "artifacts", "type": "block", "content": { "mod": "artifacts" }, "size": { "weight": 1 }, "min": 42, "title": "Artifactr" },
+                    { "id": "walkr", "type": "block", "content": { "mod": "walkr" }, "size": { "weight": 1 }, "min": 42, "title": "Walkr" }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "status-row",
+          "type": "row",
+          "size": { "px": 28 },
+          "resizable": false,
+          "children": [{ "id": "status", "type": "block", "content": { "mod": "workspace-status-local" } }]
+        }
+      ]
+    }
+  ]
+}

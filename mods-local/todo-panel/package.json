@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "main": "test/todo-panel.test.js"
+}

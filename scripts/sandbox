@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# A throwaway Herdr app on its own core, home and display, so changes get tried
+# without touching the real one. The display is a headless Weston with
+# Xwayland and a fake seat: nothing shows on the desktop, frames never stall,
+# the window gets the focus when it opens, and screenshots and fake mouse input
+# stay inside it (no portal prompt, the real pointer never moves).
+#
+#   scripts/sandbox up            build, start the display, the core and the window
+#   scripts/sandbox restart       rebuild and restart the window (terminals live on)
+#   scripts/sandbox do <action> [json]   / status   drive it (herdr-app do / status)
+#   scripts/sandbox shot [file]   screenshot of the window
+#   scripts/sandbox move|click|drag|type|key|hold|release ...   fake input (window px, see sandbox-input.py)
+#   scripts/sandbox log           the window's log
+#   scripts/sandbox opened        links the window asked to open (logged, never opened)
+#   scripts/sandbox hc <args>     hc against the sandbox core
+#   scripts/sandbox down          stop everything and delete it
+#
+# HERDR_APP_SANDBOX=<name> runs a second one side by side. HERDR_APP_BIN runs
+# another herdr-app (an installed copy, to try updates) instead of this build.
+# HERDR-FORK: HERDR_APP_BIN skips the build; HERDR_CORE_BIN, HERDR_APP_SANDBOX_FIXTURE and
+# HERDR_APP_SANDBOX_NET are in sandbox-fixtures/sandbox.sh.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+name=${HERDR_APP_SANDBOX:-sandbox}
+root=/var/tmp/herdr-app-$name
+bin=${HERDR_APP_BIN:-$here/../target/debug/herdr-app}
+# HERDR-FORK: the fork's settings and checks (a short name, an own root, an own core socket and
+# display); drops the caller's CLAUDE*, HC_* and HERDR_* variables and DISPLAY.
+source "$here/sandbox-fixtures/sandbox.sh"
+export HC_SESSION=herdr-app-$name HERDR_APP_HOME=$root/home
+# The core's state (machines, terminals) lives and dies with the sandbox:
+# a machine added in one run must not follow the next one there.
+export XDG_STATE_HOME=$root/state
+# Sounds would play on the real speakers.
+export HERDR_APP_NO_SOUND=1
+
+# The private X display, once started (Weston picks the number).
+if [[ -f $root/display ]]; then export DISPLAY=$(cat "$root/display"); fi
+
+ours() { { tr '\0' '\n' <"/proc/$1/environ"; } 2>/dev/null | grep -qx "HERDR_APP_HOME=$HERDR_APP_HOME"; }
+
+start_display() {
+  mkdir -p "$root"
+  if [[ -f $root/xpid ]] && fork_is_display "$(cat "$root/xpid")"; then return 0; fi # HERDR-FORK: its own Weston, not any live pid
+  rm -f "$root/weston.log" "$root/display"
+  # --fake-seat: a seat with a keyboard and a pointer. The shell then activates each new window,
+  # and Weston's X window manager gives it the X input focus: the window gets FocusIn and is
+  # active. Without a seat the focus stays PointerRoot and the window is never active. The fake
+  # input goes to Xwayland (XTest), not to Weston, so a click does not move the focus: a window
+  # that maps takes it, and it comes back when that window closes.
+  weston --backend=headless --fake-seat --xwayland --socket="herdr-app-$name" --width=1400 --height=900 \
+    --log="$root/weston.log" >/dev/null 2>&1 &
+  echo $! >"$root/xpid"
+  for _ in $(seq 50); do
+    local d
+    d=$(grep -o 'xserver listening on display :[0-9]*' "$root/weston.log" 2>/dev/null | grep -o ':[0-9]*$' || true)
+    if [[ -n $d ]]; then
+      echo "$d" >"$root/display"
+      export DISPLAY=$d
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "the sandbox display did not start; see $root/weston.log" >&2
+  return 1
+}
+
+stop_window() {
+  [[ -f $root/pid ]] || return 0
+  local pid
+  pid=$(cat "$root/pid")
+  if ours "$pid"; then
+    kill "$pid"
+    for _ in $(seq 50); do ours "$pid" || break; sleep 0.1; done
+  fi
+  rm -f "$root/pid"
+}
+
+start_window() {
+  fork_build # HERDR-FORK: none with HERDR_APP_BIN
+  start_display
+  local fresh= # HERDR-FORK: a new home
+  [[ -d $HERDR_APP_HOME ]] || fresh=1
+  mkdir -p "$HERDR_APP_HOME" "$root/bin"
+  # Opening a link would reach the real browser: log it instead (`scripts/sandbox opened`).
+  for opener in xdg-open open; do
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>%q\n' "$root/opened" >"$root/bin/$opener"
+    chmod +x "$root/bin/$opener"
+  done
+  fork_start # HERDR-FORK: the linked core and the fixture; `inside` runs the window
+  inside WAYLAND_DISPLAY= setsid "$bin" >"$root/app.log" 2>&1 </dev/null &
+  echo $! >"$root/pid"
+  for _ in $(seq 100); do
+    "$bin" status >/dev/null 2>&1 && { fork_up "$fresh"; echo "sandbox $name is up on $DISPLAY (log: $root/app.log)"; return 0; }
+    # HERDR-FORK: kill -0, not ours(): /proc/<pid>/environ reads empty while the start execs.
+    kill -0 "$(cat "$root/pid")" 2>/dev/null || { cat "$root/app.log"; echo "sandbox $name died" >&2; return 1; }
+    sleep 0.2
+  done
+  echo "sandbox $name did not answer; see $root/app.log" >&2
+  return 1
+}
+
+input() { uv run -q --with python-xlib python "$here/sandbox-input.py" "$@"; }
+
+case ${1:-} in
+  up | restart) stop_window; start_window ;;
+  down)
+    stop_window
+    fork_stop_core # HERDR-FORK: only its own core socket; then the fixture's processes
+    fork_down
+    fork_stop_display # HERDR-FORK: only its own Weston
+    fork_left         # HERDR-FORK: keeps the root and fails while a process of it runs
+    rm -rf "$root"
+    echo "sandbox $name is gone"
+    ;;
+  do | status) exec "$bin" "$@" ;;
+  shot)
+    out=${2:-$root/shot.png}
+    import -display "$DISPLAY" -window Herdr "$root/full.png"
+    magick "$root/full.png" -resize '1100x>' "$out"
+    echo "$out"
+    ;;
+  move | click | drag | type | key | hold | release | sequence) input "$@" ;;
+  log) cat "$root/app.log" ;;
+  opened) cat "$root/opened" 2>/dev/null || true ;;
+  hc) shift; inside hc "$@" ;; # HERDR-FORK: the linked core, in the sandbox's network
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
