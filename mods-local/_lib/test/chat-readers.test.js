@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseTranscript } from "../transcript.js";
 
@@ -321,4 +321,245 @@ test("A Pi session created before terminal start and appended after gives no pat
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+// Spawn a dummy `sleep` process whose argv[0] is `name` (and optionally holds open directory fds).
+async function spawnFakeProc(name, { openDirs = [], env = {} } = {}) {
+  const redirs = openDirs.map((_, i) => `exec ${i + 3}<"$${i + 2}"`).join("; ");
+  const script = `${redirs ? `${redirs}; ` : ""}exec -a "$1" sleep 30`;
+  const child = spawn("bash", ["-c", script, "holder", name, ...openDirs], {
+    stdio: "ignore",
+    env: { ...process.env, ...env },
+  });
+  for (let i = 0; i < 100; i += 1) {
+    try {
+      const cmdline = fs.readFileSync(`/proc/${child.pid}/cmdline`, "utf-8");
+      if (cmdline.startsWith(`${name}\0`)) break;
+    } catch {
+      // Not exec'd yet or non-Linux.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return child;
+}
+
+function procStarttime(pid) {
+  const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf-8");
+  const after = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+  return after[19];
+}
+
+function writeClaudeSession(root, slug, sid, prompt = "hello") {
+  const dir = path.join(root, "projects", slug);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${sid}.jsonl`);
+  fs.writeFileSync(file, `${JSON.stringify({
+    type: "user",
+    sessionId: sid,
+    timestamp: "2026-11-30T10:00:00Z",
+    message: { role: "user", content: prompt },
+  })}\n`);
+  return fs.realpathSync(file);
+}
+
+function writeClaudePidRecord(root, pid, sid, procStart) {
+  const dir = path.join(root, "sessions");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${pid}.json`), JSON.stringify({
+    pid,
+    sessionId: sid,
+    procStart,
+    startedAt: Date.now(),
+  }));
+}
+
+test("Claude Code fallback binds only to the terminal's Claude process and fails closed on ambiguity or another process", async (t) => {
+  if (process.platform !== "linux") return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "chat-claude-fb-"));
+  const claudeRoot = path.join(tmp, ".claude");
+  const customRoot = path.join(tmp, "custom-claude");
+  const sid1 = "11111111-1111-4111-8111-111111111111";
+  const sid2 = "22222222-2222-4222-8222-222222222222";
+  const sid3 = "33333333-3333-4333-8333-333333333333";
+  const sid4 = "44444444-4444-4444-8444-444444444444";
+
+  const file1 = writeClaudeSession(claudeRoot, "-repo", sid1, "session one");
+  const file2 = writeClaudeSession(claudeRoot, "-repo", sid2, "session two");
+  const file3 = writeClaudeSession(customRoot, "-repo", sid3, "session three");
+  const file4 = writeClaudeSession(claudeRoot, "-repo", sid4, "session four");
+
+  const uid = process.getuid();
+  const tasksDir4 = path.join(tmp, `claude-${uid}`, "-repo", sid4, "tasks");
+  const tasksDirExtra = path.join(tmp, `claude-${uid}`, "-repo", sid2, "tasks");
+  fs.mkdirSync(tasksDir4, { recursive: true });
+  fs.mkdirSync(tasksDirExtra, { recursive: true });
+
+  const claude1 = await spawnFakeProc("claude");
+  const claude2 = await spawnFakeProc("claude");
+  const claudeCustom = await spawnFakeProc("claude", { env: { CLAUDE_CONFIG_DIR: customRoot } });
+  const claudeFdOnly = await spawnFakeProc("claude", { openDirs: [tasksDir4] });
+  const claudeTwoFds = await spawnFakeProc("claude", { openDirs: [tasksDir4, tasksDirExtra] });
+  const notClaude = await spawnFakeProc("sleep");
+  const procs = [claude1, claude2, claudeCustom, claudeFdOnly, claudeTwoFds, notClaude];
+  t.after(() => {
+    for (const p of procs) {
+      try { p.kill(); } catch { /* ignore */ }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  writeClaudePidRecord(claudeRoot, claude1.pid, sid1, procStarttime(claude1.pid));
+  writeClaudePidRecord(claudeRoot, claude2.pid, sid2, procStarttime(claude2.pid));
+  writeClaudePidRecord(customRoot, claudeCustom.pid, sid3, procStarttime(claudeCustom.pid));
+  writeClaudePidRecord(claudeRoot, notClaude.pid, sid1, procStarttime(notClaude.pid));
+
+  const env = { HOME: tmp, CLAUDE_CONFIG_DIR: "" };
+  const shellPid = String(process.pid);
+
+  // Two Claude Code processes in the same folder each get only their own file, marked guessed=true.
+  const r1 = runReader(["--agent", "claude", "--pid", String(claude1.pid), "--shell-pid", shellPid], env);
+  assert.equal(r1.ok, true);
+  assert.equal(r1.path, file1);
+  assert.equal(r1.guessed, true);
+
+  const r2 = runReader(["--agent", "claude", "--pid", String(claude2.pid), "--shell-pid", shellPid], env);
+  assert.equal(r2.ok, true);
+  assert.equal(r2.path, file2);
+  assert.equal(r2.guessed, true);
+
+  // A Claude Code that a tool of the terminal's session started must not replace that session.
+  const sidOuter = "55555555-5555-4555-8555-555555555555";
+  const sidChild = "66666666-6666-4666-8666-666666666666";
+  const fileOuter = writeClaudeSession(claudeRoot, "-repo", sidOuter, "outer session");
+  writeClaudeSession(claudeRoot, "-repo", sidChild, "child session");
+  const childPidFile = path.join(tmp, "child.pid");
+  const outer = spawn("bash", ["-c",
+    `exec -a claude bash -c '(exec -a claude sleep 30) & echo $! > "$1"; wait' holder "$1"`, "holder", childPidFile,
+  ], { stdio: "ignore" });
+  procs.push(outer);
+  let childPid = 0;
+  for (let i = 0; i < 100 && !childPid; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    try {
+      const pid = Number(fs.readFileSync(childPidFile, "utf-8").trim());
+      if (pid > 0 && fs.readFileSync(`/proc/${pid}/cmdline`, "utf-8").startsWith("claude\0")) childPid = pid;
+    } catch { /* not ready */ }
+  }
+  assert.ok(childPid > 0);
+  t.after(() => { try { process.kill(childPid); } catch { /* ignore */ } });
+  writeClaudePidRecord(claudeRoot, outer.pid, sidOuter, procStarttime(outer.pid));
+  writeClaudePidRecord(claudeRoot, childPid, sidChild, procStarttime(childPid));
+  const rNested = runReader(["--agent", "claude", "--pid", String(childPid), "--shell-pid", shellPid], env);
+  assert.equal(rNested.path, fileOuter);
+
+  // A link in a project folder cannot lead the fallback to a file outside the config roots.
+  const sidLink = "77777777-7777-4777-8777-777777777777";
+  const outside = path.join(tmp, "outside", "projects", "-x");
+  fs.mkdirSync(outside, { recursive: true });
+  fs.renameSync(writeClaudeSession(claudeRoot, "-link", sidLink, "outside"), path.join(outside, `${sidLink}.jsonl`));
+  fs.symlinkSync(path.join(outside, `${sidLink}.jsonl`), path.join(claudeRoot, "projects", "-link", `${sidLink}.jsonl`));
+  const claudeLink = await spawnFakeProc("claude");
+  procs.push(claudeLink);
+  writeClaudePidRecord(claudeRoot, claudeLink.pid, sidLink, procStarttime(claudeLink.pid));
+  const rLink = runReader(["--agent", "claude", "--pid", String(claudeLink.pid), "--shell-pid", shellPid], env);
+  assert.equal(rLink.path, null);
+
+  // Process launched with a separate CLAUDE_CONFIG_DIR resolves through its own config root.
+  const rCustom = runReader(["--agent", "claude", "--pid", String(claudeCustom.pid), "--shell-pid", shellPid], env);
+  assert.equal(rCustom.ok, true);
+  assert.equal(rCustom.path, file3);
+  assert.equal(rCustom.guessed, true);
+
+  // Open tasks fd fallback works when sessions/<pid>.json is absent, and fails closed with two open task fds.
+  const rFd = runReader(["--agent", "claude", "--pid", String(claudeFdOnly.pid), "--shell-pid", shellPid], env);
+  assert.equal(rFd.ok, true);
+  assert.equal(rFd.path, file4);
+  assert.equal(rFd.guessed, true);
+
+  const rTwoFds = runReader(["--agent", "claude", "--pid", String(claudeTwoFds.pid), "--shell-pid", shellPid], env);
+  assert.equal(rTwoFds.ok, true);
+  assert.equal(rTwoFds.path, null);
+  assert.equal(rTwoFds.reason, "ambiguous_claude_session");
+
+  // A process of another terminal (not descending from shell-pid) or a non-Claude process gives no file.
+  const otherTerm = runReader(["--agent", "claude", "--pid", String(claude1.pid), "--shell-pid", String(notClaude.pid)], env);
+  assert.equal(otherTerm.ok, true);
+  assert.equal(otherTerm.path, null);
+
+  const nonClaude = runReader(["--agent", "claude", "--pid", String(notClaude.pid), "--shell-pid", shellPid], env);
+  assert.equal(nonClaude.ok, true);
+  assert.equal(nonClaude.path, null);
+
+  // Stale PID reuse (wrong procStart in sessions/<pid>.json) gives no file.
+  writeClaudePidRecord(claudeRoot, claude2.pid, sid2, "999999999999");
+  const stalePid = runReader(["--agent", "claude", "--pid", String(claude2.pid), "--shell-pid", shellPid], env);
+  assert.equal(stalePid.ok, true);
+  assert.equal(stalePid.path, null);
+
+  // Two distinct transcript files for the same session ID fail closed as ambiguous.
+  writeClaudeSession(claudeRoot, "-repo-copy", sid1, "duplicate copy");
+  const ambig = runReader(["--agent", "claude", "--pid", String(claude1.pid), "--shell-pid", shellPid], env);
+  assert.equal(ambig.ok, true);
+  assert.equal(ambig.path, null);
+  assert.equal(ambig.reason, "ambiguous_claude_session");
+
+  // Non-Linux systems without /proc fail closed cleanly.
+  const darwinOut = execFileSync(
+    "python3",
+    [
+      "-I", "-c",
+      `import sys\nsys.platform = "darwin"\n${fs.readFileSync(READER_PATH, "utf-8")}`,
+      "--agent", "claude", "--pid", String(claude1.pid), "--shell-pid", shellPid,
+    ],
+    { encoding: "utf-8", env: { ...process.env, ...env } },
+  );
+  const darwin = JSON.parse(darwinOut.trim());
+  assert.equal(darwin.ok, true);
+  assert.equal(darwin.path, null);
+  assert.equal(darwin.reason, "claude_fallback_unsupported_system");
+});
+
+test("Claude Code terminal with a desktop-chat record wins over the process fallback and stays non-guessed", async (t) => {
+  if (process.platform !== "linux") return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "chat-claude-rec-"));
+  const claudeRoot = path.join(tmp, ".claude");
+  const sidProc = "aaaaaaaa-1111-4111-8111-111111111111";
+  const sidRec = "bbbbbbbb-2222-4222-8222-222222222222";
+  const sidMissing = "cccccccc-3333-4333-8333-333333333333";
+
+  writeClaudeSession(claudeRoot, "-repo", sidProc, "from process");
+  const fileRec = writeClaudeSession(claudeRoot, "-repo", sidRec, "from record");
+
+  const proc = await spawnFakeProc("claude");
+  t.after(() => {
+    try { proc.kill(); } catch { /* ignore */ }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  writeClaudePidRecord(claudeRoot, proc.pid, sidProc, procStarttime(proc.pid));
+
+  const env = { HOME: tmp, CLAUDE_CONFIG_DIR: "" };
+  const shellPid = String(process.pid);
+
+  // Explicit desktop-chat record wins over sessions/<pid>.json and returns guessed=false.
+  const withRec = runReader([
+    "--agent", "claude",
+    "--claude-id", sidRec,
+    "--claude-path", fileRec,
+    "--pid", String(proc.pid),
+    "--shell-pid", shellPid,
+  ], env);
+  assert.equal(withRec.ok, true);
+  assert.equal(withRec.path, fileRec);
+  assert.equal(withRec.guessed, false);
+
+  // Missing file for an explicit record does not fall back to another session from the process.
+  const missingRec = runReader([
+    "--agent", "claude",
+    "--claude-id", sidMissing,
+    "--pid", String(proc.pid),
+    "--shell-pid", shellPid,
+  ], env);
+  assert.equal(missingRec.ok, true);
+  assert.equal(missingRec.path, null);
+  assert.equal(missingRec.guessed, false);
 });

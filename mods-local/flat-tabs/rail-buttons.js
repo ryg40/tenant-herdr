@@ -1,42 +1,11 @@
 // The right-rail buttons of the tab bar: which block each button names, and the layout commands of
 // one click. Pure functions of the layout tree, with no host import, so the tests load this file
-// directly.
-import { RAIL_MARKS, isFolded, railMark } from "./rail-mark.js";
-import { foldCommands, railBlock } from "../_lib/fold.js";
+// directly. Shared panel list, paths and marks live in `../_lib/rail-panels.js`.
+import { RAIL, RAIL_MARKS, pathShown, railMark, railPath } from "../_lib/rail-panels.js";
+import { foldCommands, isFolded, railBlock } from "../_lib/fold.js";
 import { OPEN_KEYS, newRequest } from "../_lib/rail-open.js";
 
-// The blocks of the right rail that the header toggles: the node id in the layout, else the first
-// block below the node `right` that shows the mod (`mods`: one of them; Files is the shipped
-// `files` or its rail copy `rail-files`). The opt-in panels come last, in the order in which
-// `scripts/mods-local layout-plan` appends their blocks to the rail (its PANELS: the same ids and
-// titles); a layout without their block shows no button for them.
-export const RAIL = [
-  { id: "tree", mods: ["files", "rail-files"], label: "Files", icon: "mods/flat-tabs/rail-files.svg" },
-  { id: "artifacts", mod: "artifacts", label: "Artifactr", icon: "mods/flat-tabs/rail-artifacts.svg" },
-  { id: "walkr", mod: "walkr", label: "Walkr", icon: "mods/flat-tabs/rail-walkr.svg" },
-  { id: "todo-panel", mod: "todo-panel", label: "To-do", icon: "mods/flat-tabs/rail-todo.svg" },
-  { id: "timeline-panel", mod: "timeline-panel", label: "Timeline", icon: "mods/flat-tabs/rail-timeline.svg" },
-];
-
-// The nodes from `node` down to the first one that `test` accepts, or null.
-function pathTo(node, test) {
-  if (!node || typeof node !== "object") return null;
-  if (test(node)) return [node];
-  for (const child of node.children ?? []) {
-    const rest = pathTo(child, test);
-    if (rest) return [node, ...rest];
-  }
-  return null;
-}
-
-// True when every node on the path shows: none hidden, and each stack shows the next node.
-export const pathShown = (path) => path.every((n, i) => !n.hidden && (n.type !== "stack" || i === path.length - 1 || (n.active ?? n.children?.[0]?.id) === path[i + 1].id));
-
-// The path from the root to the rail block of `entry`: by its id inside `right`, else by its mod.
-export function railPath(root, entry) {
-  const inRight = (test) => { const outer = pathTo(root, (n) => n.id === "right"); const inner = outer && pathTo(outer.at(-1), test); return inner ? [...outer, ...inner.slice(1)] : null; };
-  return inRight((n) => n.id === entry.id && n.type === "block") ?? inRight((n) => n.type === "block" && (entry.mods ?? [entry.mod]).includes(n.content?.mod));
-}
+export { RAIL, pathShown, railPath };
 
 // The commands of one click. Shown: hide the block, and the whole rail with its last shown block.
 // Not shown: show each hidden node on the way, and let each stack on the way select it.

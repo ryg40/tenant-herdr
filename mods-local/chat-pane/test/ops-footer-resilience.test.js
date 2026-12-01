@@ -1,0 +1,89 @@
+// node --test mods-local/chat-pane/test/ops-footer-resilience.test.js
+// Verifies that damaged ops-footer settings files or damaged quota/session cache files
+// never break the chat view.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_OPS_FOOTER_SETTINGS,
+  buildContextBarModel,
+  mergeOpsFooterSettings,
+  claudeSessionIdFromPath,
+  parseAgySessionMeta,
+  selectFooterQuotaRows,
+} from "../../_lib/ops-footer.js";
+import { READER, buildRows, readerFiles } from "../../_lib/quota-sources.js";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const READER_PATH = path.resolve(HERE, "../../_lib", READER);
+
+test("damaged ops-footer settings and damaged cache files do not break the chat view", (t) => {
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "chat-ops-footer-damaged-"));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+  const globalPath = path.join(scratch, ".pi/agent/ops-footer/settings.json");
+  const profilePath = path.join(scratch, ".pi/profiles/tenant-pi/ops-footer/settings.json");
+  const cacheDir = path.join(scratch, ".cache/claude-pi-footer");
+  mkdirSync(path.dirname(globalPath), { recursive: true });
+  mkdirSync(path.dirname(profilePath), { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
+
+  // Write damaged settings files: truncated JSON in global, non-object JSON in profile.
+  writeFileSync(globalPath, '{"maximumRows": ');
+  writeFileSync(profilePath, '["not", "an", "object"]');
+
+  const mergedBad = mergeOpsFooterSettings(
+    readFileSync(globalPath, "utf8"),
+    readFileSync(profilePath, "utf8"),
+  );
+  assert.deepEqual(mergedBad, DEFAULT_OPS_FOOTER_SETTINGS);
+
+  // Wrong field types inside a valid JSON object fall back to defaults without throwing.
+  writeFileSync(profilePath, JSON.stringify({ maximumRows: "nine", antigravityUsage: 42 }));
+  const mergedWrongTypes = mergeOpsFooterSettings(null, readFileSync(profilePath, "utf8"));
+  assert.deepEqual(mergedWrongTypes, DEFAULT_OPS_FOOTER_SETTINGS);
+
+  // Write damaged quota cache files beside one intact cache file, plus a damaged agy session cache.
+  const now = Date.UTC(2026, 10, 28, 12, 0, 0);
+  writeFileSync(path.join(cacheDir, "codex-usage.json"), "{truncated json");
+  writeFileSync(path.join(cacheDir, "copilot-usage.json"), '{"snapshot": "broken"}');
+  writeFileSync(path.join(cacheDir, "antigravity-usage.json"), "not json at all\0\xff");
+  writeFileSync(path.join(cacheDir, "usage.json"), JSON.stringify({
+    at: now - 60_000,
+    limits: [{ kind: "session", percent: 25, resets_at: new Date(now + 3_600_000).toISOString() }],
+  }));
+  const agyBadPath = path.join(cacheDir, "agy-session-conv1.json");
+  writeFileSync(agyBadPath, '{"context_window_size": NaN, "broken');
+
+  assert.equal(parseAgySessionMeta(readFileSync(agyBadPath, "utf8")), null);
+  // The real cache files keep the status line input: the window size is under input.context_window.
+  assert.equal(parseAgySessionMeta({ version: 1, input: { context_window: { context_window_size: 200000 } } }).contextWindow, 200000);
+  assert.equal(parseAgySessionMeta({ version: 1, input: { context_window: { context_window_size: "200000" } } }), null);
+  // The session ID becomes a file name on the machine of the terminal: no dot and no path part passes.
+  assert.equal(claudeSessionIdFromPath("/c/projects/-p/abc-123_XYZ.jsonl"), "abc-123_XYZ");
+  for (const bad of ["/c/projects/-p/..jsonl", "/c/projects/-p/a..b.jsonl", "/c/projects/-p/a.b.jsonl", "a b.jsonl", "/c/x.json"]) {
+    assert.equal(claudeSessionIdFromPath(bad), null, bad);
+  }
+
+  const stdout = execFileSync("python3", ["-I", READER_PATH], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: scratch },
+  });
+  const files = readerFiles(stdout);
+  assert.ok(files && typeof files === "object");
+  const rows = buildRows(files, now);
+  assert.equal(rows.some((r) => r.provider === "claude"), true);
+  assert.equal(rows.some((r) => r.provider === "codex"), false);
+
+  const budgeted = selectFooterQuotaRows(rows, mergedBad);
+  assert.ok(Array.isArray(budgeted.rows));
+
+  // Unknown context window never invents a window or percent.
+  const bar = buildContextBarModel({ used: 12_500, window: null, estimates: null, widthPx: 500 });
+  assert.equal(bar.knownWindow, false);
+  assert.equal(bar.rightPercent, "");
+});

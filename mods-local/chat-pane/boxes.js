@@ -233,12 +233,15 @@ export function buildBoxEntries(turns, {
     }
 
     const items = Array.isArray(turn.items) ? turn.items : [];
+    let hasVisibleItems = false;
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
       if (!item) continue;
       if (item.kind === "tool") {
+        hasVisibleItems = true;
         toolRun.push({ ...item, _turnTs: turnTs });
       } else if (item.kind === "text" && item.text) {
+        hasVisibleItems = true;
         flushTools();
         const ts = finiteTs(item.ts) ?? finiteTs(turn.endedAt) ?? turnTs;
         raw.push({
@@ -254,7 +257,7 @@ export function buildBoxEntries(turns, {
       }
     }
 
-    if (items.length === 0 && turn.reply) {
+    if (!hasVisibleItems && turn.reply) {
       flushTools();
       const ts = finiteTs(turn.endedAt) ?? turnTs;
       raw.push({ kind: "reply", id: `reply:${turn.id}`, turn, text: turn.reply, ts, endTs: ts });

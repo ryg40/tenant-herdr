@@ -29,6 +29,302 @@ const AGY_REQUEST_RE = /<USER_REQUEST>([\s\S]*)<\/USER_REQUEST>/;
 const AGY_RESULT_HEAD_RE = /^(?:(?:Created|Completed) At: [^\n]*\n)+/;
 const AGY_FAILED_RE = /ERROR|FAIL|CANCEL|ABORT/i;
 
+// Structured user-question tools across supported harnesses.
+const QUESTION_TOOLS = Object.freeze({
+  AskUserQuestion: "claude",
+  ask_user_question: "pi",
+  ask_question: "agy",
+});
+
+const QUESTION_CANCEL_RE = /^\s*(?:User declined to answer|The user doesn't want to proceed|User rejected|Cancelled|Canceled)\b/i;
+
+export function questionToolHarness(tool) {
+  return typeof tool === "string" && Object.hasOwn(QUESTION_TOOLS, tool) ? QUESTION_TOOLS[tool] : null;
+}
+
+function normalizeQuestionOption(raw) {
+  if (typeof raw === "string") {
+    const label = raw.trim();
+    return label ? { label, description: null, preview: null } : null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const label = typeof raw.label === "string" ? raw.label.trim() : "";
+  if (!label) return null;
+  const description = typeof raw.description === "string" && raw.description.trim() ? raw.description.trim() : null;
+  const preview = typeof raw.preview === "string" && raw.preview.trim() ? raw.preview.trim() : null;
+  return { label, description, preview };
+}
+
+function parseQuestionCall(tool, input) {
+  const harness = questionToolHarness(tool);
+  if (!harness || !input || typeof input !== "object" || Array.isArray(input)) return null;
+  if (!Array.isArray(input.questions) || input.questions.length === 0) return null;
+  const questions = [];
+  for (const rawQ of input.questions) {
+    if (!rawQ || typeof rawQ !== "object" || Array.isArray(rawQ)) continue;
+    const text = typeof rawQ.question === "string" ? rawQ.question.trim() : "";
+    if (!text) continue;
+    const header = typeof rawQ.header === "string" && rawQ.header.trim() ? rawQ.header.trim() : null;
+    const multiSelect = Boolean(rawQ.multiSelect ?? rawQ.is_multi_select);
+    const options = [];
+    if (Array.isArray(rawQ.options)) {
+      for (const rawOpt of rawQ.options) {
+        const opt = normalizeQuestionOption(rawOpt);
+        if (opt) options.push(opt);
+      }
+    }
+    questions.push({ question: text, header, multiSelect, options });
+  }
+  if (questions.length === 0) return null;
+  return {
+    tool,
+    harness,
+    questions,
+    state: "pending",
+    answers: [],
+    globalNote: null,
+    cancelReason: null,
+  };
+}
+
+function parseMultiAnswerValue(options, rawValue) {
+  const labels = options.map((o) => o.label);
+  const labelSet = new Set(labels);
+  const selected = [];
+  const customParts = [];
+  const pushItem = (piece) => {
+    const clean = String(piece ?? "").trim();
+    if (!clean) return;
+    if (labelSet.has(clean)) {
+      if (!selected.includes(clean)) selected.push(clean);
+    } else {
+      customParts.push(clean);
+    }
+  };
+  if (Array.isArray(rawValue)) {
+    for (const entry of rawValue) pushItem(entry);
+    return { selected, customText: customParts.length ? customParts.join(", ") : null };
+  }
+  const str = typeof rawValue === "string" ? rawValue.trim() : "";
+  if (!str) return { selected: [], customText: null };
+  if (labelSet.has(str)) return { selected: [str], customText: null };
+
+  // Match longest known option labels from left to right first so labels containing commas survive.
+  const sortedLabels = [...labels].sort((a, b) => b.length - a.length);
+  let rest = str;
+  while (rest.length > 0) {
+    let matched = null;
+    for (const label of sortedLabels) {
+      if (rest === label) {
+        matched = label;
+        rest = "";
+        break;
+      }
+      if (rest.startsWith(`${label}, `)) {
+        matched = label;
+        rest = rest.slice(label.length + 2).trimStart();
+        break;
+      }
+      if (rest.startsWith(`${label},`)) {
+        matched = label;
+        rest = rest.slice(label.length + 1).trimStart();
+        break;
+      }
+    }
+    if (matched !== null) {
+      if (!selected.includes(matched)) selected.push(matched);
+      continue;
+    }
+    const comma = rest.indexOf(",");
+    if (comma === -1) {
+      pushItem(rest);
+      break;
+    }
+    pushItem(rest.slice(0, comma));
+    rest = rest.slice(comma + 1).trimStart();
+  }
+  return { selected, customText: customParts.length ? customParts.join(", ") : null };
+}
+
+function normalizeAnswerEntry(q, qi, rawValue, notes = null) {
+  const cleanNotes = typeof notes === "string" && notes.trim() ? notes.trim() : null;
+  if (rawValue === undefined || rawValue === null) {
+    return { questionIndex: qi, question: q.question, kind: "unanswered", selected: [], customText: null, notes: cleanNotes, raw: null };
+  }
+  if (q.multiSelect) {
+    const { selected, customText } = parseMultiAnswerValue(q.options, rawValue);
+    const raw = Array.isArray(rawValue)
+      ? rawValue.map((v) => String(v ?? "").trim()).filter(Boolean).join(", ") || null
+      : (typeof rawValue === "string" && rawValue.trim() ? rawValue.trim() : null);
+    if (selected.length === 0 && !customText) {
+      return { questionIndex: qi, question: q.question, kind: "unanswered", selected: [], customText: null, notes: cleanNotes, raw: null };
+    }
+    return { questionIndex: qi, question: q.question, kind: "multi", selected, customText, notes: cleanNotes, raw };
+  }
+  const str = typeof rawValue === "string" ? rawValue.trim() : String(rawValue).trim();
+  if (!str) {
+    return { questionIndex: qi, question: q.question, kind: "unanswered", selected: [], customText: null, notes: cleanNotes, raw: null };
+  }
+  const matchedOption = q.options.some((o) => o.label === str);
+  return {
+    questionIndex: qi,
+    question: q.question,
+    kind: matchedOption ? "option" : "custom",
+    selected: matchedOption ? [str] : [],
+    customText: matchedOption ? null : str,
+    notes: cleanNotes,
+    raw: str,
+  };
+}
+
+function extractEnvelopeAnswer(text, questionText) {
+  if (typeof text !== "string" || !text || typeof questionText !== "string" || !questionText) return null;
+  const prefix = `"${questionText}"="`;
+  const start = text.indexOf(prefix);
+  if (start === -1) return null;
+  let i = start + prefix.length;
+  while (i < text.length) {
+    const quote = text.indexOf('"', i);
+    if (quote === -1) return null;
+    const after = text.slice(quote + 1);
+    if (
+      after === ""
+      || after.startsWith(".")
+      || after.startsWith(",")
+      || after.startsWith(" You can now continue")
+      || /^\s+"/.test(after)
+    ) {
+      return text.slice(start + prefix.length, quote);
+    }
+    i = quote + 1;
+  }
+  return null;
+}
+
+function applyQuestionResult(question, { toolUseResult = null, details = null, isError = false, parsedOutText = "" }) {
+  if (!question) return;
+  const text = typeof parsedOutText === "string" ? parsedOutText.trim() : "";
+
+  // Pi (rpiv ask_user_question): structured details object.
+  if (details && typeof details === "object" && !Array.isArray(details)
+      && ("cancelled" in details || Array.isArray(details.answers) || typeof details.error === "string")) {
+    const globalNote = typeof details.globalNote === "string" && details.globalNote.trim() ? details.globalNote.trim() : null;
+    question.globalNote = globalNote;
+    const rawAnswers = Array.isArray(details.answers) ? details.answers : [];
+    const answers = question.questions.map((q, qi) => {
+      const a = rawAnswers.find((entry) => entry && typeof entry === "object" && entry.questionIndex === qi)
+        ?? rawAnswers.find((entry) => entry && typeof entry === "object" && entry.question === q.question)
+        ?? null;
+      if (!a) {
+        return { questionIndex: qi, question: q.question, kind: "unanswered", selected: [], customText: null, notes: null, raw: null };
+      }
+      const notes = typeof a.notes === "string" && a.notes.trim() ? a.notes.trim() : null;
+      if (a.kind === "multi") {
+        const selected = Array.isArray(a.selected)
+          ? a.selected.filter((s) => typeof s === "string" && s.trim()).map((s) => s.trim())
+          : [];
+        const customText = typeof a.answer === "string" && a.answer.trim() ? a.answer.trim() : null;
+        const parts = [...selected, ...(customText ? [customText] : [])];
+        if (parts.length === 0) {
+          return { questionIndex: qi, question: q.question, kind: "unanswered", selected: [], customText: null, notes, raw: null };
+        }
+        return { questionIndex: qi, question: q.question, kind: "multi", selected, customText, notes, raw: parts.join(", ") };
+      }
+      if (a.kind === "custom") {
+        const customText = typeof a.answer === "string" && a.answer.trim() ? a.answer.trim() : null;
+        if (!customText) {
+          return { questionIndex: qi, question: q.question, kind: "unanswered", selected: [], customText: null, notes, raw: null };
+        }
+        return { questionIndex: qi, question: q.question, kind: "custom", selected: [], customText, notes, raw: customText };
+      }
+      return normalizeAnswerEntry(q, qi, a.answer ?? null, notes);
+    });
+    question.answers = answers;
+    if (details.cancelled === true || Boolean(details.error) || isError) {
+      question.state = "cancelled";
+      question.cancelReason = typeof details.error === "string" && details.error ? details.error : (text || "Cancelled");
+      return;
+    }
+    const anyAnswered = answers.some((a) => a.kind !== "unanswered") || Boolean(globalNote);
+    question.state = anyAnswered ? "answered" : "cancelled";
+    question.cancelReason = anyAnswered ? null : (text || "Cancelled");
+    return;
+  }
+
+  // Claude Code (AskUserQuestion): error/rejection or structured toolUseResult.answers map.
+  if (isError) {
+    question.state = "cancelled";
+    question.answers = [];
+    question.cancelReason = text || "Cancelled";
+    return;
+  }
+
+  if (toolUseResult && typeof toolUseResult === "object" && !Array.isArray(toolUseResult)
+      && toolUseResult.answers && typeof toolUseResult.answers === "object") {
+    const ansMap = toolUseResult.answers;
+    const annMap = toolUseResult.annotations && typeof toolUseResult.annotations === "object" ? toolUseResult.annotations : {};
+    const answers = question.questions.map((q, qi) => {
+      const val = Object.hasOwn(ansMap, q.question) ? ansMap[q.question] : undefined;
+      const ann = Object.hasOwn(annMap, q.question) ? annMap[q.question] : null;
+      const notes = ann && typeof ann === "object" && typeof ann.notes === "string" && ann.notes.trim() ? ann.notes.trim() : null;
+      return normalizeAnswerEntry(q, qi, val, notes);
+    });
+    question.answers = answers;
+    const anyAnswered = answers.some((a) => a.kind !== "unanswered");
+    question.state = anyAnswered ? "answered" : "cancelled";
+    question.cancelReason = anyAnswered ? null : (text || "Cancelled");
+    return;
+  }
+
+  // Fallback: text envelope or plain result (e.g. agy or multi-result user entry).
+  if (QUESTION_CANCEL_RE.test(text)) {
+    question.state = "cancelled";
+    question.answers = [];
+    question.cancelReason = text;
+    return;
+  }
+  const envelopeAnswers = question.questions.map((q, qi) => normalizeAnswerEntry(q, qi, extractEnvelopeAnswer(text, q.question), null));
+  if (envelopeAnswers.some((a) => a.kind !== "unanswered")) {
+    question.answers = envelopeAnswers;
+    question.state = "answered";
+    question.cancelReason = null;
+    return;
+  }
+  if (text) {
+    if (question.questions.length === 1) {
+      question.answers = [normalizeAnswerEntry(question.questions[0], 0, text, null)];
+    } else {
+      question.answers = [];
+      question.globalNote = text;
+    }
+    question.state = "answered";
+    question.cancelReason = null;
+    return;
+  }
+  question.state = "cancelled";
+  question.answers = [];
+  question.cancelReason = "Cancelled";
+}
+
+/**
+ * The newest unanswered tool call in the active (last) turn of `turns`, or null.
+ * A finished turn (with a final reply), a notice turn (such as "Request interrupted"),
+ * or an earlier turn never yields a live unanswered tool call.
+ */
+export function newestUnansweredToolCall(turns) {
+  if (!Array.isArray(turns) || turns.length === 0) return null;
+  const lastTurn = turns[turns.length - 1];
+  if (!lastTurn || lastTurn.notice || lastTurn.reply) return null;
+  const items = Array.isArray(lastTurn.items) ? lastTurn.items : [];
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item && item.kind === "tool" && item.status === "running") {
+      return item;
+    }
+  }
+  return null;
+}
+
 export function parseTimestamp(value) {
   if (typeof value === "number" && Number.isFinite(value)) {
     return value > 1e12 ? value : value * 1000;
@@ -100,20 +396,66 @@ export function withAlpha(color, alpha) {
   return `#${r}${g}${b}${aHex}`;
 }
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+
 export function stripAnsi(text) {
   if (typeof text !== "string" || !text) return "";
+  if (!text.includes("\x1b")) return text;
   return text.replace(ANSI_OSC_RE, "").replace(ANSI_CSI_RE, "");
 }
 
 function utf8Length(text) {
   if (typeof text !== "string" || !text) return 0;
-  // The engine of a mod has no TextEncoder: count the UTF-8 bytes by code point.
+  if (!NON_ASCII_RE.test(text)) return text.length;
+  // The engine of a mod has no TextEncoder: count UTF-8 bytes by UTF-16 code units.
   let bytes = 0;
-  for (const char of text) {
-    const code = char.codePointAt(0);
-    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
   }
   return bytes;
+}
+
+function estimateTextTokens(text) {
+  return typeof text === "string" && text ? Math.ceil(text.length / 4) : 0;
+}
+
+function estimateContentTokens(content) {
+  if (typeof content === "string") return estimateTextTokens(content);
+  if (Array.isArray(content)) {
+    let total = 0;
+    for (const part of content) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "image" || part.type === "image_url" || part.type === "input_image") {
+        total += 1024;
+      } else if (typeof part.text === "string") {
+        total += estimateTextTokens(part.text);
+      } else if (typeof part.content === "string") {
+        total += estimateTextTokens(part.content);
+      } else {
+        try { total += estimateTextTokens(JSON.stringify(part)); } catch { /* ignore */ }
+      }
+    }
+    return total;
+  }
+  if (content && typeof content === "object") {
+    try { return estimateTextTokens(JSON.stringify(content)); } catch { return 0; }
+  }
+  return 0;
 }
 
 function contentByteSize(content) {
@@ -178,7 +520,9 @@ export function extractToolOutput(content, toolUseResult = null) {
     else raw = out || err;
   }
 
-  const cleaned = stripAnsi(raw).replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "");
+  let cleaned = stripAnsi(raw);
+  if (cleaned.includes("\r")) cleaned = cleaned.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  cleaned = cleaned.replace(/\n+$/, "");
   if (!cleaned) return { text: "", totalLines: 0, truncated: false };
 
   const allLines = cleaned.split("\n");
@@ -614,6 +958,9 @@ export class TranscriptParser {
     this.latestContextTokens = 0;
     this.latestContextWindow = null;
     this.pendingContextWindow = null;
+    this.sessionStartedAt = null;
+    this.contextEstimates = { sys: 0, prompt: 0, assistant: 0, think: 0, tools: 0 };
+    this.sysInferred = false;
     this.usageSeq = 0;
     this.linesSeen = 0;
     this.parseErrors = 0;
@@ -621,10 +968,34 @@ export class TranscriptParser {
     this.nextItemSeq = 1;
   }
 
+  noteSessionTime(ts) {
+    if (typeof ts === "number" && Number.isFinite(ts)) {
+      if (this.sessionStartedAt === null || ts < this.sessionStartedAt) {
+        this.sessionStartedAt = ts;
+      }
+    }
+  }
+
+  resetContextEstimatesForCompaction(summaryText = "") {
+    const keepSys = this.contextEstimates?.sys > 0 ? this.contextEstimates.sys : 0;
+    this.contextEstimates = {
+      sys: keepSys,
+      prompt: estimateTextTokens(summaryText),
+      assistant: 0,
+      think: 0,
+      tools: 0,
+    };
+    this.sysInferred = keepSys > 0;
+  }
+
   syncTurnBlockCount(turn) {
     if (!turn) return;
     const header = (turn.notice || turn.hcFrom || turn.user) ? 1 : 0;
-    const body = turn.items.length > 0 ? turn.items.length : (turn.reply ? 1 : 0);
+    let visibleItems = 0;
+    for (const item of turn.items) {
+      if (item && (item.kind === "tool" || (item.kind === "text" && item.text))) visibleItems += 1;
+    }
+    const body = visibleItems > 0 ? visibleItems : (turn.reply ? 1 : 0);
     const next = header + body;
     const prev = turn.blockCount || 0;
     if (next !== prev) {
@@ -803,6 +1174,7 @@ export class TranscriptParser {
       return this.toolItemsById.get(id);
     }
     this.recordTurnTool(turn, { id, tool, input });
+    const question = parseQuestionCall(tool, input);
     const item = {
       kind: "tool",
       itemKey: id ? `tool:${id}` : `tool:${turn.id}:${this.nextItemSeq++}`,
@@ -818,6 +1190,7 @@ export class TranscriptParser {
       startedAt: ts,
       endedAt: null,
       durationMs: null,
+      ...(question ? { question } : {}),
     };
     turn.items.push(item);
     turn.runningTools += 1;
@@ -843,10 +1216,10 @@ export class TranscriptParser {
     if (at >= 0) write.turn.changedFiles.splice(at, 1);
   }
 
-  applyToolResultItem(turn, { id, tool, content, toolUseResult = null, isError = false, ts = null, durationMs = null }) {
+  applyToolResultItem(turn, { id, tool, content, toolUseResult = null, details = null, isError = false, ts = null, durationMs = null, size = null }) {
     if (isError) this.dropFailedWrite(id);
     const parsedOut = extractToolOutput(content, toolUseResult);
-    const size = contentByteSize(content);
+    const byteSize = typeof size === "number" ? size : contentByteSize(content);
     let item = id ? this.toolItemsById.get(id) : null;
     if (!item) {
       item = {
@@ -860,7 +1233,7 @@ export class TranscriptParser {
         output: parsedOut.text,
         totalLines: parsedOut.totalLines,
         truncated: parsedOut.truncated,
-        size,
+        size: byteSize,
         startedAt: null,
         endedAt: ts,
         durationMs: null,
@@ -882,8 +1255,16 @@ export class TranscriptParser {
       item.output = parsedOut.text;
       item.totalLines = parsedOut.totalLines;
       item.truncated = parsedOut.truncated;
-      item.size = size;
+      item.size = byteSize;
       item.endedAt = ts;
+      if (item.question) {
+        applyQuestionResult(item.question, {
+          toolUseResult,
+          details,
+          isError,
+          parsedOutText: parsedOut.text,
+        });
+      }
     }
 
     if (typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0) {
@@ -892,6 +1273,25 @@ export class TranscriptParser {
       item.durationMs = ts - item.startedAt;
     }
     return item;
+  }
+
+  pushThinkingItem(turn, text, msgId = null, ts = null) {
+    const clean = typeof text === "string" ? text.trim() : "";
+    if (!clean) return;
+    const prev = turn.items.length > 0 ? turn.items[turn.items.length - 1] : null;
+    if (prev && prev.kind === "thinking" && msgId && prev.msgId === msgId) {
+      if (prev.text === clean) return;
+      prev.text = `${prev.text}\n\n${clean}`;
+      if (ts !== null && prev.ts === null) prev.ts = ts;
+      return;
+    }
+    turn.items.push({
+      kind: "thinking",
+      itemKey: `think:${turn.id}:${this.nextItemSeq++}`,
+      msgId,
+      text: clean,
+      ts,
+    });
   }
 
   pushAssistantTextItem(turn, text, msgId = null, ts = null) {
@@ -915,7 +1315,7 @@ export class TranscriptParser {
 
   dropAssistantTextItems(turn, msgId) {
     if (!turn || !msgId || !Array.isArray(turn.items) || turn.items.length === 0) return;
-    const next = turn.items.filter((item) => !(item && item.kind === "text" && item.msgId === msgId));
+    const next = turn.items.filter((item) => !(item && (item.kind === "text" || item.kind === "thinking") && item.msgId === msgId));
     if (next.length !== turn.items.length) {
       turn.items = next;
       this.syncTurnBlockCount(turn);
@@ -949,7 +1349,7 @@ export class TranscriptParser {
   // assistant record, user record or Pi message ends it.
   noteNoIdRecord(turn, msgId, stopReason, firstItem, reply) {
     this.openNoIdAttempt = !msgId && stopReason == null
-      ? { turn, items: turn.items.slice(firstItem).filter((item) => item.kind === "text"), reply }
+      ? { turn, items: turn.items.slice(firstItem).filter((item) => item.kind === "text" || item.kind === "thinking"), reply }
       : null;
   }
 
@@ -990,6 +1390,17 @@ export class TranscriptParser {
     } else if (entry.contextWindow) {
       this.pendingContextWindow = entry.contextWindow;
     }
+    if (!this.sysInferred) {
+      const promptInput = entry.input + entry.cacheRead + entry.cacheWrite;
+      if (promptInput > 0) {
+        const nonSys = this.contextEstimates.prompt
+          + this.contextEstimates.assistant
+          + this.contextEstimates.think
+          + this.contextEstimates.tools;
+        this.contextEstimates.sys = Math.max(0, promptInput - nonSys);
+        this.sysInferred = true;
+      }
+    }
   }
 
   usageSummary() {
@@ -1011,6 +1422,8 @@ export class TranscriptParser {
       costUsd,
       contextTokens: this.latestContextTokens,
       contextWindow: this.latestContextWindow,
+      estimates: { ...this.contextEstimates },
+      sessionStartedAt: this.sessionStartedAt,
     };
   }
 
@@ -1045,6 +1458,13 @@ export class TranscriptParser {
     // Detect Pi format: "session", "model_change", "thinking_level_change", "compaction", "message".
     if (type === "session") {
       this.format = "pi";
+      this.noteSessionTime(parseTimestamp(d.timestamp));
+      return;
+    }
+    if (type === "compaction") {
+      this.format = "pi";
+      this.noteSessionTime(parseTimestamp(d.timestamp));
+      this.resetContextEstimatesForCompaction(typeof d.summary === "string" ? d.summary : "");
       return;
     }
     if (type === "model_change") {
@@ -1125,7 +1545,9 @@ export class TranscriptParser {
     this.openNoIdAttempt = null;
     if (d.isSidechain || d.isMeta) return;
     const ts = parseTimestamp(d.timestamp);
+    this.noteSessionTime(ts);
     if (d.isCompactSummary) {
+      this.resetContextEstimatesForCompaction(extractText(d.message?.content));
       this.pushNoticeTurn("Conversation compacted", ts);
       return;
     }
@@ -1140,6 +1562,7 @@ export class TranscriptParser {
         this.pushNoticeTurn("Request interrupted", ts);
         return;
       }
+      this.contextEstimates.prompt += estimateTextTokens(text);
       this.startUserTurn(text, ts);
       return;
     }
@@ -1154,11 +1577,13 @@ export class TranscriptParser {
         : null;
       for (const res of toolResults) {
         const tool = this.toolNames.get(res.tool_use_id) || "tool";
+        const byteSize = contentByteSize(res.content);
+        this.contextEstimates.tools += estimateContentTokens(res.content);
         this.pushStep(turn, {
           kind: "result",
           at: ts,
           tool,
-          size: contentByteSize(res.content),
+          size: byteSize,
           isError: Boolean(res.is_error),
         });
         this.applyToolResultItem(turn, {
@@ -1169,6 +1594,7 @@ export class TranscriptParser {
           isError: Boolean(res.is_error),
           ts,
           durationMs: toolResults.length === 1 ? explicitMs : null,
+          size: byteSize,
         });
       }
       const trailing = extractText(content);
@@ -1184,6 +1610,7 @@ export class TranscriptParser {
       this.pushNoticeTurn("Request interrupted", ts);
       return;
     }
+    this.contextEstimates.prompt += estimateContentTokens(content);
     this.startUserTurn(text, ts);
   }
 
@@ -1194,6 +1621,7 @@ export class TranscriptParser {
     const msg = d.message;
     if (!msg || typeof msg !== "object" || msg.role !== "assistant") return;
     const ts = parseTimestamp(d.timestamp);
+    this.noteSessionTime(ts);
     if (typeof msg.model === "string" && msg.model) {
       if (this.model !== null && msg.model !== this.model) {
         this.clearContextForModelChange(null);
@@ -1243,18 +1671,29 @@ export class TranscriptParser {
       const text = content.trim();
       if (text && !isFailedStop) {
         acc.texts.push(text);
+        this.contextEstimates.assistant += estimateTextTokens(text);
         this.pushAssistantTextItem(turn, text, msgId, ts);
       }
     } else if (Array.isArray(content)) {
       for (const block of content) {
         if (!block || typeof block !== "object") continue;
-        if (block.type === "thinking") continue;
+        if (block.type === "thinking") {
+          const rawThinking = typeof block.thinking === "string"
+            ? block.thinking
+            : (typeof block.text === "string" ? block.text : "");
+          if (rawThinking.trim() && !isFailedStop) {
+            this.contextEstimates.think += estimateTextTokens(rawThinking);
+            this.pushThinkingItem(turn, rawThinking, msgId, ts);
+          }
+          continue;
+        }
         if (block.type === "tool_use") {
           acc.hasToolUse = true;
           const name = typeof block.name === "string" && block.name ? block.name : "tool";
           const id = typeof block.id === "string" && block.id ? block.id : null;
           if (id) this.toolNames.set(id, name);
           const arg = summarizeToolArgs(block.input);
+          this.contextEstimates.assistant += estimateTextTokens(name) + estimateContentTokens(block.input);
           this.pushStep(turn, {
             kind: "call",
             at: ts,
@@ -1266,6 +1705,7 @@ export class TranscriptParser {
           if (!isFailedStop) {
             const text = block.text.trim();
             acc.texts.push(text);
+            this.contextEstimates.assistant += estimateTextTokens(text);
             this.pushAssistantTextItem(turn, text, msgId, ts);
           }
         }
@@ -1296,6 +1736,7 @@ export class TranscriptParser {
   // message of a subagent) is neither a prompt of the owner nor a reply.
   consumeAgyRow(d) {
     const ts = parseTimestamp(d.created_at);
+    this.noteSessionTime(ts);
     const content = typeof d.content === "string" ? d.content : "";
     const failed = typeof d.status === "string" && AGY_FAILED_RE.test(d.status);
     if (d.type === "USER_INPUT") {
@@ -1303,7 +1744,10 @@ export class TranscriptParser {
       this.agyOpenCalls = [];
       const request = AGY_REQUEST_RE.exec(content);
       const text = (request ? request[1] : content).trim();
-      if (text) this.startUserTurn(text, ts);
+      if (text) {
+        this.contextEstimates.prompt += estimateTextTokens(text);
+        this.startUserTurn(text, ts);
+      }
       return;
     }
     if (d.type === "GENERIC") {
@@ -1311,8 +1755,10 @@ export class TranscriptParser {
       if (!call) return;
       const turn = this.toolTurnById.get(call.id) || this.ensureTurn(ts);
       const output = content.replace(AGY_RESULT_HEAD_RE, "");
-      this.pushStep(turn, { kind: "result", at: ts, tool: call.tool, size: contentByteSize(output), isError: failed });
-      this.applyToolResultItem(turn, { id: call.id, tool: call.tool, content: output, isError: failed, ts });
+      const byteSize = contentByteSize(output);
+      this.contextEstimates.tools += estimateTextTokens(output);
+      this.pushStep(turn, { kind: "result", at: ts, tool: call.tool, size: byteSize, isError: failed });
+      this.applyToolResultItem(turn, { id: call.id, tool: call.tool, content: output, isError: failed, ts, size: byteSize });
       return;
     }
     if (d.type !== "PLANNER_RESPONSE") return;
@@ -1338,6 +1784,10 @@ export class TranscriptParser {
         contextWindow: null,
       }, turn);
     }
+    if (!failed && typeof d.thinking === "string" && d.thinking.trim()) {
+      this.contextEstimates.think += estimateTextTokens(d.thinking);
+      this.pushThinkingItem(turn, d.thinking, msgId, ts);
+    }
     const calls = failed || !Array.isArray(d.tool_calls) ? [] : d.tool_calls;
     calls.forEach((call, k) => {
       if (!call || typeof call !== "object") return;
@@ -1347,12 +1797,14 @@ export class TranscriptParser {
       if (this.toolItemsById.has(id)) return;
       this.toolNames.set(id, name);
       const arg = summarizeToolArgs(input);
+      this.contextEstimates.assistant += estimateTextTokens(name) + estimateContentTokens(input);
       this.pushStep(turn, { kind: "call", at: ts, tool: name, arg });
       this.pushToolCallItem(turn, { id, tool: name, input, arg, ts });
       this.agyOpenCalls.push({ id, tool: name });
     });
     const text = content.trim();
     if (!text || failed) return;
+    this.contextEstimates.assistant += estimateTextTokens(text);
     this.pushAssistantTextItem(turn, text, msgId);
     if (calls.length === 0) {
       turn.reply = text;
@@ -1367,11 +1819,15 @@ export class TranscriptParser {
     const msg = d.message;
     if (!msg || typeof msg !== "object") return;
     const ts = parseTimestamp(d.timestamp ?? msg.timestamp);
+    this.noteSessionTime(ts);
     const role = msg.role;
 
     if (role === "user") {
       const text = extractText(msg.content);
-      if (text) this.startUserTurn(text, ts);
+      if (text) {
+        this.contextEstimates.prompt += estimateContentTokens(msg.content);
+        this.startUserTurn(text, ts);
+      }
       return;
     }
 
@@ -1384,20 +1840,24 @@ export class TranscriptParser {
       const explicitMs = typeof msg.durationMs === "number" && Number.isFinite(msg.durationMs)
         ? msg.durationMs
         : null;
+      const byteSize = contentByteSize(msg.content);
+      this.contextEstimates.tools += estimateContentTokens(msg.content);
       this.pushStep(turn, {
         kind: "result",
         at: ts,
         tool,
-        size: contentByteSize(msg.content),
+        size: byteSize,
         isError: Boolean(msg.isError),
       });
       this.applyToolResultItem(turn, {
         id,
         tool,
         content: msg.content,
+        details: msg.details && typeof msg.details === "object" ? msg.details : null,
         isError: Boolean(msg.isError),
         ts,
         durationMs: explicitMs,
+        size: byteSize,
       });
       return;
     }
@@ -1455,18 +1915,29 @@ export class TranscriptParser {
         const text = content.trim();
         if (text && !isFailedStop) {
           acc.texts.push(text);
+          this.contextEstimates.assistant += estimateTextTokens(text);
           this.pushAssistantTextItem(turn, text, msgId, ts);
         }
       } else if (Array.isArray(content)) {
         for (const block of content) {
           if (!block || typeof block !== "object") continue;
-          if (block.type === "thinking") continue;
+          if (block.type === "thinking") {
+            const rawThinking = typeof block.thinking === "string"
+              ? block.thinking
+              : (typeof block.text === "string" ? block.text : "");
+            if (rawThinking.trim() && !isFailedStop) {
+              this.contextEstimates.think += estimateTextTokens(rawThinking);
+              this.pushThinkingItem(turn, rawThinking, msgId, ts);
+            }
+            continue;
+          }
           if (block.type === "toolCall") {
             acc.hasToolCall = true;
             const name = typeof block.name === "string" && block.name ? block.name : "tool";
             const id = typeof block.id === "string" && block.id ? block.id : null;
             if (id) this.toolNames.set(id, name);
             const arg = summarizeToolArgs(block.arguments);
+            this.contextEstimates.assistant += estimateTextTokens(name) + estimateContentTokens(block.arguments);
             this.pushStep(turn, {
               kind: "call",
               at: ts,
@@ -1478,6 +1949,7 @@ export class TranscriptParser {
             if (!isFailedStop) {
               const text = block.text.trim();
               acc.texts.push(text);
+              this.contextEstimates.assistant += estimateTextTokens(text);
               this.pushAssistantTextItem(turn, text, msgId, ts);
             }
           }

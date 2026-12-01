@@ -62,7 +62,7 @@ export async function readTranscript({
     args.push("--claude-id", sessionId);
     if (typeof claudePath === "string" && claudePath) args.push("--claude-path", claudePath);
   }
-  if (agent === "agy") {
+  if (agent === "agy" || agent === "claude") {
     if (typeof pid === "number" && Number.isFinite(pid) && pid > 0) args.push("--pid", String(pid));
     if (typeof shellPid === "number" && Number.isFinite(shellPid) && shellPid > 0) {
       args.push("--shell-pid", String(shellPid));

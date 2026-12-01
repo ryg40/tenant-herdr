@@ -21,6 +21,8 @@ What install manages (nothing else in the app home is touched):
   mods-local/_lib/    -> mods/_lib/    the shared modules (mods import ../_lib/x.js)
   themes-local/*.json -> themes/
   layouts-local/*.json -> layouts/     only when missing: a layout that exists is never written
+  keys.json           adds global "ctrl-shift-m": "flat-tabs.toggle-chat" only when keys.json
+                      exists and neither the key nor the command is bound there
   mods/role-set/      retired: saved in the backup and removed
 Mod folders are copied, never linked (a linked folder finds ../_lib beside its target), without
 test/, *.test.js, .gitignore, gpui-kit.d.ts, jsconfig.json and __pycache__/. A mod folder is
@@ -111,6 +113,9 @@ APP_MADE_TOP = {"gpui-kit.d.ts", "jsconfig.json"}
 APP_MADE_DIRS = {"__pycache__"}
 HOOK_FILE = "mods/chat-pane/claude-session.py"
 HOOK_EVENTS = ("SessionStart", "SessionEnd")
+KEYS_FILE = "keys.json"
+CHAT_MODE_KEY = "ctrl-shift-m"
+CHAT_MODE_ACTION = "flat-tabs.toggle-chat"
 HAIRLINE_THEME = "obsidian-hairline"
 DIVIDER = {"width": 1, "color": "border"}
 CONTAINERS = ("row", "column", "stack")
@@ -195,7 +200,7 @@ def stamp():
 def require_home(home):
     if not home.is_dir():
         raise Refuse(f"no app home at {home}: start the app once, or name the home with --home")
-    known = [name for name in ("mods", "layouts", "themes", "settings.json", MANIFEST, BACKUPS) if os.path.lexists(home / name)]
+    known = [name for name in ("mods", "layouts", "themes", "settings.json", KEYS_FILE, MANIFEST, BACKUPS) if os.path.lexists(home / name)]
     if not known and any(os.scandir(home)):
         raise Refuse(f"{home} holds files but no mods/, layouts/, themes/ or settings.json: it does not look like an app home")
 
@@ -393,8 +398,8 @@ def wanted(opted):
 # and rollback settle a mark that stays by the state that they find.
 
 FORMAT = 2
-# The kind of a target -> the folder of the app home that holds it.
-KINDS = {"mod": "mods", "lib": "mods", "theme": "themes", "template": "layouts", "layout": "layouts", "twin": "layouts"}
+# The kind of a target -> the folder of the app home that holds it ("" for root files like keys.json).
+KINDS = {"mod": "mods", "lib": "mods", "theme": "themes", "template": "layouts", "layout": "layouts", "twin": "layouts", "keys": ""}
 CREATED = ("mods", "themes", "layouts")
 CLAUDE_KIND = "claude-settings"
 SETTINGS = "settings.json"
@@ -489,10 +494,14 @@ def validate_manifest(data):
         where = f"targets {key!r}"
         if not isinstance(entry, dict) or entry.get("kind") not in KINDS:
             bad(where, "a kind that this tool does not write")
-        top, parts = KINDS[entry["kind"]], key.split("/")
-        if (len(parts) != 2 or parts[0] != top or not one_part(parts[1])
-                or (top != "mods" and (not parts[1].endswith(".json") or parts[1] == ".json"))):
-            bad(where, f"no direct path {top}/<name>{'' if top == 'mods' else '.json'} of its kind {entry['kind']}")
+        if entry["kind"] == "keys":
+            if key != KEYS_FILE:
+                bad(where, f"a keys entry must be {KEYS_FILE}")
+        else:
+            top, parts = KINDS[entry["kind"]], key.split("/")
+            if (len(parts) != 2 or parts[0] != top or not one_part(parts[1])
+                    or (top != "mods" and (not parts[1].endswith(".json") or parts[1] == ".json"))):
+                bad(where, f"no direct path {top}/<name>{'' if top == 'mods' else '.json'} of its kind {entry['kind']}")
         check_entry(where, entry, lambda b, key=key: target_backup_ok(b, key))
     for key, entry in data["claude"].items():
         where = f"claude {key!r}"
@@ -1024,6 +1033,95 @@ def clean_staged(home):
 # The plan of install
 
 
+def normalize_key(chord):
+    """Normalizes a GPUI key chord string for collision checks (lowercase, sorted modifiers)."""
+    if not isinstance(chord, str):
+        return ""
+    strokes = []
+    for stroke in chord.strip().lower().split():
+        if stroke.endswith("--"):
+            prefix, base = stroke[:-2], "-"
+            mods = [p for p in prefix.split("-") if p]
+        else:
+            parts = stroke.split("-")
+            mods, base = [p for p in parts[:-1] if p], parts[-1]
+        strokes.append("-".join(sorted(mods) + [base]) if mods else base)
+    return " ".join(strokes)
+
+
+def key_plan(text, key=CHAT_MODE_KEY, action=CHAT_MODE_ACTION):
+    """Adds `"key": "action"` to the "global" section of keys.json text only when neither the key
+    nor the command has a binding in any section of keys.json. Never changes or removes an existing
+    binding. Returns (new text, status) where status is "add", "key-bound", or "action-bound"."""
+    try:
+        value = json.loads(text)
+        root = parse_json(text)
+    except ValueError as error:
+        raise Refuse(f"no valid JSON ({error})")
+    if not isinstance(value, dict) or root.kind != "object":
+        raise Refuse("no JSON object")
+    want_key = normalize_key(key)
+    for section_val in value.values():
+        if not isinstance(section_val, dict):
+            continue
+        for existing_key, existing_action in section_val.items():
+            if normalize_key(existing_key) == want_key:
+                return text, "key-bound"
+            if existing_action == action:
+                return text, "action-bound"
+            if isinstance(existing_action, dict) and existing_action.get("command") == action:
+                return text, "action-bound"
+    if root.member_count("global") > 1:
+        raise Refuse('the key "global" is there twice')
+    global_obj = root.member("global")
+    if global_obj is None:
+        edit = insert_members(text, root, [("global", {key: action})], at_start=True)
+    elif global_obj.kind != "object":
+        raise Refuse('"global" is no object')
+    else:
+        edit = insert_members(text, global_obj, [(key, action)])
+    new = apply_edits(text, [edit])
+    expected = json.loads(text)
+    expected.setdefault("global", {})[key] = action
+    if json.loads(new) != expected:
+        raise Refuse("the edit does not give the planned JSON (a bug of the tool)")
+    return new, "add"
+
+
+def plan_keys(home, want):
+    """Plans adding CHAT_MODE_KEY -> CHAT_MODE_ACTION to home/keys.json when flat-tabs is in
+    this checkout, keys.json exists as a plain file, and neither the key nor the command is bound
+    there. Leaves an absent keys.json alone so Herdr creates its full OS default bindings first."""
+    if "mods/flat-tabs" not in want:
+        return None
+    path = home / KEYS_FILE
+    cur = state_of(path)
+    if cur["state"] == "absent":
+        return None
+    if cur["state"] != "file":
+        return {"rel": KEYS_FILE, "action": "keep", "spec": None, "cur": cur, "app_made": False,
+                "note": f" (now {describe(cur)}: install never writes through a link or non-file)"}
+    try:
+        text = read_text(path, KEYS_FILE)
+        new, status = key_plan(text)
+    except Refuse as error:
+        return {"rel": KEYS_FILE, "action": "keep", "spec": None, "cur": cur, "app_made": False,
+                "note": f" ({error}; leaving untouched)"}
+    if status != "add" or new == text:
+        return None
+    data = new.encode("utf-8")
+    mode = stat.S_IMODE(os.lstat(path).st_mode)
+    state = {"state": "file", "sha256": hashlib.sha256(data).hexdigest(), "exec": is_exec(mode)}
+    return {
+        "rel": KEYS_FILE,
+        "action": "edit",
+        "spec": {"kind": "keys", "data": data, "mode": mode, "state": state, "old_text": text, "new_text": new},
+        "cur": cur,
+        "app_made": False,
+        "note": f' (adds global "{CHAT_MODE_KEY}": "{CHAT_MODE_ACTION}"; existing bindings stay)',
+    }
+
+
 def plan_install(home, opted):
     """The items of install, the opt-in mods left out, the record (settled in memory) and the
     targets of an earlier stopped run that are in neither state."""
@@ -1064,6 +1162,9 @@ def plan_install(home, opted):
         if os.path.lexists(home / rel):
             items.append({"rel": rel, "action": "retire", "spec": None, "cur": state_of(home / rel, app_made=True),
                           "app_made": True})
+    keys_item = plan_keys(home, want)
+    if keys_item is not None:
+        items.append(keys_item)
     return items, left_out, manifest, unknown
 
 
@@ -1099,10 +1200,14 @@ def print_plan(home, items, left_out, detail, opted=()):
     for item in items:
         rel, action, cur, spec = item["rel"], item["action"], item["cur"], item["spec"]
         folder = spec["state"]["state"] == "dir" if spec else cur["state"] == "dir"
-        note = NOTE.get(action, "")
+        note = item.get("note") or NOTE.get(action, "")
         if action == "replace" and folder and cur["state"] != "dir":
             note = f" (now {describe(cur)}; the backup keeps it as it is)"
         say(f"{action:<8} {rel}{'/' if folder else ''}{note}")
+        if detail and action == "edit" and spec and "old_text" in spec:
+            for line in unified(spec["old_text"], spec["new_text"], f"a/{rel}", f"b/{rel}"):
+                say(f"    {line}")
+            continue
         changes = file_changes(item) if detail and action not in ("keep", "leave") else None
         if changes is None:
             continue
@@ -1172,7 +1277,9 @@ def install_act(home, item, rel, target):
     cur, app_made, spec = item["cur"], item["app_made"], item["spec"]
 
     def act():
-        real_dir(home, str(Path(rel).parent), create=True)
+        parent = str(Path(rel).parent)
+        if parent != ".":
+            real_dir(home, parent, create=True)
         if item["action"] == "retire":
             swap(target, None, cur, rel, app_made)
         elif spec["state"]["state"] == "dir":
@@ -1182,6 +1289,9 @@ def install_act(home, item, rel, target):
                 unmake(staged)
                 raise Refuse(f"the copy of {rel} differs from the checkout (did it change during the install?)")
             swap(target, staged, cur, rel, app_made)
+        elif "data" in spec:
+            expect(target, cur, rel)
+            write_atomic(target, spec["data"], mode=spec["mode"])
         else:
             src = spec["source"]
             data = src.read_bytes()
@@ -1245,7 +1355,7 @@ def cmd_install(args):
         return 1
     created = manifest["created"]
     for top in sorted({str(Path(item["rel"]).parent) for item in changes}):
-        if not os.path.lexists(home / top) and top not in created:
+        if top in CREATED and not os.path.lexists(home / top) and top not in created:
             created.append(top)
     steps = []
     for item in changes:
@@ -1269,6 +1379,8 @@ def cmd_install(args):
     say(f"installed: {len(steps)} changes from {short(commit)}; record: {MANIFEST}")
     if (home / HOOK_FILE).is_file() and any(item["rel"] == "mods/chat-pane" for item in changes):
         say("a Claude Code started by hand needs the chat-pane session hook in its settings: see claude-hook")
+    if (home / "mods/flat-tabs").is_dir() and not os.path.lexists(home / KEYS_FILE):
+        say(f'note: {KEYS_FILE} is absent: start Herdr once to create it, then run install again to add "{CHAT_MODE_KEY}": "{CHAT_MODE_ACTION}"')
     return 0
 
 
@@ -2388,7 +2500,9 @@ def rollback_act(home, area, key, path, entry, cur, app_made):
 
     def act():
         if area == "targets":
-            real_dir(home, str(Path(key).parent), create=before["state"] == "saved")
+            parent = str(Path(key).parent)
+            if parent != ".":
+                real_dir(home, parent, create=before["state"] == "saved")
         if before["state"] == "absent":
             expect(path, cur, key, app_made)
             if cur["state"] != "absent":

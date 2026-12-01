@@ -5,7 +5,9 @@ Neutral layout templates for the local mod suite in `mods-local/`, one per look:
 - `tenant-pill.json`: `theme: "tokyo-pill"` with standard card spacing (`padding: 8`, `gap: 8`, rounded `sidebar` and `pane` frames).
 - `tenant-hairline.json`: `theme: "obsidian-hairline"` with zero inner spacing (`padding: 0`, `gap: 0`, `radius: 0`, `pane.gap: 0`, `pane.radius: 0`) and `1 px` hairline dividers between panels.
 
-Both layouts carry the same block set: `workspace-chrome-local` (`brand` and `sidebar-footer`), `overview` (sidebar `entry`, `panel` between the entry and `sidebar-lists`, and the `hosts` component in `sidebar-lists`), `sidebar-switches`, `spaces-status` (with the placeholder `"helper": "herdr-role-set"` and no retired `role-set` block), `quota-meters`, `agents-local`, `flat-tabs`, the active tab block (`pane`) with the always-loaded `owner-rail` host block under it in `work-main` (`"place": "right"`, `"size": { "px": 0 }`), the hidden `Files`/`Changes` slide-out (`files`, `changes`), the right rail (`rail-files`, `artifacts`, `walkr`, and the `owner-rail-right` display block at the end of `right-panels` with `"role": "display"` and `"size": { "px": 0 }`), and `workspace-status-local`.
+Both layouts carry the same block set: `workspace-chrome-local` (`brand` and `sidebar-footer`), `overview` (sidebar `entry`, `panel` between the entry and `sidebar-lists`, and the `hosts` component in `sidebar-lists`), `sidebar-switches`, `spaces-status` (with the placeholder `"helper": "herdr-role-set"` and no retired `role-set` block), `quota-meters`, `agents-local`, `flat-tabs`, the active tab block (pane header `pane-local`) with the always-loaded `owner-rail` host block under it in `work-main` (`"min": 360`, `"place": "right"`, `"size": { "px": 0 }`), the hidden `Files`/`Changes` slide-out (`files`, `changes`), the right rail (`right` stack with `"min": 44` and no `"max"`, bottom `header` running `rail-resize`, `right-panels` holding `rail-files`, `artifacts`, `walkr` and the `owner-rail-right` display block at the end with `"role": "display"` and `"size": { "px": 0 }`, and `right-strip` holding the collapsed icon strip of `rail-resize`), and `workspace-status-local`.
+
+In both templates, `rail-resize` sits as the bottom `header` of the `right` stack (`28 px` in `tenant-hairline.json`, `34 px` in `tenant-pill.json`) and cycles the split between `work-main` and `right` through 1/2 (`weight` 1:1), 1/3 (`weight` 2:1), 1/4 (`weight` 3:1) and collapsed (`right-strip` at `44 px`, showing the panel icons vertically and the resize button at the bottom). Because open splits use layout weights, window resizes keep the split ratio automatically, while `"min": 360` on `work-main` keeps the terminal usable and `"min": 44` with no `"max"` on `right` lets every state fit without clamping. `right-strip` is a `column` child after `right-panels`, so `scripts/mods-local layout-plan` still appends opt-in panels (`todo-panel`, `timeline-panel`) into `right-panels` above the bottom button. See `mods-local/rail-resize/README.md`.
 
 In `right-panels`, `artifacts` and `walkr` use their slim default forms and fixed `px` heights with `"min": 42` (their folded header height) so they stay compact at the top of the rail and leave room below them for the `owner-rail` cards even when `tree` is hidden:
 
@@ -49,8 +51,9 @@ Install with `scripts/mods-local install` from this checkout: it copies each mod
 `mods-local/` (the opt-in mods only with their flag: `browser` with `--with-browser`, the panels
 `todo-panel` with `--with-todo-panel` and `timeline-panel` with `--with-timeline-panel`), the
 shared modules of `mods-local/_lib/`, the local themes and the missing layout templates into the
-app home (`~/.config/herdr-app` by default), and saves what it replaces for
-`scripts/mods-local rollback`. Close the app first,
+app home (`~/.config/herdr-app` by default), adds `"ctrl-shift-m": "flat-tabs.toggle-chat"` to
+`keys.json` when that file exists and neither the key nor the command is bound there, and saves
+what it replaces for `scripts/mods-local rollback`. Close the app first,
 and read `scripts/mods-local diff` before (it writes nothing).
 `scripts/mods-local --help` names the limits.
 

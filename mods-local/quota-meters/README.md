@@ -50,14 +50,14 @@ reads no settings file. A writer that uses another folder is not read.
 
 | Account | File | Shape | Writer |
 | --- | --- | --- | --- |
-| `Claude` | `usage.json`, `rate-limits.json` | `{ attemptAt, at, limits }`, and `{ at, limits }` of the status line | `anthropic-usage` in Pi; the Claude Code status line `~/.claude/statusline-pi-footer.mjs` |
+| `Claude` | `usage.json`, `rate-limits.json` | `{ attemptAt, at, limits }`, and `{ at, limits }` of the status line | `anthropic-usage` in Pi; the Claude Code status line of tenant-pi (`packages/tenantext/claude-code/scripts/statusline-pi-footer.mjs`), which writes the `rate-limits` file and also refreshes the `usage` file; the `agy` status line of tenant-pi (`packages/agy/scripts/statusline-ops-footer.mjs`) also refreshes the `usage` file. [The chat pane document](../chat-pane/README.md) gives its install steps |
 | `Claude1`, `Claude2` | `usage-<slot>.json`, `rate-limits-<slot>.json`, with the store `state.json` | The same; a usage file also holds `account`, a 12-character hash | The same writers, with the account store of `claude-account` |
-| `Codex<n>` | `codex-usage.json` | `{ attemptAt, at, goodAt, snapshot }`; `snapshot` is the `CodexStatusSnapshot` of tenant-pi | The Claude Code status line `~/.claude/statusline-pi-footer.mjs`, in a version that writes this file |
-| `Copilot` | `copilot-usage.json` | `{ attemptAt, at, snapshot }`; `snapshot` is the `CopilotStatusSnapshot` of tenant-pi | The same status line |
-| `Antigravity` | `antigravity-usage.json` | `{ attemptAt, at, windows, other, backoffAt, backoffUntil }` | `ops-footer` in Pi (`agy -p "/usage"`, one run in 5 minutes for the computer) |
+| `Codex<n>` | `codex-usage.json` | `{ attemptAt, at, goodAt, snapshot }`; `snapshot` is the `CodexStatusSnapshot` of tenant-pi | The same Claude Code status line, when the Codex meter is on and a login exists; also the `agy` status line. The mod reads only this plain file name, which the `agy` status line writes for the default Pi profile only |
+| `Copilot` | `copilot-usage.json` | `{ attemptAt, at, snapshot }`; `snapshot` is the `CopilotStatusSnapshot` of tenant-pi | The same two status lines, when the Copilot meter is on and a login exists, with the same limit to the default Pi profile |
+| `Antigravity` | `antigravity-usage.json` | `{ attemptAt, at, windows, other, backoffAt, backoffUntil }` | `ops-footer` in Pi (`agy -p "/usage"`, one run in 5 minutes for the computer); the two status lines run the same reading when it is configured |
 
-- An older version of the status line writes no `codex-usage.json` and no `copilot-usage.json`. With it,
-  the Codex and Copilot rows stay absent.
+- The Codex and Copilot rows stay absent only when no writer gave a usable `codex-usage.json` or
+  `copilot-usage.json`. An older version of the Claude Code status line writes neither file.
 - Claude: the usage reading holds every window of the usage endpoint. The status line reading (`5h` and
   `7d` only) is newer while a Claude Code session runs. Each window comes from the newest reading that has
   it (the usage reading on a tie). A reading that gives no window does not count, not even its age.
@@ -73,7 +73,7 @@ reads no settings file. A writer that uses another folder is not read.
   there, its percents show as `n/a`: a cached percent of an unknown age is no reading.
 - A back-off of the Antigravity reading, or an empty reading (an API-key sign-in), gives no row, as in the
   footer.
-- The mod never runs `agy`. The footer runs it, and only with a sign-in file or with the footer setting
+- The mod never runs `agy`. The footer and the status lines run it, and only with a sign-in file or with the footer setting
   `antigravityUsage` `"on"`.
 
 ## Freshness
@@ -105,7 +105,7 @@ Known limits:
   - `claude-account` writes a non-secret slot id, the 12-character account hash of each slot, into
     `state.json`. Then the mod can show the reading of the account of the slot instead of no row, and it
     needs no credential file for that.
-- An older status line writes no `codex-usage.json` and no `copilot-usage.json` (see above).
+- An older Claude Code status line writes no `codex-usage.json` and no `copilot-usage.json`; another writer can give them (see above).
 
 ## Validation
 
@@ -173,8 +173,10 @@ default), and saves what it replaces for `scripts/mods-local rollback`. Close th
 and read `scripts/mods-local diff` before (it writes nothing).
 `scripts/mods-local --help` names the limits.
 
-The folder name counts: the mod runs `mods/quota-meters/quota_read.py` of the app folder. The app loads
-the mod when the layout names it, and again when its files change.
+The shared folder counts: `quota-sources.js` and `quota_read.py` live in `mods-local/_lib/`
+(installed as `mods/_lib/`) so `quota-meters` and `chat-pane` share one reader and one set of
+validation rules without copying code. The mod runs `mods/_lib/quota_read.py` of the app folder.
+The app loads the mod when the layout names it, and again when its files change.
 
 ## Privacy
 

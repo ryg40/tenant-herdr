@@ -62,7 +62,7 @@ export default class QuotaMeters extends View {
     this.busy = true;
     cx.spawn(async (cx) => {
       try {
-        const out = await exec("python3", ["-I", `${appHome()}/mods/quota-meters/${READER}`], { timeout: READ_TIMEOUT_MS });
+        const out = await exec("python3", ["-I", `${appHome()}/mods/_lib/${READER}`], { timeout: READ_TIMEOUT_MS });
         const files = out.code === 0 ? readerFiles(out.stdout) : undefined;
         if (files) this.files = files;
       } catch { /* no python3: keep the last files */ }

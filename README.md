@@ -21,6 +21,13 @@ By default, the setup screen hides both "Install it for me" and "Update herdr-co
 Only when a person sets `HERDR_RELEASES_URL` to a non-empty value do those buttons appear and use that address (including the macOS bundle completion after `hc update`).
 A value that is empty after trimming spaces and trailing slashes counts as not set.
 
+### Companion snapshots
+
+The local mods use parts of two other repositories. These are the first snapshot tags that hold those parts:
+
+- [ryg40/tenant-herdr-core](https://github.com/ryg40/tenant-herdr-core), tag `portable/20261201-51dbc3a`: `hc keys` with `--if-blocked`, `--if-app` and `--if-record`. The question cards of chat mode send keys only with these conditions. An older core cannot accept such an answer: the card becomes read only when the app detects the missing support.
+- [ryg40/tenant-pi](https://github.com/ryg40/tenant-pi), tag `portable/20261201-383f108`: the tracked Claude Code status line and its installer. When the transcript of a Claude Code session does not report the context window, the context bar of chat mode takes it from the cache of this status line. When neither source reports it, the bar shows no percent for that session. [The chat pane document](mods-local/chat-pane/README.md) gives the install steps.
+
 The parts below about updates, telemetry and feedback describe upstream's release.
 
 Herdr is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.

@@ -43,27 +43,60 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
   Right after `/fork`, before a prompt, the new conversation has no log yet
   (`no_agy_transcript`). A forked log holds only the prompts after the fork. Linux only: it
   reads `/proc`, and on another system it gives `agy_unsupported_system` and no session. Tested
-  with agy 1.5.20. The chat pane does not read agy terminals yet.
+  with agy 1.5.20. Chat mode reads agy terminals read-only; Desktop Chat (`Boxes`/`Classic`) stays
+  Claude Code and Pi.
+- `chat-mode.js`: pure helpers shared with `pane-local` and `flat-tabs` for chat-mode pair
+  tracking (`chat-pane.mode-pairs`), metadata (`chat-pane.mode-meta`), state cleanup, zoom-preserving
+  flip back (`exitChatModeCommands`), and `flat-tabs.toggle-chat` target selection.
 - `chat-read.js`: the host bridge (`readTranscript`) that runs `chat_read.py` locally or as
-  program text on another machine, including `--pid` and `--shell-pid` for agy.
+  program text on another machine, including `--pid` and `--shell-pid` for agy and for the
+  Claude Code no-record fallback.
 - `chat-target.js`: terminal address splitting, live agent classification, `desktop-chat` record
   reading, and terminal session metadata shared with `timeline-panel`.
 - `markdown.js`: theme hex color normalization, link filtering (`openExternalUrl`), and converting
   Markdown images to links (`imagesAsLinks`) for `TextView.markdown`.
 - `transcript.js`: the parser of Claude Code and Pi transcripts and of agy logs, including the
-  shared context-token formula (`contextTokensOf`, `contextPercent`) and per-turn changed files,
-  commands, and output tokens.
+  shared context-token formula (`contextTokensOf`, `contextPercent`), incremental context-source
+  estimates (`sys`, `prompt`, `assistant`, `think`, `tools`), thinking blocks (shown in chat mode
+  only), and per-turn changed files, commands, and output tokens.
+- `quota_read.py`, `quota-sources.js`, and `quota-read.js`: the shared quota file reader and
+  validation rules (shared with `quota-meters` with no copy), runnable locally or on another
+  machine (`{ on: machine }`).
+- `ops-footer.js` and `ops-footer-read.js`: pure ops-footer layout v4 math (context bar Hamilton
+  allocation, settings validation, quota row budget, model/location/state formatting) and host
+  readers for ops-footer settings, `anthropic-usage/settings.json` (`pollSeconds`), Git facts
+  (`--no-optional-locks`), and optional agy session metadata cache.
+- `harness-colors.js`: terminal text color table per harness (`pi`, `claude`, `agy`) used for chat
+  mode conversation content on dark themes (falling back to app theme tokens on light themes).
 - `send.js`: `hc send` with the conditions `--if`, `--if-app` and `--if-record`, and the
   refusal lines.
 - `deliver.js`: the conditions of a follow-up from the agent's own report (nothing goes to a
   `blocked` agent), and the last check of the session before the send.
+- `question-keys.js` and `question-screen.js`: the pure guard, terminal-screen verifiers,
+  condition builder, and guarded `hc keys` sequence sender for answering live question cards in
+  proven harnesses (`pi` and `claude`) with a hard key allowlist (`1`–`9`, `tab`, `up`, `enter`;
+  never `Esc`). Every `hc keys` call carries `--if-blocked question --if-app <app>` (plus
+  `--if-record desktop-chat=<id>` where the session has one), sent one key per call behind the
+  mod's fresh terminal and transcript check. Before the first key of a multi-question or
+  multi-select card (and at question and Review/Submit transitions), `question-screen.js` reads
+  the live terminal screen with `hc read --json --lines 0 -- <terminal>` and checks with a
+  harness-specific pure verifier that this call's dialog is at its expected step, failing closed
+  with zero keys sent when it cannot prove the screen. On a local `hc` or core without
+  `--if-blocked` (probed via `hc keys --help` or on `exit 2` / `needs_update`), cards stay
+  read-only with **Answer in the terminal**. Multi-step sequences stop immediately on the first
+  refusal, state change, or screen mismatch, send no further keys (never `Esc`), show an error,
+  and offer only **Finish in the terminal** with no retry.
 
 The rest stays in `chat-pane`: the default `Boxes` view (`boxes.js`, `boxes-view.js`), the
-`Classic` view (`render.js`), the target binding (`target.js`), the host bridge (`host.js`), the
-draft launch, and the two files that report a session (`pi-session.js` and `claude-session.py`):
-a launch finds them in the installed `chat-pane` of the space's machine.
+`Classic` view (`render.js`), chat mode (`folded-history.js`, `folded-view.js`, `question-card.js`,
+`queued-messages.js`),
+the shared composer key rules (`composer-keys.js`), the target binding (`target.js`), the host bridge
+(`host.js`), the draft launch, and the two files that report a session (`pi-session.js` and
+`claude-session.py`): a launch finds them in the installed `chat-pane` of the space's machine.
+The icons `arrow-up.svg`, `arrow-down.svg`, and `copy.svg` use Lucide shapes (ISC License).
 The tests of the shared modules are in `mods-local/_lib/test/` (`chat-read.test.js`,
-`chat-readers.test.js`, `transcript.test.js`, `send-safety.test.js`, `agy-reader.test.js`).
+`chat-readers.test.js`, `transcript.test.js`, `send-safety.test.js`, `question-keys.test.js`,
+`agy-reader.test.js`).
 `scripts/test-mods --unit` runs them with the tests of `chat-pane`.
 
 ## Opening the pane
@@ -150,6 +183,133 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   started"` after the grace time. Each card but the first has a **Terminal** button.
 - `agentName` (optional string): display name (such as `"Claude Code"` or `"Pi"`) shown during
   startup before the terminal record arrives.
+- `chatMode` (optional boolean), `termPane` (optional string), and `wasZoomed` (optional boolean):
+  chat mode ("Folded history") for flipping any live agent terminal pane (Claude Code, Pi, or
+  read-only agy) in place. Open it from the **Chat** button in `pane-local`, the command
+  `flat-tabs.toggle-chat`, or the default key `ctrl-shift-m` (added to `keys.json` by
+  `scripts/mods-local install` when neither the key nor the command is bound there). Renders
+  one centered reading column with calm spacing: earlier turns as one quiet folded row each
+  (no `"You"` chip; prompt preview, tool count, state mark), and the newest turn and any clicked
+  older turn without an outer card box — compact right-aligned rounded user bubbles, plain
+  Markdown replies on the pane background with generous line height and framed code/tables,
+  one quiet clickable disclosure line per thinking block (`"Thought for 12 s"` when timestamps
+  measure a duration) and per tool group (`"Ran 3 commands"`), terminal text colors per harness
+  (`../_lib/harness-colors.js`), a hover **Copy** action on user and assistant messages, a
+  borderless working line with a soft breathing dot (using native `gpui-base` opacity motion),
+  and sticky-bottom scrolling with a floating **Jump to bottom** button when scrolled up.
+  Frame borders, backgrounds, and controls remain on app theme tokens so both the hairline and
+  pill looks stay consistent. A large rounded composer with a circular send button sits above
+  ops-footer layout v4 rows:
+  1. **Model row**: muted provider, model name, bold thinking level (`warning` for `high`/`xhigh`/`max`,
+     `accent` for other levels, hidden when `off`), and right-aligned session token totals and cost.
+  2. **Location row**: directory name, branch, Git facts (`staged`, `modified`, `untracked`,
+     `ahead`, `behind`), worktree count, and `pwd` on the left; live agent state (`working`,
+     `idle`, `blocked`) and duration on the right.
+  3. **Context bar**: one full-width proportional bar (`sys`, `prompt`, `assistant`, `think`,
+     `tools`, `free`) with 60%, 75%, and 90% threshold markers and right-aligned totals/stage word
+     (`PLAN`, `WARN`, `CRIT`). **The context bar breakdown is an estimate** computed from transcript
+     text lengths (roughly 4 characters per token, 1024 tokens per image, with `sys` inferred from
+     the first reported prompt input total) and reconciled to reported context usage. When the
+     model's context window size is not reported, the bar shows used tokens and no percent (it
+     never invents a window). Claude Code and `agy` write the window size to no session file: the
+     bar takes it from the session cache of the status line of the kit on the terminal's machine
+     (`~/.cache/claude-pi-footer/session-<id>.json` and `agy-session-<id>.json`, key
+     `input.context_window.context_window_size`). Without the status line of the kit, or with an
+     older one, the window stays unknown: the bar then shows the used tokens, when it has a
+     positive count, and no percent. The two files have different writers:
+     - `session-<id>.json`: the Claude Code status line of tenant-pi
+       (`packages/tenantext/claude-code/scripts/statusline-pi-footer.mjs`). The first snapshot
+       tag with it is `portable/20261201-383f108`. It is opt-in. The target is the Claude Code
+       config folder: `~/.claude`, or `CLAUDE_CONFIG_DIR` when it is set, or the folder of
+       `--claude-dir`. The folder must exist: run Claude Code one time first. On the terminal's
+       machine, in the root of a tenant-pi checkout of that tag or a later one, with Node 24:
+       1. `node packages/tenantext/claude-code/install-statusline.mjs plan` prints what a
+          change would do and changes nothing.
+       2. `node packages/tenantext/claude-code/install-statusline.mjs apply` writes the
+          `statusLine` key of `settings.json` in that folder. It makes a backup first when it
+          changes a file that exists. When the file has a `statusLine` of the user, the command prints a line that starts with
+          `skipped:`, changes nothing and exits with 0.
+       3. Only to replace the user's own status line: the same command with `--replace`.
+       `remove` takes out only the key that the installer wrote and that nobody changed since.
+       The installer handles Claude Code only.
+     - `agy-session-<id>.json`: the `agy` status line of tenant-pi
+       (`packages/agy/scripts/statusline-ops-footer.mjs`); the tenant-pi documents give its
+       setup.
+     The bar reads both files below `~/.cache` of the terminal's machine only. When
+     `XDG_CACHE_HOME` names another folder there, the status line writes to that folder, and the
+     app does not see the new files.
+  4. **Quota rows**: one row per account from `../_lib/quota-sources.js` and `../_lib/quota_read.py`,
+     refreshed calmly every 45 seconds (never during `render()`). Reads `maximumRows` (3..12,
+     default 8) and `antigravityUsage` (`auto`|`on`|`off`, default `auto`) read-only from the
+     terminal machine's ops-footer settings files (`.pi/agent/ops-footer/settings.json` overridden
+     by `.pi/profiles/tenant-pi/ops-footer/settings.json`), and Claude `pollSeconds` (60..3600,
+     default 300) from `.pi/agent/anthropic-usage/settings.json` (overridden by
+     `.pi/profiles/tenant-pi/anthropic-usage/settings.json`), all treated as untrusted input so
+     Claude stale detection matches the terminal footer. Billing period details stay in the row
+     hover tooltip rather than inline. Row budget keeps alerts first, drops `no login` rows first,
+     preserves identity order, and appends dim `+N` on the last kept row when accounts are omitted.
+     Memory rows (OpenViking, LLM Wiki, okknow, servr) and the services row are not included.
+  Sends go only through `../_lib/deliver.js` and `../_lib/send.js` to the bound terminal and are
+  refused while the agent is `blocked` (or for read-only agy). Structured question tool calls
+  (`AskUserQuestion`, `ask_user_question`, `ask_question`) render inline in the open turn as A2UI
+  cards through `../_lib/a2ui/` (`question-card.js`): single-select questions use `ChoicePicker`
+  with option descriptions and multi-select questions use `CheckBox` rows. Answered and cancelled
+  cards render read-only. Every `hc keys` call passes `--if-blocked question --if-app <app>` (and
+  `--if-record desktop-chat=<id>` where the session reports one), one key per call behind the fresh
+  mod guard; on an `hc` or core without `--if-blocked`, live cards render read-only with
+  **Answer in the terminal**. In proven harnesses (`pi` and `claude`) on a core that supports
+  guarded keys:
+  - A live 1-question single-select card (1–9 options) sends its option digit on one click and waits
+    for the transcript to record the answer.
+  - A live multi-question or multi-select card (1–9 options per question) collects picks locally in
+    the card (sending nothing while picking) and enables a primary **Submit** button once every
+    question has a pick; clicking **Submit** runs a fresh state and transcript read, reads the live
+    terminal screen (`hc read --json --lines 0 -- <terminal>`) to verify that this call's dialog is
+    still at its untouched start (first question active, cursor on option 1, no question marked
+    answered, no box checked, not on Review/Submit), and then sends the proven key sequence one key
+    per guarded `hc keys` call (also verifying the screen at question switches and right before the
+    final `Enter`). If the start screen check fails, nothing is sent, the card shows why and offers
+    **Answer in the terminal**, and a later **Submit** can pass once the dialog is fresh again. If
+    a sequence stops partway through, the card stops at once, sends no more keys (never `Esc`),
+    shows the error, and offers only **Finish in the terminal** (no retry).
+  - Unproven harnesses (`agy`), >9 options, and free-text/Other answers stay in the terminal.
+  - Limit: the screen check fails closed whenever the dialog screen cannot be confirmed (a narrow,
+    wrapped, clipped, or scrolled terminal, a preview box, another version of the program, or an
+    incomplete read) and sends nothing; **Submit** also cannot see a keystroke typed in the
+    terminal during the short non-atomic gap between the screen read and the first `hc keys` call,
+    and a 1-question single-select click skips the screen read (a digit picks the numbered option
+    even after arrowing between options, though typing into `Type something.` or notes in the
+    terminal still captures digits).
+  - Limit: the stop after a broken sequence is kept in memory. A reload of the mod forgets it.
+  Permission, auth, and other blocked prompts without a pending question call render no answer
+  buttons. For faster card loading, chat mode wakes its poll loop immediately on terminal status
+  changes and local transcript folder updates (`watchFolder`), caches parsed transcripts across
+  Terminal/Chat flips (rendering read-only on frame 1 until the fresh incremental poll verifies the
+  file), and memoizes folded turn lists and question card surfaces. In chat mode, a message that passes
+  the send guard renders in the thread immediately as a right-aligned user bubble (carrying a quiet
+  `"queued"` mark while the agent works on an earlier turn) and is replaced 1-to-1 once the
+  transcript holds it (`queued-messages.js`); refused, failed, or unconfirmed sends remove it
+  immediately, terminal exit or transcript switch clears the queue, and a confirmed queued message
+  whose agent returns to a non-`working` state expires after 30 seconds, at a fresh completed
+  transcript poll without pickup. Clicking **Terminal** (or running
+  `flat-tabs.toggle-chat` again) closes only the chat mod pane, focuses `termPane` back in place,
+  and restores the tab's pre-flip pane count and zoom state while keeping unsent draft text and
+  opened turn/thinking state in `chat-pane.mode-state`. If the bound terminal exits while chat mode
+  is open, chat mode never closes the only pane of a tab and offers **Close chat** when sibling
+  panes remain.
+
+## Composer keys
+
+In both chat mode and Desktop Chat composers:
+
+- **Enter** sends the message through the guarded send path.
+- **Shift+Enter** inserts a new line without sending.
+- **Ctrl+Enter** (**Cmd+Enter** on macOS) also sends the message.
+- Limit: a reload of `keys.json` drops these keys in an open chat view (Enter then adds a
+  line; the Send button still sends). A chat view that opens after the reload has them again.
+- **Enter** while an input method (IME) composition is active does not send.
+- **Enter** when the composer is empty/whitespace or when sending is disabled (for example a
+  `blocked` or read-only agent) sends nothing and adds no new line.
 
 ## Header, view switch, Terminal button, and live status
 
@@ -197,15 +357,32 @@ its MIT copyright and permission notice.
 
 ## Session discovery and what the pane cannot prove
 
-- **Claude Code**: found by its session ID only; no process of the computer is inspected. A
-  menu chat reads the thread of its launch ID (`--session-id`). A Claude Code that the chat did
-  not start is known by the `desktop-chat` record of `claude-session.py` (below). The reader looks for
+- **Claude Code**: a menu chat reads the thread of its launch ID (`--session-id`), and a Claude
+  Code terminal that reports the `desktop-chat` record of `claude-session.py` (below) always uses
+  that record (`guessed: false`, no fallback). The reader looks for
   `<config root>/projects/*/<id>.jsonl` with the roots `CLAUDE_CONFIG_DIR` (when set in the
   reader's environment) and `~/.claude`, and for the path that the session reported when it
   has that shape (any config folder, such as one of another account). A candidate counts only
   when its first record that names a session names this ID; the open file of each read is
-  checked again. Exactly one file: its thread. None or more than one: `"No Claude Code session
-  file found for this terminal."` (or the startup card), and any old thread is cleared.
+  checked again.
+  When a manually started Claude Code terminal has no `desktop-chat` record, the reader runs a
+  process-bound read-only fallback on Linux (works locally and over `python3 -I -c` on another
+  Linux machine): it walks `/proc` from the terminal's foreground process up to the terminal's
+  shell process to find the outermost Claude Code process (`claude`, `claude1`, `claude2`), reads
+  only `CLAUDE_CONFIG_DIR` from `/proc/<pid>/environ` (used only when that folder belongs to the user
+  of the reader or of the process), and checks `<config root>/sessions/<pid>.json`
+  across that directory and `claude_config_roots()` (verifying `pid` and exact `procStart` against
+  `/proc/<pid>/stat` field 22, or `startedAt` within 60 s when `procStart` is absent). If no
+  session file exists, it falls back to open non-deleted `.../claude-<uid>/<slug>/<id>/tasks`
+  descriptors in `/proc/<pid>/fd`. Exactly one matching transcript file (verified by its header)
+  loads with `guessed: true`: the pane shows the thread read-only with a one-line notice and a
+  **Terminal** button, and refuses composer sends, queued messages, and question keys. As soon as
+  the `desktop-chat` record appears later (after `/compact` or a restart with the hook installed),
+  the pane upgrades automatically to the verified writable state. None or more than one candidate
+  fails closed (`no_claude_session` or `ambiguous_claude_session`), and non-Linux systems without
+  `/proc` (such as macOS) fail closed with `claude_fallback_unsupported_system`: any old thread is
+  cleared and the `"No session file yet"` card states why and points to
+  `scripts/mods-local claude-hook` plus `/compact` or restarting the session.
 - **Claude Code session record** (`claude-session.py`): a `SessionStart` and `SessionEnd` hook
   that writes the same child OSC 7501 record as `pi-session.js` (id `desktop-chat`, app
   `claude-code`, the session ID as title, the transcript path as message) to Claude Code's
@@ -264,8 +441,10 @@ its MIT copyright and permission notice.
   not a promise of Claude Code. With no record of its session now (no hook, an own `--settings`
   without it, `--bare`, a session that ended, or a clear of the hook) a menu chat's thread stays
   readable, and the composer is a card that says what is missing now and names these causes.
-  A Claude Code that the chat did not start shows no thread without the record: its card names
-  the hook in the Claude Code settings and `--bare`. The first message of a new chat needs no
+  A Claude Code that the chat did not start falls back on Linux to a read-only, process-bound
+  transcript view when no `desktop-chat` record is present; without a unique process match (or on
+  macOS, which has no `/proc`), its card names the hook (`scripts/mods-local claude-hook`) and
+  `/compact` or restarting the session. The first message of a new chat needs no
   record: it is the launch task.
 - **Menu-launched Pi**: the menu selects a fresh `--session-id` and loads `pi-session.js` with `--extension`. This extension reports the current session ID and path in a child OSC 7501 record. It updates on session start and clears on shutdown, including session switches. The reader requires that ID on the bound terminal and in the open file's header. It never searches for another file. The first message is the launch task, so Pi writes the file at once.
 - **Manually attached Pi with the extension**: when the terminal reports the `desktop-chat`
@@ -362,7 +541,9 @@ its MIT copyright and permission notice.
   terminal (or a validated saved record of this terminal) and notes this below the header.
   Without that saved record the chat sends nothing to it: use the terminal.
 - A Claude Code chat needs the record of the `claude-session.py` hook to send: without it the
-  chat only shows the thread. A menu chat passes the hook at its start, except when the menu's
+  chat shows the thread read-only (via the Linux process-bound fallback when a unique session
+  matches, or the `"No session file yet"` card on macOS or when ambiguous). A menu chat passes the
+  hook at its start, except when the menu's
   Claude Code command has its own `--settings`; a Claude Code started by hand needs the hook in
   its settings. A Claude Code that a program of the agent starts in the same terminal
   (a nested one) can replace or clear the agent's `desktop-chat` record: the chat then
@@ -386,7 +567,9 @@ its MIT copyright and permission notice.
 - A failure with no message ID hides only the text of the record with no ID and no stop reason
   right before it in the same turn: the transcript shows no other link between a failure and
   earlier text, so that text stays.
-- Thinking blocks are not shown. In `Boxes` view, adjacent tool calls group into chips that
+- Thinking blocks are shown in chat mode only (folded by default, clickable to expand, in the
+  harness's thinking text color); Desktop Chat (`Boxes` and `Classic`) does not show thinking blocks
+  and keeps its theme-only look. In `Boxes` view, adjacent tool calls group into chips that
   expand to per-call lines and full tool blocks; in `Classic` view, each tool call renders as a
   status-tinted block with its result body below the header. In both views, long tool results
   fold to the first 6 lines (or clip long lines) and toggle on click. Stored output per tool
@@ -406,6 +589,10 @@ its MIT copyright and permission notice.
   the current scroll offset or viewport end.
 - History starts with the latest 80 blocks and grows by 80 blocks with `"Show earlier"`,
   rather than using a virtual list or bounded parser memory store.
+- **Chat mode in a tab with 2 or more panes**: chat mode enters with `pane.split` and `pane.zoom`,
+  so while chat mode is open it hides the other panes of that tab too. Flipping back via
+  **Terminal** or `flat-tabs.toggle-chat` (`ctrl-shift-m`) closes the chat pane and restores the
+  tab's pane count and zoom state from before the flip.
 - Hidden tabs do not pause polling while the mod instance remains mounted.
 - Not included: chat list sidebar, outputs panel, model/provider/thinking/tool pickers,
   abort button, or message editing.

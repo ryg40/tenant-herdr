@@ -6,31 +6,56 @@ import { v_flex, h_flex } from "gpui-base";
 import { isHairline, HAIRLINE_SHAPES } from "../_lib/look.js";
 import { providerColor } from "../_lib/provider-color.js";
 import { rolePanelMetrics } from "./role-panel-layout.js";
+import {
+  MAX_FAVORITES,
+  roleSetKey,
+  readFavorites,
+  findMatchingFavorite,
+  removeFavoriteByKey,
+  applyFavoriteToSpace,
+  formatFavoriteSummary,
+  formatFavoriteTooltip,
+  favoriteUnavailableModels,
+} from "./role-set-favorites.js";
 
 export const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 export const POPOVER_WIDTH = 236;
 export const POPOVER_MAX_HEIGHT = 480;
 export const MODEL_LIST_MAX_HEIGHT = 232;
+export const FAVORITES_POPOVER_WIDTH = 420;
+export const FAVORITES_POPOVER_MAX_HEIGHT = 340;
+export const FAVORITES_LIST_MAX_HEIGHT = 260;
 
 const alpha = (hex, aa) => (typeof hex === "string" && hex.length === 7 ? hex + aa : hex);
 
 const providerAccent = (t, PALETTE, provider) => providerColor(t, provider, PALETTE?.providers);
 
 /**
- * Module-scoped controller tracking the single active role-model popover overlay
- * within one mod so the clicked tile shows its open highlight and re-clicking closes it.
+ * Module-scoped controller tracking the single active role-model or favorites popup overlay
+ * within one mod so the clicked control shows its open highlight, re-clicking closes it,
+ * and opening one closes the other.
  */
-export function createRoleSetPopoverController({ mod, openOverlay, closeOverlay, buildProps }) {
+export function createRoleSetPopoverController({ mod, openOverlay, closeOverlay, buildProps, buildFavoritesProps = null }) {
   let activePopover = null;
 
   function openRoleFor(spaceId) {
-    return activePopover && activePopover.spaceId === spaceId ? activePopover.role : null;
+    return activePopover && activePopover.kind === "role" && activePopover.spaceId === spaceId ? activePopover.role : null;
+  }
+
+  function isFavoritesOpenFor(spaceId) {
+    return Boolean(activePopover && activePopover.kind === "favorites" && activePopover.spaceId === spaceId);
+  }
+
+  function activeSpaceId() {
+    return activePopover?.spaceId ?? null;
   }
 
   function registerOverlay(p) {
     if (!p?.overlay) return;
+    const kind = p.roleFavoritesPopover ? "favorites" : "role";
     activePopover = {
       ...(activePopover && activePopover.overlay === p.overlay ? activePopover : {}),
+      kind,
       overlay: p.overlay,
       spaceId: p.spaceId ?? null,
       role: p.role ?? null,
@@ -53,22 +78,28 @@ export function createRoleSetPopoverController({ mod, openOverlay, closeOverlay,
     closeOverlay(old.overlay);
   }
 
+  function anchorFromEvent(event) {
+    const b = event?.bounds;
+    if (b) {
+      return { x: Math.max(8, Math.round(b.x)), y: Math.max(8, Math.round(b.y + b.height + 4)) };
+    }
+    if (event?.position) {
+      return { x: Math.max(8, Math.round(event.position.x)), y: Math.max(8, Math.round(event.position.y + 8)) };
+    }
+    return "pointer";
+  }
+
   function openPopover(space, role, event, cx) {
     if (!space || !role) return;
     if (activePopover?.overlay) {
-      const same = activePopover.spaceId === space.id && activePopover.role === role.id;
+      const same = activePopover.kind === "role" && activePopover.spaceId === space.id && activePopover.role === role.id;
       closeActive();
       if (same) {
         cx.notify();
         return;
       }
     }
-    const b = event?.bounds;
-    const at = b
-      ? { x: Math.max(8, Math.round(b.x)), y: Math.max(8, Math.round(b.y + b.height + 4)) }
-      : event?.position
-        ? { x: Math.max(8, Math.round(event.position.x)), y: Math.max(8, Math.round(event.position.y + 8)) }
-        : "pointer";
+    const at = anchorFromEvent(event);
     let resolveClosed = null;
     const closed = new Promise((resolve) => {
       resolveClosed = resolve;
@@ -82,7 +113,44 @@ export function createRoleSetPopoverController({ mod, openOverlay, closeOverlay,
       at,
       props: buildProps(space, role),
     });
-    activePopover = { overlay, spaceId: space.id, role: role.id, resolveClosed };
+    activePopover = { kind: "role", overlay, spaceId: space.id, role: role.id, resolveClosed };
+    cx.spawn(async (taskCx) => {
+      await closed;
+      taskCx.notify();
+    });
+    cx.notify();
+  }
+
+  function openFavoritesPopover(space, event, cx, { hasItems = true } = {}) {
+    if (!space || !buildFavoritesProps) return;
+    if (activePopover?.overlay) {
+      const same = activePopover.kind === "favorites" && activePopover.spaceId === space.id;
+      closeActive();
+      if (same) {
+        cx.notify();
+        return;
+      }
+    }
+    const at = anchorFromEvent(event);
+    const triggerWidth = typeof event?.bounds?.width === "number" && Number.isFinite(event.bounds.width)
+      ? Math.round(event.bounds.width)
+      : 0;
+    const baseWidth = hasItems ? FAVORITES_POPOVER_WIDTH : POPOVER_WIDTH;
+    const width = Math.min(480, Math.max(baseWidth, triggerWidth));
+    let resolveClosed = null;
+    const closed = new Promise((resolve) => {
+      resolveClosed = resolve;
+    });
+    const overlay = openOverlay({
+      mod,
+      kind: "popup",
+      frame: "none",
+      width,
+      height: FAVORITES_POPOVER_MAX_HEIGHT,
+      at,
+      props: buildFavoritesProps(space),
+    });
+    activePopover = { kind: "favorites", overlay, spaceId: space.id, role: null, resolveClosed };
     cx.spawn(async (taskCx) => {
       await closed;
       taskCx.notify();
@@ -92,10 +160,13 @@ export function createRoleSetPopoverController({ mod, openOverlay, closeOverlay,
 
   return {
     openRoleFor,
+    isFavoritesOpenFor,
+    activeSpaceId,
     registerOverlay,
     closeOverlayState,
     closeActive,
     openPopover,
+    openFavoritesPopover,
   };
 }
 
@@ -128,10 +199,14 @@ export function renderRoleSetPanel({
   space,
   roles,
   openRole,
+  favorites = null,
+  favoritesOpen = false,
   machineModels,
   sample,
   shared,
   onTileMouseDown,
+  onStarClick = null,
+  onFavoritesMouseDown = null,
   height = null,
   scroll = false,
   scrollHandle = null,
@@ -152,6 +227,26 @@ export function renderRoleSetPanel({
   const showLegend = hasAnyRoleSet(roles, machineModels);
   const showCopilotLegend = copilotModelsOf(machineModels).length > 0
     || Object.values(roles).some((entry) => providerOf(entry?.model) === "copilot");
+  const favList = Array.isArray(favorites)
+    ? favorites
+    : (!sample && typeof shared === "function" ? readFavorites(shared) : []);
+  const canStar = Boolean(roleSetKey(roles));
+  const matchedFavorite = findMatchingFavorite(favList, roles);
+  const isStarred = Boolean(matchedFavorite);
+  const atFavoriteLimit = !isStarred && favList.length >= MAX_FAVORITES;
+  const starTip = !canStar
+    ? "Set at least one role to save a favorite"
+    : isStarred
+      ? "Remove current role set from favorites"
+      : atFavoriteLimit
+        ? `Favorites limit reached (${MAX_FAVORITES}) — remove one to save another`
+        : "Save current role set as a favorite";
+  const matchedSummary = matchedFavorite ? formatFavoriteSummary(matchedFavorite.roles) : null;
+  const favoritesTip = matchedFavorite
+    ? `Favorite: ${formatFavoriteTooltip(matchedFavorite.roles, machineModels)}`
+    : favList.length > 0
+      ? `Choose a favorite role set (${favList.length} saved)`
+      : "No favorites saved";
 
   if (isHairline()) {
     const panelBg = t?.surface ?? PALETTE.panelBg;
@@ -235,6 +330,35 @@ export function renderRoleSetPanel({
         .child(div().text_size(HAIRLINE_SHAPES.fontSize.label).text_color(dimColor).child(label));
 
     const { pad, gap } = rolePanelMetrics(true);
+    const starColor = t?.ansi3 ?? t?.accent ?? titleColor;
+    const starBtn = div()
+      .id("role-favorites-star")
+      .size(18)
+      .flex_none()
+      .flex()
+      .items_center()
+      .justify_center()
+      .rounded(HAIRLINE_SHAPES.radius.control)
+      .tooltip(starTip)
+      .when(canStar, (el) =>
+        el
+          .when(isStarred, (b) => b.text_color(starColor).cursor_pointer().hover((s) => s.bg(tileHoverBg)))
+          .when(!isStarred && !atFavoriteLimit, (b) => b.text_color(mutedColor).cursor_pointer().hover((s) => s.bg(tileHoverBg).text_color(titleColor)))
+          .when(atFavoriteLimit, (b) => b.text_color(dimColor).opacity(0.55).cursor_not_allowed())
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (!sample && onStarClick) onStarClick(space, cx);
+          }),
+      )
+      .when(!canStar, (el) => el.text_color(dimColor).opacity(0.75))
+      .child(
+        svg(isStarred ? "mods/spaces-status/star-filled.svg" : "mods/spaces-status/star.svg")
+          .size(12)
+          .flex_none(),
+      );
+
     const titleRow = h_flex()
       .id("role-panel-title-hairline")
       .items_center()
@@ -243,8 +367,66 @@ export function renderRoleSetPanel({
       .pl(1)
       .pr(scroll ? 9 : 1)
       .when(Boolean(onTitleHeightChange), (el) => el.on_size_change((size, cx) => onTitleHeightChange(size, cx)))
-      .child(div().flex_none().text_size(HAIRLINE_SHAPES.fontSize.body).font_semibold().text_color(titleColor).child("Role models"))
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .gap(4)
+          .child(div().flex_none().text_size(HAIRLINE_SHAPES.fontSize.body).font_semibold().text_color(titleColor).child("Role models"))
+          .child(starBtn),
+      )
       .child(div().min_w(0).truncate().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.small).text_color(dimColor).child(scopeText));
+
+    const favoritesRow = h_flex()
+      .w_full()
+      .min_w(0)
+      .when(scroll, (el) => el.pr(8))
+      .child(
+        h_flex()
+          .id("role-favorites-trigger")
+          .flex_1()
+          .min_w(0)
+          .h(HAIRLINE_SHAPES.controlHeight)
+          .px(6)
+          .gap(HAIRLINE_SHAPES.gap)
+          .items_center()
+          .justify_between()
+          .rounded(HAIRLINE_SHAPES.radius.control)
+          .bg(favoritesOpen ? openBg : tileBg)
+          .border_1()
+          .border_color(favoritesOpen ? openBorder : tileBorder)
+          .cursor_pointer()
+          .when(!favoritesOpen, (el) => el.hover((s) => s.bg(tileHoverBg).border_color(tileHoverBorder)))
+          .tooltip(favoritesTip)
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            if (!sample && onFavoritesMouseDown) onFavoritesMouseDown(space, e, cx);
+          })
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(HAIRLINE_SHAPES.fontSize.small)
+              .text_color(favoritesOpen || matchedSummary ? titleColor : favList.length > 0 ? mutedColor : dimColor)
+              .child(matchedSummary ?? "Favorites"),
+          )
+          .child(
+            h_flex()
+              .flex_none()
+              .items_center()
+              .gap(4)
+              .when(favList.length > 0, (el) =>
+                el.child(div().flex_none().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.label).text_color(dimColor).child(String(favList.length))),
+              )
+              .child(
+                svg(favoritesOpen ? "mods/spaces-status/chevron-up.svg" : "mods/workspace-chrome/chevron-down.svg")
+                  .size(10)
+                  .flex_none()
+                  .text_color(favoritesOpen ? titleColor : mutedColor),
+              ),
+          ),
+      );
 
     const innerContent = v_flex()
       .id("role-panel-content-hairline")
@@ -254,6 +436,7 @@ export function renderRoleSetPanel({
       .gap(gap)
       .when(Boolean(onNaturalHeightChange), (el) => el.on_size_change((size, cx) => onNaturalHeightChange(size, cx)))
       .child(titleRow)
+      .child(favoritesRow)
       .child(
         v_flex()
           .gap(5)
@@ -395,6 +578,37 @@ export function renderRoleSetPanel({
   };
 
   const { pad, gap } = rolePanelMetrics(false);
+  const dimColor = t?.dim ?? mutedColor;
+  const starColor = t?.ansi3 ?? t?.accent ?? titleColor;
+  const starHoverBg = t?.hover ?? tileBg;
+  const starBtn = div()
+    .id("role-favorites-star")
+    .size(18)
+    .flex_none()
+    .flex()
+    .items_center()
+    .justify_center()
+    .rounded_full()
+    .tooltip(starTip)
+    .when(canStar, (el) =>
+      el
+        .when(isStarred, (b) => b.text_color(starColor).cursor_pointer().hover((s) => s.bg(starHoverBg)))
+        .when(!isStarred && !atFavoriteLimit, (b) => b.text_color(mutedColor).cursor_pointer().hover((s) => s.bg(starHoverBg).text_color(titleColor)))
+        .when(atFavoriteLimit, (b) => b.text_color(dimColor).opacity(0.55).cursor_not_allowed())
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (!sample && onStarClick) onStarClick(space, cx);
+        }),
+    )
+    .when(!canStar, (el) => el.text_color(dimColor).opacity(0.75))
+    .child(
+      svg(isStarred ? "mods/spaces-status/star-filled.svg" : "mods/spaces-status/star.svg")
+        .size(12)
+        .flex_none(),
+    );
+
   const titleRow = h_flex()
     .id("role-panel-title-pill")
     .items_center()
@@ -403,7 +617,14 @@ export function renderRoleSetPanel({
     .pl(2)
     .pr(scroll ? 10 : 2)
     .when(Boolean(onTitleHeightChange), (el) => el.on_size_change((size, cx) => onTitleHeightChange(size, cx)))
-    .child(div().flex_none().text_size(11).font_semibold().text_color(titleColor).child("Role models"))
+    .child(
+      h_flex()
+        .flex_none()
+        .items_center()
+        .gap(4)
+        .child(div().flex_none().text_size(11).font_semibold().text_color(titleColor).child("Role models"))
+        .child(starBtn),
+    )
     .child(
       h_flex()
         .min_w(0)
@@ -411,6 +632,57 @@ export function renderRoleSetPanel({
         .gap(5)
         .child(div().size(6).flex_none().rounded_full().bg(scopeDot))
         .child(div().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(scopeColor).child(scopeText)),
+    );
+
+  const favoritesRow = h_flex()
+    .w_full()
+    .min_w(0)
+    .when(scroll, (el) => el.pr(8))
+    .child(
+      h_flex()
+        .id("role-favorites-trigger")
+        .flex_1()
+        .min_w(0)
+        .h(24)
+        .px(9)
+        .gap(6)
+        .items_center()
+        .justify_between()
+        .rounded_full()
+        .bg(favoritesOpen ? (t?.selected ?? tileBg) : tileBg)
+        .border_1()
+        .border_color(favoritesOpen ? focusBorder : tileBorder)
+        .cursor_pointer()
+        .hover((s) => s.border_color(focusBorder))
+        .tooltip(favoritesTip)
+        .on_mouse_down("left", (e, cx) => {
+          cx.stop_propagation();
+          if (!sample && onFavoritesMouseDown) onFavoritesMouseDown(space, e, cx);
+        })
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(10.5)
+            .text_color(favoritesOpen || matchedSummary ? titleColor : favList.length > 0 ? mutedColor : dimColor)
+            .child(matchedSummary ?? "Favorites"),
+        )
+        .child(
+          h_flex()
+            .flex_none()
+            .items_center()
+            .gap(4)
+            .when(favList.length > 0, (el) =>
+              el.child(div().flex_none().font_family(mono).text_size(10).text_color(mutedColor).child(String(favList.length))),
+            )
+            .child(
+              svg(favoritesOpen ? "mods/spaces-status/chevron-up.svg" : "mods/workspace-chrome/chevron-down.svg")
+                .size(10)
+                .flex_none()
+                .text_color(favoritesOpen ? focusBorder : mutedColor),
+            ),
+        ),
     );
 
   const innerContent = v_flex()
@@ -421,6 +693,7 @@ export function renderRoleSetPanel({
     .gap(gap)
     .when(Boolean(onNaturalHeightChange), (el) => el.on_size_change((size, cx) => onNaturalHeightChange(size, cx)))
     .child(titleRow)
+    .child(favoritesRow)
     .child(
       v_flex()
         .gap(5)
@@ -887,5 +1160,303 @@ export function renderRoleSetPopoverBody({ t = null, mono = "JetBrains Mono", sp
             .when(provider !== "any", (el) => el.child(provider)),
         )
         .child(v_flex().gap(2).children(thinkingLevels.map(thinkingRow))),
+    );
+}
+
+export function renderFavoritesPopoverBody({
+  t = null,
+  mono = "JetBrains Mono",
+  spaceId,
+  spaceMachine,
+  roles,
+  machineModels,
+  sample,
+  roleSet,
+  shared,
+  setShared,
+  onSelectClose = null,
+  api,
+}) {
+  const { PALETTE } = api;
+  const favorites = sample ? [] : readFavorites(shared);
+  const currentKey = roleSetKey(roles);
+
+  const popBg = t?.popover ?? PALETTE.popoverBg;
+  const popBorder = t?.input ?? PALETTE.popoverBorder;
+  const popDivider = t?.border ?? PALETTE.popoverDivider;
+  const popSelected = t?.selected ?? PALETTE.popoverSelected;
+  const popHover = t?.hover ?? PALETTE.popoverHover;
+  const popAccent = t?.accent ?? PALETTE.popoverCheck;
+  const fgColor = t?.foreground ?? PALETTE.popoverSelectedText;
+  const mutedColor = t?.muted ?? PALETTE.legendText;
+  const dimColor = t?.dim ?? PALETTE.panelScope;
+  const errorColor = t?.ansi1 ?? PALETTE.errorText;
+  const removeHoverBg = t?.raised ?? popHover;
+
+  const stop = (_e, cx) => cx.stop_propagation();
+
+  if (isHairline()) {
+    const rowEl = (fav, i) => {
+      const selected = fav.key === currentKey;
+      const summary = formatFavoriteSummary(fav.roles);
+      const tip = formatFavoriteTooltip(fav.roles, machineModels);
+      const unavailable = favoriteUnavailableModels(fav.roles, machineModels).length > 0;
+      return h_flex()
+        .id(`role-favorite-row-${i}`)
+        .h(HAIRLINE_SHAPES.rowHeight)
+        .flex_none()
+        .pl(8)
+        .pr(4)
+        .gap(4)
+        .items_center()
+        .rounded(HAIRLINE_SHAPES.radius.panel)
+        .text_size(HAIRLINE_SHAPES.fontSize.small)
+        .when(selected, (el) => el.bg(popSelected).text_color(fgColor).font_semibold())
+        .when(!selected, (el) => el.text_color(fgColor).hover((s) => s.bg(popHover)))
+        .child(
+          h_flex()
+            .id(`role-favorite-item-${i}`)
+            .flex_1()
+            .min_w(0)
+            .h_full()
+            .items_center()
+            .gap(6)
+            .cursor_pointer()
+            .tooltip(tip)
+            .on_click((_e, cx) => {
+              if (sample) return;
+              const latestModels = roleSet?.modelsForMachine?.(spaceMachine) ?? null;
+              if (applyFavoriteToSpace(setShared, spaceId, fav, latestModels)) {
+                onSelectClose?.();
+                cx.notify();
+              }
+            })
+            .child(div().flex_1().min_w(0).truncate().child(summary))
+            .when(unavailable, (el) =>
+              el.child(div().flex_none().text_size(HAIRLINE_SHAPES.fontSize.label).text_color(errorColor).child("not available")),
+            )
+            .when(selected, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(fgColor))),
+        )
+        .child(
+          div()
+            .id(`role-favorite-remove-${i}`)
+            .size(18)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(HAIRLINE_SHAPES.radius.control)
+            .text_color(dimColor)
+            .cursor_pointer()
+            .hover((s) => s.bg(removeHoverBg).text_color(errorColor))
+            .tooltip("Remove favorite")
+            .on_mouse_down("left", stop)
+            .on_mouse_up("left", stop)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              if (sample) return;
+              removeFavoriteByKey(shared, setShared, fav.key);
+              cx.notify();
+            })
+            .child(svg("mods/workspace-chrome/x.svg").size(10).flex_none()),
+        );
+    };
+
+    const naturalHeight = favorites.length * (HAIRLINE_SHAPES.rowHeight + 1);
+    const needsScroll = naturalHeight > FAVORITES_LIST_MAX_HEIGHT;
+    const rows = favorites.map(rowEl);
+
+    return v_flex()
+      .id("role-favorites-popover")
+      .w_full()
+      .p(5)
+      .rounded(HAIRLINE_SHAPES.radius.card)
+      .bg(popBg)
+      .border_1()
+      .border_color(popDivider)
+      .shadow_lg()
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .gap(HAIRLINE_SHAPES.gap)
+          .px(8)
+          .pb(5)
+          .border_b_1()
+          .border_color(popDivider)
+          .child(div().flex_none().text_size(HAIRLINE_SHAPES.fontSize.body).font_semibold().text_color(fgColor).child("Favorites"))
+          .when(favorites.length > 0, (el) =>
+            el.child(div().flex_none().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.small).text_color(dimColor).child(`${favorites.length}/${MAX_FAVORITES}`)),
+          ),
+      )
+      .child(
+        v_flex()
+          .pt(4)
+          .when(favorites.length === 0, (el) =>
+            el.child(
+              div()
+                .id("role-favorites-empty")
+                .px(8)
+                .py(6)
+                .text_size(HAIRLINE_SHAPES.fontSize.small)
+                .text_color(dimColor)
+                .child("No favorites saved"),
+            ),
+          )
+          .when(favorites.length > 0, (el) =>
+            el.child(
+              needsScroll
+                ? v_flex()
+                  .w_full()
+                  .h(FAVORITES_LIST_MAX_HEIGHT)
+                  .min_h(0)
+                  .child(
+                    v_flex()
+                      .id("role-favorites-scroll")
+                      .flex_1()
+                      .min_h(0)
+                      .pr(8)
+                      .overflow_y_scrollbar()
+                      .mode("always")
+                      .gap(1)
+                      .children(rows),
+                  )
+                : v_flex().gap(1).children(rows),
+            ),
+          ),
+      );
+  }
+
+  const rowEl = (fav, i) => {
+    const selected = fav.key === currentKey;
+    const summary = formatFavoriteSummary(fav.roles);
+    const tip = formatFavoriteTooltip(fav.roles, machineModels);
+    const unavailable = favoriteUnavailableModels(fav.roles, machineModels).length > 0;
+    return h_flex()
+      .id(`role-favorite-row-${i}`)
+      .h(24)
+      .flex_none()
+      .pl(9)
+      .pr(4)
+      .gap(4)
+      .items_center()
+      .rounded_full()
+      .border_1()
+      .text_size(11)
+      .when(selected, (el) => el.bg(popSelected).border_color(popAccent).text_color(fgColor).font_semibold())
+      .when(!selected, (el) => el.border_color(popBg).text_color(fgColor).hover((s) => s.bg(popHover)))
+      .child(
+        h_flex()
+          .id(`role-favorite-item-${i}`)
+          .flex_1()
+          .min_w(0)
+          .h_full()
+          .items_center()
+          .gap(6)
+          .cursor_pointer()
+          .tooltip(tip)
+          .on_click((_e, cx) => {
+            if (sample) return;
+            const latestModels = roleSet?.modelsForMachine?.(spaceMachine) ?? null;
+            if (applyFavoriteToSpace(setShared, spaceId, fav, latestModels)) {
+              onSelectClose?.();
+              cx.notify();
+            }
+          })
+          .child(div().flex_1().min_w(0).truncate().child(summary))
+          .when(unavailable, (el) =>
+            el.child(div().flex_none().text_size(9.5).text_color(errorColor).child("not available")),
+          )
+          .when(selected, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(popAccent))),
+      )
+      .child(
+        div()
+          .id(`role-favorite-remove-${i}`)
+          .size(18)
+          .flex_none()
+          .flex()
+          .items_center()
+          .justify_center()
+          .rounded_full()
+          .text_color(dimColor)
+          .cursor_pointer()
+          .hover((s) => s.bg(removeHoverBg).text_color(errorColor))
+          .tooltip("Remove favorite")
+          .on_mouse_down("left", stop)
+          .on_mouse_up("left", stop)
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (sample) return;
+            removeFavoriteByKey(shared, setShared, fav.key);
+            cx.notify();
+          })
+          .child(svg("mods/workspace-chrome/x.svg").size(10).flex_none()),
+      );
+  };
+
+  const naturalHeight = favorites.length * 26;
+  const needsScroll = naturalHeight > FAVORITES_LIST_MAX_HEIGHT;
+  const rows = favorites.map(rowEl);
+
+  return v_flex()
+    .id("role-favorites-popover")
+    .w_full()
+    .p(6)
+    .rounded(10)
+    .bg(popBg)
+    .border_1()
+    .border_color(popBorder)
+    .shadow_lg()
+    .child(
+      h_flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap(6)
+        .px(6)
+        .pb(4)
+        .border_b_1()
+        .border_color(popDivider)
+        .child(div().flex_none().text_size(11.5).font_semibold().text_color(fgColor).child("Favorites"))
+        .when(favorites.length > 0, (el) =>
+          el.child(div().flex_none().font_family(mono).text_size(10).text_color(mutedColor).child(`${favorites.length}/${MAX_FAVORITES}`)),
+        ),
+    )
+    .child(
+      v_flex()
+        .pt(4)
+        .when(favorites.length === 0, (el) =>
+          el.child(
+            div()
+              .id("role-favorites-empty")
+              .px(6)
+              .py(6)
+              .text_size(11)
+              .text_color(dimColor)
+              .child("No favorites saved"),
+          ),
+        )
+        .when(favorites.length > 0, (el) =>
+          el.child(
+            needsScroll
+              ? v_flex()
+                .w_full()
+                .h(FAVORITES_LIST_MAX_HEIGHT)
+                .min_h(0)
+                .child(
+                  v_flex()
+                    .id("role-favorites-scroll")
+                    .flex_1()
+                    .min_h(0)
+                    .pr(8)
+                    .overflow_y_scrollbar()
+                    .mode("always")
+                    .gap(2)
+                    .children(rows),
+                )
+              : v_flex().gap(2).children(rows),
+          ),
+        ),
     );
 }

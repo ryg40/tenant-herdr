@@ -38,7 +38,13 @@ import {
   createRoleSetPopoverController,
   renderRoleSetPanel,
   renderRoleSetPopoverBody,
+  renderFavoritesPopoverBody,
 } from "./role-set-panel.js";
+import {
+  MAX_FAVORITES,
+  readFavorites,
+  toggleFavorite,
+} from "./role-set-favorites.js";
 import {
   PANEL_HEIGHT_KEY,
   PANEL_BORDER_PX,
@@ -80,6 +86,7 @@ const roleSetPopover = createRoleSetPopoverController({
   openOverlay,
   closeOverlay,
   buildProps: (space, role) => ({ roleSetPopover: true, spaceId: space.id, role: role.id }),
+  buildFavoritesProps: (space) => ({ roleFavoritesPopover: true, spaceId: space.id }),
 });
 
 function find(node, id) {
@@ -195,6 +202,7 @@ export default class Spaces extends View {
   init(_props, cx) {
     const p = props() ?? {};
     this.isRoleSetPopover = Boolean(p.roleSetPopover);
+    this.isFavoritesPopover = Boolean(p.roleFavoritesPopover);
     this.roleSet = sharedRoleSetRunner({
       exec,
       readTextFile,
@@ -204,7 +212,13 @@ export default class Spaces extends View {
       sleep: (ms) => cx.sleep(ms),
       detach: (fn) => cx.timer.after(0, () => fn(), { owner: null }),
     });
-    this.roleSetOwner = Symbol(this.isRoleSetPopover ? "spaces-role-set-popover" : "spaces-view");
+    this.roleSetOwner = Symbol(
+      this.isRoleSetPopover
+        ? "spaces-role-set-popover"
+        : this.isFavoritesPopover
+          ? "spaces-role-favorites-popover"
+          : "spaces-view",
+    );
     this.unsubscribeRoleSet = null;
     if (!checking()) {
       let viewCx = null;
@@ -239,7 +253,7 @@ export default class Spaces extends View {
         unsubscribe();
       };
     }
-    if (this.isRoleSetPopover) {
+    if (this.isRoleSetPopover || this.isFavoritesPopover) {
       this.popoverFocus = cx.focus_handle();
       this.popoverFocus.focus();
       roleSetPopover.registerOverlay(p);
@@ -301,7 +315,7 @@ export default class Spaces extends View {
     this.unsubscribeRoleSet?.();
     this.unsubscribeRoleSet = null;
     this.roleSet?.releaseOwner(this.roleSetOwner);
-    if (this.isRoleSetPopover) {
+    if (this.isRoleSetPopover || this.isFavoritesPopover) {
       roleSetPopover.closeOverlayState(props()?.overlay);
     } else {
       roleSetPopover.closeActive();
@@ -1508,6 +1522,21 @@ export default class Spaces extends View {
       .when(Boolean(coordinator), badge));
   }
 
+  toggleFavoriteForSpace(space, cx) {
+    if (!space) return;
+    const machineModels = this.roleSet.modelsForMachine(space.machine ?? null);
+    const roles = readSpaceRoles(shared, space.id, machineModels);
+    const outcome = toggleFavorite(shared, setShared, roles);
+    if (outcome.action === "full") {
+      notify({
+        title: "Role models",
+        body: `Favorites limit reached (${MAX_FAVORITES}). Remove a favorite first.`,
+        level: "warning",
+      });
+    }
+    cx?.notify?.();
+  }
+
   renderRoleSetPopover() {
     const t = theme();
     const p = props() ?? {};
@@ -1541,8 +1570,45 @@ export default class Spaces extends View {
       });
   }
 
+  renderFavoritesPopover() {
+    const t = theme();
+    const p = props() ?? {};
+    const spaceId = typeof p.spaceId === "string" ? p.spaceId : null;
+    if (!spaceId) return div().id("role-favorites-popover-empty");
+    const space = spaces().find((s) => s.id === spaceId) ?? null;
+    if (!space) return div().id("role-favorites-popover-empty");
+    const spaceMachine = space.machine ?? null;
+    const machineModels = this.roleSet.modelsForMachine(spaceMachine);
+    const roles = readSpaceRoles(shared, spaceId, machineModels);
+    const closeSelf = () => {
+      roleSetPopover.closeOverlayState(p.overlay);
+      closeOverlay(p.overlay);
+    };
+    return renderFavoritesPopoverBody({
+      t,
+      mono: monoFont(),
+      spaceId,
+      spaceMachine,
+      roles,
+      machineModels,
+      sample: false,
+      roleSet: this.roleSet,
+      shared,
+      setShared,
+      onSelectClose: closeSelf,
+      api: ROLE_SET_PANEL_API,
+    })
+      .track_focus(this.popoverFocus)
+      .on_key_down((e) => {
+        if (e.key === "escape") {
+          closeSelf();
+        }
+      });
+  }
+
   render(cx) {
     if (this.isRoleSetPopover) return this.renderRoleSetPopover();
+    if (this.isFavoritesPopover) return this.renderFavoritesPopover();
     const t = theme();
     const tree = layout();
     const collapsed = narrow();
@@ -1551,7 +1617,8 @@ export default class Spaces extends View {
     const sp = spaces();
     const activeSpace = sp.find(p => p.active) ?? null;
     const showInlinePanel = rolePanelOpen && !collapsed && Boolean(activeSpace);
-    if (!showInlinePanel && !checking()) {
+    const openOverlaySpaceId = roleSetPopover.activeSpaceId();
+    if ((!showInlinePanel || (openOverlaySpaceId && openOverlaySpaceId !== activeSpace?.id)) && !checking()) {
       roleSetPopover.closeActive();
     }
     const activeRoles = activeSpace ? readSpaceRoles(shared, activeSpace.id) : {};
@@ -1672,6 +1739,8 @@ export default class Spaces extends View {
     }
 
     const openRole = activeSpace ? roleSetPopover.openRoleFor(activeSpace.id) : null;
+    const favoritesOpen = activeSpace ? roleSetPopover.isFavoritesOpenFor(activeSpace.id) : false;
+    const activeFavorites = showInlinePanel ? readFavorites(shared) : [];
     const lookAtRender = hairline;
     const rolePanelEl = showInlinePanel
       ? renderRoleSetPanel({
@@ -1680,10 +1749,14 @@ export default class Spaces extends View {
         space: activeSpace,
         roles: activePanelRoles,
         openRole,
+        favorites: activeFavorites,
+        favoritesOpen,
         machineModels: activeMachineModels,
         sample: false,
         shared,
         onTileMouseDown: (spTarget, role, e, evCx) => roleSetPopover.openPopover(spTarget, role, e, evCx),
+        onStarClick: (spTarget, evCx) => this.toggleFavoriteForSpace(spTarget, evCx),
+        onFavoritesMouseDown: (spTarget, e, evCx) => roleSetPopover.openFavoritesPopover(spTarget, e, evCx, { hasItems: readFavorites(shared).length > 0 }),
         height: panelLayout.panelScrolls ? panelLayout.panelHeight : null,
         scroll: panelLayout.panelScrolls,
         scrollHandle: this.panelScroll,

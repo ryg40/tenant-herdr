@@ -4,6 +4,7 @@
 // (the `main` stack, the `orca-menu` mod), so this copy keeps the shipped behavior instead.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import * as herdrHost from "herdr";
 import {
   spaces,
   machines,
@@ -40,8 +41,18 @@ import {
 import { RAIL, pathShown, railPath, railClick } from "./rail-buttons.js";
 import { OPEN_KEYS } from "../_lib/rail-open.js";
 import { FOLD_KEY } from "../_lib/fold.js";
+import { RAIL_RESIZE_KEY, planRailRestore } from "../_lib/rail-resize.js";
 import { coordinatorOf, coordinatorTabId, coordinatorTooltip } from "../_lib/coordinator.js";
 import { coordinatorBadge } from "../_lib/coordinator-chip.js";
+import {
+  CHAT_MODE_PAIRS,
+  asRecord,
+  enterChatModePlan,
+  exitChatModeCommands,
+  isChatModeZoomedTab,
+  pruneModePairs,
+  toggleChatTarget,
+} from "../_lib/chat-mode.js";
 
 // Derived from an asset path prefix so `mod.clone` rewrites the self-popup and command name too.
 const MOD_NAME = "mods/flat-tabs/".slice(5, -1);
@@ -107,6 +118,10 @@ export default class Tabs extends View {
       cx.spawn(async () => {
         for (;;) {
           const cmd = await nextCommand();
+          if (cmd === "toggle-chat") {
+            Promise.resolve(this.toggleChatMode()).catch(() => {});
+            continue;
+          }
           const req = coordinatorClicks.take(cmd);
           // Fire without awaiting so each delivered click claims its own target
           // and never sits queued behind an earlier helper run.
@@ -152,6 +167,89 @@ export default class Tabs extends View {
     });
   }
 
+  async toggleChatMode() {
+    if (this.isCheck || this.togglingChat) return;
+    this.togglingChat = true;
+    try {
+      const paneList = panes();
+      const termList = terminals();
+      const rawPairs = asRecord(shared(CHAT_MODE_PAIRS));
+      const decision = toggleChatTarget({
+        spaces: spaces(),
+        panes: paneList,
+        terminals: termList,
+        focused: herdrHost.focused?.() ?? null,
+        pairs: rawPairs,
+      });
+      if (decision.action === "none") {
+        notify({ title: "Chat mode", body: decision.reason, level: "info" });
+        return;
+      }
+      if (decision.action === "exit") {
+        const cmds = exitChatModeCommands({
+          chatPaneId: decision.chatPaneId,
+          termPaneId: decision.termPaneId,
+          terminal: decision.terminal,
+          wasZoomed: Boolean(decision.wasZoomed),
+          panes: paneList,
+          terminals: termList,
+        });
+        const pruned = pruneModePairs(rawPairs, paneList, { keepOrphaned: true });
+        const closesChat = decision.chatPaneId
+          && cmds.some(([name, args]) => name === "pane.close" && args?.pane === decision.chatPaneId);
+        if (closesChat) delete pruned[decision.chatPaneId];
+        if (JSON.stringify(pruned) !== JSON.stringify(rawPairs)) {
+          setShared(CHAT_MODE_PAIRS, pruned);
+        }
+        for (const [name, args] of cmds) run(name, args);
+        return;
+      }
+      if (decision.needsTabSelect && decision.termPane?.tab) {
+        run("tab.select", { id: decision.termPane.tab });
+      }
+      const plan = enterChatModePlan({ termPane: decision.termPane, panes: paneList, pairs: rawPairs });
+      if (plan.kind === "focus") {
+        run("pane.focus", { pane: plan.chatPane });
+        return;
+      }
+      if (plan.kind === "zoom") {
+        const livePairs = pruneModePairs(rawPairs, paneList, { keepOrphaned: true });
+        if (livePairs[plan.chatPane]) {
+          livePairs[plan.chatPane] = { ...livePairs[plan.chatPane], wasZoomed: Boolean(plan.wasZoomed) };
+          setShared(CHAT_MODE_PAIRS, livePairs);
+        }
+        run("pane.zoom", { pane: plan.chatPane });
+        return;
+      }
+      if (plan.kind !== "split" || typeof herdrHost.runResult !== "function") return;
+      const res = await herdrHost.runResult("pane.split", {
+        direction: "right",
+        pane: plan.pane,
+        mod: "chat-pane",
+        props: plan.props,
+      });
+      const chatPaneId = typeof res?.pane === "string" && res.pane ? res.pane : null;
+      if (!chatPaneId) {
+        notify({ title: "Could not open chat mode", body: res?.error || "pane.split failed.", level: "error" });
+        return;
+      }
+      const nowPanes = panes();
+      if (!nowPanes.some((x) => x && x.pane === chatPaneId)) return;
+      const livePairs = pruneModePairs(shared(CHAT_MODE_PAIRS), nowPanes, { keepOrphaned: true });
+      livePairs[chatPaneId] = {
+        chatPane: chatPaneId,
+        termPane: plan.pane,
+        terminal: plan.terminal,
+        tab: plan.tab,
+        wasZoomed: Boolean(plan.wasZoomed),
+      };
+      setShared(CHAT_MODE_PAIRS, livePairs);
+      run("pane.zoom", { pane: chatPaneId });
+    } finally {
+      this.togglingChat = false;
+    }
+  }
+
   // A click on a right-rail button (railClick of rail-buttons.js). With a count mark, the open request
   // goes to the shared state before the layout commands run, so the panel mod chooses its page before
   // the open panel changes its marks (the seen list of Artifacts).
@@ -159,9 +257,11 @@ export default class Tabs extends View {
     const root = layout();
     const spec = RAIL_MARKS[entry.mod];
     const click = railClick(root, entry, spec ? shared(spec.key) : null, Date.now(), this.startedAt, shared(FOLD_KEY));
+    const plan = planRailRestore(root, click, shared(RAIL_RESIZE_KEY), shared("layout"));
     if (click.request) setShared(click.request.key, click.request.value);
     if (click.folds) setShared(FOLD_KEY, click.folds);
-    for (const [name, args] of click.commands) run(name, args);
+    if (plan.saved) setShared(RAIL_RESIZE_KEY, plan.saved);
+    for (const [name, args] of plan.commands) run(name, args);
   }
 
   chooseMenuItem(i) {
@@ -280,8 +380,10 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     // The tab of the set coordinator of this space (../_lib/coordinator.js) shows a C mark after its
     // name. terminals() is read in this render, so a label change or the end of the terminal draws again.
+    const paneList = panes();
+    const modePairs = shared(CHAT_MODE_PAIRS);
     const coordinator = space ? coordinatorOf(space.id, terminals()) : null;
-    const markTab = coordinator ? coordinatorTabId(space, coordinator, panes()) : null;
+    const markTab = coordinator ? coordinatorTabId(space, coordinator, paneList) : null;
     const markTip = markTab ? coordinatorTooltip(coordinator, shown.find((x) => x.id === markTab)?.name ?? null) : null;
     const markSize = hairline ? 14 : 15;
     const coordinatorMark = (c) => coordinatorBadge(`tab-coordinator-${c.id}`, markSize, c.active ? (hairline ? t.foreground : t.accent) : t.muted, markTip, { round: !hairline });
@@ -294,9 +396,11 @@ export default class Tabs extends View {
       : div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded_full().text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
         .on_mouse_down("left", stop).on_click(action).child(label);
     const item = (c, i) => {
-      const lead = panes().find(p => p.tab === c.id && p.program?.agent) ?? panes().find(p => p.tab === c.id);
+      const lead = paneList.find(p => p.tab === c.id && p.program?.agent) ?? paneList.find(p => p.tab === c.id);
       const program = lead?.program;
       const name = label(c, lead);
+      const chatZoomed = c.zoomed && isChatModeZoomedTab(c.id, modePairs, paneList);
+      const tabText = c.zoomed && !chatZoomed ? `${name} Z` : name;
       if (hairline) {
         const dotColor = c.status ? (t[c.status] ?? t.idle ?? t.dim) : (t.idle ?? t.dim);
         return h_flex().id(`tab-${c.id}`).h_full().px(S.padX).gap(S.gap).relative().items_center().flex_none().cursor_pointer().text_size(S.fontSize.body)
@@ -312,7 +416,7 @@ export default class Tabs extends View {
           })
           .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: MOD_NAME, kind: "popup", width: 200, props: { tabMenu: true, target: { id: c.id, space: space.id, machine: space.machine ?? null } } }); })
           .child(div().size(S.dot).flex_none().rounded(S.radius.dot).bg(dotColor))
-          .child(div().max_w(nameMax(c)).truncate().child(c.zoomed ? `${name} Z` : name))
+          .child(div().max_w(nameMax(c)).truncate().child(tabText))
           .when(c.id === markTab, el => el.child(coordinatorMark(c)))
           .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.muted).hover(s => s.text_color(t.foreground)).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(10))))
           .when(c.active, el => el.child(div().absolute().bottom(0).left(0).right(0).h(S.tabUnderline).bg(t.foreground)));
@@ -321,7 +425,7 @@ export default class Tabs extends View {
         .when(c.active, el => el.bg(t.selected).border_color(t.accent).text_color(t.foreground).font_semibold())
         .when(!c.active, el => el.border_color(t.canvas).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(13).text_color(c.active ? t.accent : t.muted) : image(program.icon).size(13)))
-        .child(div().max_w(nameMax(c)).truncate().child(c.zoomed ? `${name} Z` : name))
+        .child(div().max_w(nameMax(c)).truncate().child(tabText))
         .when(c.id === markTab, el => el.child(coordinatorMark(c)))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded_full().bg(t[c.status])))

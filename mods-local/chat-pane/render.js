@@ -210,7 +210,7 @@ export function formatToolToggleLabel(folded) {
   return null;
 }
 
-export function renderToolBlock(t, mono, m, item, { expanded = false, onToggle = null } = {}) {
+export function renderToolBlock(t, mono, m, item, { expanded = false, onToggle = null, colors = null } = {}) {
   const isOk = item.status === "ok";
   const isError = item.status === "error";
   const isRunning = !isOk && !isError;
@@ -218,6 +218,9 @@ export function renderToolBlock(t, mono, m, item, { expanded = false, onToggle =
   const fill = isOk
     ? withAlpha(t.done, TOOL_TINT_ALPHA)
     : (isError ? withAlpha(t.ansi1 ?? t.blocked, TOOL_TINT_ALPHA) : null);
+
+  const titleColor = colors?.toolTitle ?? t.foreground;
+  const outputColor = colors?.toolOutput ?? t.muted;
 
   const { headerLines, folded } = getCachedToolData(item, expanded);
   const took = formatToolDuration(item.durationMs);
@@ -244,7 +247,7 @@ export function renderToolBlock(t, mono, m, item, { expanded = false, onToggle =
             .children(headerLines.map((line) => (
               div().w_full().min_w(0).whitespace_normal()
                 .font_family(mono).text_size(m.monoSize).line_height(1.4).font_semibold()
-                .text_color(t.foreground)
+                .text_color(titleColor)
                 .child(line || " ")
             ))),
         ),
@@ -254,19 +257,19 @@ export function renderToolBlock(t, mono, m, item, { expanded = false, onToggle =
         .children(folded.visibleLines.map((line) => (
           div().w_full().min_w(0).whitespace_normal()
             .font_family(mono).text_size(Math.max(10.5, m.monoSize - 0.5)).line_height(1.4)
-            .text_color(t.muted)
+            .text_color(outputColor)
             .child(line || " ")
         ))),
     ))
     .when(Boolean(toggleLabel), (el) => el.child(
       div().id(`chat-toggle-${item.itemKey}`).w_full().min_w(0).py(1)
-        .font_family(mono).text_size(m.metaSize).text_color(t.muted)
-        .when(folded.canToggle, (s) => s.hover((h) => h.text_color(t.foreground)))
+        .font_family(mono).text_size(m.metaSize).text_color(outputColor)
+        .when(folded.canToggle, (s) => s.hover((h) => h.text_color(titleColor)))
         .child(toggleLabel),
     ))
     .when(Boolean(took), (el) => el.child(
       div().w_full().min_w(0).font_family(mono).text_size(m.metaSize)
-        .text_color(withAlpha(t.foreground, 0.52)).child(took),
+        .text_color(withAlpha(titleColor, 0.52)).child(took),
     ));
 }
 
@@ -313,16 +316,19 @@ function turnBlockDescriptors(turn, { isLast, isWorking }) {
   }
 
   const items = Array.isArray(turn.items) ? turn.items : [];
+  let hasVisibleItems = false;
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (item.kind === "tool") {
+      hasVisibleItems = true;
       out.push({ kind: "tool", turn, item });
     } else if (item.kind === "text" && item.text) {
+      hasVisibleItems = true;
       out.push({ kind: "text", turn, item, index: i });
     }
   }
 
-  if (items.length === 0 && turn.reply) {
+  if (!hasVisibleItems && turn.reply) {
     out.push({ kind: "reply", turn });
   }
 
@@ -371,7 +377,8 @@ export function selectVisibleThreadBlocks(turns, {
     }
 
     const items = Array.isArray(turn.items) ? turn.items : [];
-    if (items.length > 0) {
+    const hasVisibleItems = items.some((it) => it && (it.kind === "tool" || (it.kind === "text" && it.text)));
+    if (hasVisibleItems) {
       for (let i = items.length - 1; i >= 0; i -= 1) {
         const item = items[i];
         let desc = null;

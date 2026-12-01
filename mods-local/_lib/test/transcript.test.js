@@ -536,3 +536,234 @@ test("folding an <hc from=...> note (also inside <pasted_content>) keeps full te
   assert.equal(piSnap.turns[0].hcFrom, null);
   assert.equal(piSnap.turns[0].user, '<pasted_content><hc from="t1 Alice">Done</hc></pasted_content>');
 });
+
+test("transcript parser keeps questions and answers for recorded Claude Code and Pi question calls", () => {
+  // Claude Code AskUserQuestion: pending -> answered, plus a cancelled call.
+  const claudeParser = new TranscriptParser();
+  claudeParser.pushLines([
+    JSON.stringify({ type: "user", timestamp: "2026-11-30T10:00:00.000Z", message: { role: "user", content: "Choose setup" } }),
+    JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-11-30T10:00:01.000Z",
+      message: {
+        id: "msg_cc_q",
+        role: "assistant",
+        stop_reason: "tool_use",
+        content: [{
+          type: "tool_use",
+          id: "toolu_cc_1",
+          name: "AskUserQuestion",
+          input: {
+            questions: [{
+              question: "Pick a color?",
+              header: "Color",
+              multiSelect: false,
+              options: [
+                { label: "Red", description: "Warm primary color" },
+                { label: "Blue", description: "Cool primary color" },
+              ],
+            }],
+          },
+        }],
+      },
+    }),
+  ]);
+
+  const ccItem = claudeParser.turns[0].items[0];
+  assert.equal(ccItem.question.harness, "claude");
+  assert.equal(ccItem.question.state, "pending");
+  assert.deepEqual(ccItem.question.questions, [{
+    question: "Pick a color?",
+    header: "Color",
+    multiSelect: false,
+    options: [
+      { label: "Red", description: "Warm primary color", preview: null },
+      { label: "Blue", description: "Cool primary color", preview: null },
+    ],
+  }]);
+
+  claudeParser.pushLines([
+    JSON.stringify({
+      type: "user",
+      timestamp: "2026-11-30T10:00:05.000Z",
+      message: {
+        role: "user",
+        content: [{
+          type: "tool_result",
+          tool_use_id: "toolu_cc_1",
+          content: 'Your questions have been answered: "Pick a color?"="Blue". You can now continue with these answers in mind.',
+        }],
+      },
+      toolUseResult: {
+        questions: [{
+          question: "Pick a color?",
+          header: "Color",
+          multiSelect: false,
+          options: [
+            { label: "Red", description: "Warm primary color" },
+            { label: "Blue", description: "Cool primary color" },
+          ],
+        }],
+        answers: { "Pick a color?": "Blue" },
+        annotations: {},
+      },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-11-30T10:00:06.000Z",
+      message: {
+        id: "msg_cc_q2",
+        role: "assistant",
+        stop_reason: "tool_use",
+        content: [{
+          type: "tool_use",
+          id: "toolu_cc_2",
+          name: "AskUserQuestion",
+          input: {
+            questions: [{
+              question: "Keep going?",
+              header: "Next",
+              multiSelect: false,
+              options: [
+                { label: "Yes", description: "Continue" },
+                { label: "No", description: "Stop" },
+              ],
+            }],
+          },
+        }],
+      },
+    }),
+    JSON.stringify({
+      type: "user",
+      timestamp: "2026-11-30T10:00:07.000Z",
+      message: {
+        role: "user",
+        content: [{
+          type: "tool_result",
+          tool_use_id: "toolu_cc_2",
+          is_error: true,
+          content: "The user doesn't want to proceed with this tool use.",
+        }],
+      },
+      toolUseResult: "User rejected tool use",
+    }),
+  ]);
+
+  assert.equal(ccItem.question.state, "answered");
+  assert.deepEqual(ccItem.question.answers[0].selected, ["Blue"]);
+  assert.equal(claudeParser.turns[0].items[1].question.state, "cancelled");
+
+  // Pi (rpiv ask_user_question): multi-question with single + multi select, plus a cancelled call.
+  const piParser = new TranscriptParser();
+  piParser.pushLines([
+    JSON.stringify({ type: "session", version: 3, id: "s_pi_q", timestamp: "2026-11-30T11:00:00.000Z" }),
+    JSON.stringify({ type: "message", id: "pm1", timestamp: "2026-11-30T11:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "Ask me" }] } }),
+    JSON.stringify({
+      type: "message",
+      id: "pm2",
+      timestamp: "2026-11-30T11:00:02.000Z",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{
+          type: "toolCall",
+          id: "tc_pi_1",
+          name: "ask_user_question",
+          arguments: {
+            questions: [
+              {
+                question: "Pick a fruit?",
+                header: "Fruit",
+                multiSelect: false,
+                options: [
+                  { label: "Apple", description: "Crisp red fruit" },
+                  { label: "Pear", description: "Sweet green fruit" },
+                ],
+              },
+              {
+                question: "Which toppings?",
+                header: "Toppings",
+                multiSelect: true,
+                options: [
+                  { label: "Honey", description: "Sweet drizzle" },
+                  { label: "Cinnamon", description: "Warm spice" },
+                ],
+              },
+            ],
+          },
+        }],
+      },
+    }),
+  ]);
+
+  const piItem = piParser.turns[0].items[0];
+  assert.equal(piItem.question.harness, "pi");
+  assert.equal(piItem.question.state, "pending");
+  assert.equal(piItem.question.questions[0].header, "Fruit");
+  assert.equal(piItem.question.questions[1].multiSelect, true);
+
+  piParser.pushLines([
+    JSON.stringify({
+      type: "message",
+      id: "pm3",
+      timestamp: "2026-11-30T11:00:06.000Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc_pi_1",
+        toolName: "ask_user_question",
+        isError: false,
+        content: [{ type: "text", text: 'User has answered your questions: "Pick a fruit?"="Pear". "Which toppings?"="Honey, Cinnamon".' }],
+        details: {
+          answers: [
+            { questionIndex: 0, question: "Pick a fruit?", kind: "option", answer: "Pear" },
+            { questionIndex: 1, question: "Which toppings?", kind: "multi", selected: ["Honey", "Cinnamon"], answer: null },
+          ],
+          cancelled: false,
+        },
+      },
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "pm4",
+      timestamp: "2026-11-30T11:00:08.000Z",
+      message: {
+        role: "assistant",
+        stopReason: "toolUse",
+        content: [{
+          type: "toolCall",
+          id: "tc_pi_2",
+          name: "ask_user_question",
+          arguments: {
+            questions: [{
+              question: "Proceed?",
+              header: "Confirm",
+              multiSelect: false,
+              options: [
+                { label: "Yes", description: "Go ahead" },
+                { label: "No", description: "Cancel" },
+              ],
+            }],
+          },
+        }],
+      },
+    }),
+    JSON.stringify({
+      type: "message",
+      id: "pm5",
+      timestamp: "2026-11-30T11:00:09.000Z",
+      message: {
+        role: "toolResult",
+        toolCallId: "tc_pi_2",
+        toolName: "ask_user_question",
+        isError: false,
+        content: [{ type: "text", text: "User declined to answer questions" }],
+        details: { answers: [], cancelled: true },
+      },
+    }),
+  ]);
+
+  assert.equal(piItem.question.state, "answered");
+  assert.deepEqual(piItem.question.answers[0].selected, ["Pear"]);
+  assert.deepEqual(piItem.question.answers[1].selected, ["Honey", "Cinnamon"]);
+  assert.equal(piParser.turns[0].items[1].question.state, "cancelled");
+});

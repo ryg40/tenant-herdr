@@ -16,7 +16,8 @@ import {
 
 process.env.TZ = "UTC";
 const MOD = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const READER_PATH = path.join(MOD, READER);
+const LIB = path.resolve(MOD, "..", "_lib");
+const READER_PATH = path.join(LIB, READER);
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
@@ -403,7 +404,8 @@ test("withAlpha adds an alpha to a theme color and leaves other colors", () => {
 test("the mod writes no color, writes no file, and render reads nothing", () => {
   const main = readFileSync(path.join(MOD, "main.js"), "utf8");
   const sources = readFileSync(path.join(MOD, "sources.js"), "utf8");
-  for (const text of [main, sources]) assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(text), false);
+  const libSources = readFileSync(path.join(LIB, "quota-sources.js"), "utf8");
+  for (const text of [main, sources, libSources]) assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(text), false);
   const imports = /import \{([^}]*)\} from "herdr"/.exec(main)[1].split(",").map((s) => s.trim());
   assert.deepEqual(imports.sort(), ["appHome", "checking", "exec", "settings", "theme"]);
   // The one program is the reader, in refresh(); render() comes after it.

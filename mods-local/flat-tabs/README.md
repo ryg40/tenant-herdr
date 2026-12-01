@@ -16,7 +16,12 @@ Timeline (`timeline-panel`). A lit button means that its block shows.
   blocks, the whole column `right` hides too.
 - A click on a hidden block shows it, shows each hidden node above it, and
   makes each stack above it select it. So it also comes back from the
-  Overview and from a hidden rail.
+  Overview, from a hidden rail, and from the collapsed `rail-resize` icon
+  strip (restoring the rail's last open split via
+  `mods-local/_lib/rail-resize.js`).
+- The panel list, icons, path helpers and count-mark rules are shared with
+  `rail-resize` in `mods-local/_lib/rail-panels.js` (re-exported from
+  `rail-buttons.js` and `rail-mark.js`).
 - A block is found inside the layout node `right`: by its id (`tree`,
   `artifacts`, `walkr`, `todo-panel`, `timeline-panel`), else as the
   first block that shows the mod (`files` or `rail-files`, `artifacts`,
@@ -133,6 +138,27 @@ layouts and switch with `layout.switch` — for example
   layout writer was never installed.
 
 Tests: `scripts/test-mods --unit` (or `node --test test/*.test.js` in this folder).
+
+## Chat mode toggle (`flat-tabs.toggle-chat`)
+
+`flat-tabs` handles the command `flat-tabs.toggle-chat` via `nextCommand()` to flip an agent
+terminal pane in and out of chat mode (`chat-pane` in "Folded history" view, paired with the
+**Chat** / **Terminal** button in `pane-local`):
+
+- **Default key**: `ctrl-shift-m`. `scripts/mods-local install` adds `"ctrl-shift-m":
+  "flat-tabs.toggle-chat"` to `"global"` in `keys.json` when `keys.json` exists and neither that
+  key nor that command is bound there; it never changes or removes an existing binding.
+- **Target rule**: when the active tab is zoomed on a registered chat-mode pane (or focused on an
+  unzoomed chat-mode pane), `flat-tabs.toggle-chat` flips back to its terminal pane (closing only
+  the chat pane and restoring the tab's pre-flip pane count and zoom state). Otherwise it enters
+  chat mode on the focused live agent pane (Claude Code, Pi, or agy), else the first live agent
+  pane in the active tab, else switches to and enters chat mode on the active space's set
+  coordinator pane (`skill.role=coordinator`). Tabs zoomed on a Desktop Chat pane stay untouched.
+- **Tab zoom label**: tabs zoomed into a registered chat-mode pane hide the trailing `Z` suffix;
+  normal zoomed tabs and Desktop Chat tabs keep `Z`.
+- **Limit**: chat mode uses `pane.split` and `pane.zoom`, so in a tab with 2 or more panes,
+  entering chat mode hides the other panes of that tab while chat mode is open; flipping back
+  restores the split and zoom state.
 
 ## Tab right-click menu ("Set coordinator")
 

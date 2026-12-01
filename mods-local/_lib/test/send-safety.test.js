@@ -6,12 +6,19 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { deliverChecked } from "../deliver.js";
+import { deliverChecked, deliveryPlan } from "../deliver.js";
 import { sendMessage } from "../send.js";
-// The target that the chat pane resolves from the terminal list (target.js stays in chat-pane).
+import {
+  classifyQuestionCard,
+  deliverQuestionAnswers,
+  guardQuestionKeySend,
+} from "../question-keys.js";
+import { parseTranscript } from "../transcript.js";
+// The target and queued-message controller that chat-pane uses.
 import { resolveBoundTarget } from "../../chat-pane/target.js";
+import { PendingMessageQueue, runGuardedQueuedSend } from "../../chat-pane/queued-messages.js";
 
 const READER = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "chat_read.py");
 const FILE = { ok: true, path: "/s/a.jsonl", file_id: "1:2", reason: null, guessed: false };
@@ -294,4 +301,202 @@ test("the real reader gives a saved Pi record write access only for the terminal
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("a Claude Code session found by the fallback gives no send, no queued message, and no question key", async (t) => {
+  if (process.platform !== "linux") return;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "chat-claude-fb-ro-"));
+  const claudeRoot = path.join(home, ".claude");
+  const sid = "dddddddd-4444-4444-8444-444444444444";
+  const projDir = path.join(claudeRoot, "projects", "-repo");
+  const sessDir = path.join(claudeRoot, "sessions");
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.mkdirSync(sessDir, { recursive: true });
+
+  const file = path.join(projDir, `${sid}.jsonl`);
+  const lines = [
+    JSON.stringify({
+      type: "user",
+      sessionId: sid,
+      timestamp: "2026-11-30T12:00:00Z",
+      message: { role: "user", content: "Pick one option" },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      sessionId: sid,
+      timestamp: "2026-11-30T12:00:02Z",
+      message: {
+        id: "msg_q1",
+        role: "assistant",
+        stop_reason: "tool_use",
+        content: [{
+          type: "tool_use",
+          id: "toolu_q1",
+          name: "AskUserQuestion",
+          input: {
+            questions: [{
+              question: "Color?",
+              header: "Color",
+              multiSelect: false,
+              options: [{ label: "Red" }, { label: "Blue" }],
+            }],
+          },
+        }],
+      },
+    }),
+  ];
+  fs.writeFileSync(file, `${lines.join("\n")}\n`);
+
+  const proc = spawn("bash", ["-c", 'exec -a claude sleep 30'], { stdio: "ignore" });
+  t.after(() => {
+    try { proc.kill(); } catch { /* ignore */ }
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  for (let i = 0; i < 100; i += 1) {
+    try {
+      if (fs.readFileSync(`/proc/${proc.pid}/cmdline`, "utf-8").startsWith("claude\0")) break;
+    } catch { /* wait */ }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const stat = fs.readFileSync(`/proc/${proc.pid}/stat`, "utf-8");
+  const procStart = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+  fs.writeFileSync(path.join(sessDir, `${proc.pid}.json`), JSON.stringify({
+    pid: proc.pid, sessionId: sid, procStart, startedAt: Date.now(),
+  }));
+
+  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: "" };
+  const args = ["--agent", "claude", "--pid", String(proc.pid), "--shell-pid", String(process.pid)];
+  const read = (extra = []) => JSON.parse(execFileSync("python3", ["-I", READER, ...args, ...extra], { encoding: "utf-8", env }));
+
+  const first = read();
+  assert.equal(first.ok, true);
+  assert.equal(first.path, fs.realpathSync(file));
+  assert.equal(first.guessed, true);
+
+  // Target has no desktop-chat record (fallback state).
+  const idleTarget = resolveBoundTarget({ mode: "terminal", address: "t8" }, {
+    terminals: [{
+      address: "t8",
+      state: "live",
+      pid: process.pid,
+      created_ms: 1000,
+      status: { state: "idle", app: "claude-code" },
+      report: { state: "idle", app: "claude-code" },
+      foreground: { name: "claude", argv: ["claude"], pid: proc.pid },
+    }],
+    panes: [],
+    agents: [],
+  });
+  assert.equal(idleTarget.kind, "ready");
+  assert.equal(idleTarget.recordTitle, null);
+  assert.equal(deliveryPlan(idleTarget), null);
+
+  // 1. No send and no queued message (even if a caller forces canSendNow or attaches a record, guessed=true still blocks).
+  const queue = new PendingMessageQueue();
+  const hcCalls = [];
+  const expect = { path: first.path, fileId: first.file_id };
+  const queuedNoRec = await runGuardedQueuedSend({
+    queue,
+    canSendNow: !first.guessed && deliveryPlan(idleTarget) !== null,
+    target: idleTarget,
+    text: "should not send",
+    turns: [],
+    deliver: () => deliverChecked({
+      target: idleTarget,
+      text: "should not send",
+      expect,
+      verify: async () => read(["--verify-only"]),
+      current: () => idleTarget,
+      send: async (...a) => { hcCalls.push(a); return { ok: true }; },
+    }),
+  });
+  assert.equal(queuedNoRec.queued, false);
+  assert.equal(queuedNoRec.sent, false);
+  assert.equal(queue.size, 0);
+  assert.equal(hcCalls.length, 0);
+
+  // Even when a caller forces delivery with a record on the target, the reader's guessed=true blocks send and leaves queue empty.
+  const forcedTarget = { ...idleTarget, sessionId: sid, recordTitle: sid };
+  const queuedGuessed = await runGuardedQueuedSend({
+    queue,
+    canSendNow: true,
+    target: forcedTarget,
+    text: "still blocked by guessed",
+    turns: [],
+    deliver: () => deliverChecked({
+      target: forcedTarget,
+      text: "still blocked by guessed",
+      expect,
+      verify: async () => read(["--verify-only"]),
+      current: () => forcedTarget,
+      send: async (...a) => { hcCalls.push(a); return { ok: true }; },
+    }),
+  });
+  assert.equal(queuedGuessed.queued, false);
+  assert.equal(queuedGuessed.sent, false);
+  assert.equal(queue.size, 0);
+  assert.equal(hcCalls.length, 0);
+
+  // 2. Question card stays read-only (live_terminal) and sends no question key.
+  const snap = parseTranscript(first.lines);
+  const qItem = snap.turns[0].items.find((it) => it.question);
+  assert.ok(qItem);
+  const blockedTarget = resolveBoundTarget({ mode: "terminal", address: "t8" }, {
+    terminals: [{
+      address: "t8",
+      state: "live",
+      pid: process.pid,
+      created_ms: 1000,
+      status: { state: "blocked", app: "claude-code", kind: "question" },
+      report: { state: "blocked", app: "claude-code", kind: "question" },
+      foreground: { name: "claude", argv: ["claude"], pid: proc.pid },
+    }],
+    panes: [],
+    agents: [],
+  });
+  const cardMode = classifyQuestionCard({
+    item: qItem,
+    target: blockedTarget,
+    boundAddress: "t8",
+    expectedInstanceKey: blockedTarget.instanceKey,
+    turns: snap.turns,
+    sessionVerified: !first.guessed,
+    keysSupported: true,
+  });
+  assert.equal(cardMode, "live_terminal");
+
+  const keyCalls = [];
+  const keyOut = await deliverQuestionAnswers({
+    boundAddress: "t8",
+    expectedInstanceKey: blockedTarget.instanceKey,
+    expectedSession: expect,
+    cardItemKey: qItem.itemKey,
+    cardCallId: qItem.id,
+    optionIndex: 0,
+    keysSupported: true,
+    readFresh: async () => ({
+      target: blockedTarget,
+      verifiedSession: read(["--verify-only"]),
+      turns: snap.turns,
+    }),
+    hcFn: async (argv) => { keyCalls.push(argv); return { code: 0, stdout: "{}", stderr: "" }; },
+  });
+  assert.equal(keyOut.sent, false);
+  assert.equal(keyCalls.length, 0);
+
+  // Even if recordTitle were mocked onto the target, guessed=true still refuses question keys.
+  const guardForced = guardQuestionKeySend({
+    boundAddress: "t8",
+    target: { ...blockedTarget, sessionId: sid, recordTitle: sid },
+    expectedInstanceKey: blockedTarget.instanceKey,
+    expectedSession: expect,
+    verifiedSession: first,
+    turns: snap.turns,
+    cardItemKey: qItem.itemKey,
+    cardCallId: qItem.id,
+    optionIndex: 0,
+    keysSupported: true,
+  });
+  assert.equal(guardForced.ok, false);
+  assert.equal(guardForced.reason, "session_changed");
 });

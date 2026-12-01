@@ -55,6 +55,7 @@
             {
               "id": "work-main",
               "type": "column",
+              "min": 360,
               "resizable": false,
               "gap": 0,
               "children": [
@@ -64,7 +65,7 @@
                   "content": {
                     "tab": "active",
                     "pane": {
-                      "header": { "content": { "mod": "pane" }, "reveal": "always", "height": 30, "position": "top" },
+                      "header": { "content": { "mod": "pane-local" }, "reveal": "always", "height": 30, "position": "top" },
                       "background": "background",
                       "border": { "width": 1, "color": "border" },
                       "focus": { "width": 1, "color": "accent" },
@@ -114,8 +115,12 @@
               "type": "stack",
               "active": "right-panels",
               "size": { "px": 340 },
-              "min": 240,
-              "max": 900,
+              "min": 44,
+              "header": {
+                "content": { "mod": "rail-resize" },
+                "height": 28,
+                "position": "bottom"
+              },
               "children": [
                 {
                   "id": "right-panels",
@@ -138,6 +143,19 @@
                         }
                       },
                       "size": { "px": 0 }
+                    }
+                  ]
+                },
+                {
+                  "id": "right-strip",
+                  "type": "column",
+                  "title": "Rail",
+                  "gap": 0,
+                  "children": [
+                    {
+                      "id": "rail-strip",
+                      "type": "block",
+                      "content": { "mod": "rail-resize", "props": { "view": "strip" } }
                     }
                   ]
                 }

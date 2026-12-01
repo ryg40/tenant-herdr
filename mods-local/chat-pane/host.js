@@ -12,6 +12,11 @@ export function sendToTerminal(address, text, condition) {
   return sendMessage({ address, text, condition, hcFn: (args) => hc(args) });
 }
 
+/** Run `hc` directly (used by guarded key answers in ../_lib/question-keys.js). */
+export function runHc(args) {
+  return hc(args);
+}
+
 function absolute(path) {
   return window()?.platform === "windows" ? /^(?:[A-Za-z]:[\\/]|\\\\)/.test(path) : path.startsWith("/");
 }

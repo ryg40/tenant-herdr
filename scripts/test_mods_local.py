@@ -364,6 +364,41 @@ class ModsLocal(unittest.TestCase):
         self.assertEqual((self.home / "mods/a/main.js").read_text(encoding="utf-8"), edit, result.stdout)
         self.assertEqual((self.home / "themes/t.json").read_text(encoding="utf-8"), theme, result.stdout)
 
+    def test_install_adds_chat_mode_key_only_when_free_and_never_changes_existing_bindings(self):
+        self.src("mods-local/flat-tabs/main.js", "export default {};\n")
+        self.src("mods-local/flat-tabs/mod.json", "{}\n")
+        keys_path = self.home / "keys.json"
+
+        # Case 1: both key and command are free -> adds global binding, preserves existing ones, rolls back cleanly.
+        base = {"global": {"ctrl-shift-p": "app.palette"}, "terminal": {"ctrl-shift-c": "terminal.copy"}}
+        self.write(keys_path, json.dumps(base, indent=2) + "\n")
+        before = keys_path.read_bytes()
+        self.ok("install")
+        after = json.loads(keys_path.read_text(encoding="utf-8"))
+        self.assertEqual(after["global"]["ctrl-shift-p"], "app.palette")
+        self.assertEqual(after["global"]["ctrl-shift-m"], "flat-tabs.toggle-chat")
+        self.assertEqual(after["terminal"], base["terminal"])
+        installed = keys_path.read_bytes()
+        self.ok("install")
+        self.assertEqual(keys_path.read_bytes(), installed)
+        self.ok("rollback")
+        self.assertEqual(keys_path.read_bytes(), before)
+
+        # Case 2: key already bound (in global, in terminal, or with reordered modifiers) -> untouched.
+        for label, doc in (
+            ("global conflict", {"global": {"ctrl-shift-m": "pane.zoom"}, "terminal": {}}),
+            ("terminal conflict", {"global": {}, "terminal": {"ctrl-shift-m": "terminal"}}),
+            ("reordered modifiers", {"global": {"shift-ctrl-m": "tab.new"}, "terminal": {}}),
+            ("command already bound", {"global": {"alt-m": "flat-tabs.toggle-chat"}, "terminal": {}}),
+        ):
+            with self.subTest(label):
+                raw = json.dumps(doc, indent=2) + "\n"
+                self.write(keys_path, raw)
+                self.ok("install")
+                self.assertEqual(keys_path.read_text(encoding="utf-8"), raw, label)
+                self.ok("rollback")
+                self.assertEqual(keys_path.read_text(encoding="utf-8"), raw, label)
+
 
 if __name__ == "__main__":
     unittest.main()

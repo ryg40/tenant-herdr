@@ -44,6 +44,8 @@ const POLL_MS = 2000;
 
 const MISSING_REASON_TEXT = {
   no_claude_session: "No Claude Code session file found for this terminal. Needs desktop-chat hook or props.file.",
+  ambiguous_claude_session: "More than one Claude Code session file matched this terminal. Install the desktop-chat hook, then run /compact or restart.",
+  claude_fallback_unsupported_system: "No Claude Code session record found, and process lookup is unavailable on this system. Install the desktop-chat hook.",
   no_pi_session: "No Pi session file found for this terminal.",
   ambiguous_pi_session: "More than one Pi session matches this folder.",
   no_agy_session: "No agy session found for this terminal.",

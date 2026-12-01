@@ -5,10 +5,12 @@ Standard library only. Prints one JSON object to stdout:
   {
     "ok": true,
     "path": "/abs/path/to/session.jsonl" | null,
-    "reason": null | "no_claude_session" | "no_pi_session" | "ambiguous_pi_session"
+    "reason": null | "no_claude_session" | "ambiguous_claude_session"
+              | "claude_fallback_unsupported_system"
+              | "no_pi_session" | "ambiguous_pi_session"
               | "no_agy_session" | "no_agy_transcript" | "agy_unsupported_system",
     "guessed": false | true,
-    "found_by": "open_files" | "log"   (only for --agent agy with a path),
+    "found_by": "open_files" | "log" | "claude_sessions" | "claude_open_files"   (optional),
     "file_id": "dev:ino" | null,
     "reset": false,
     "offset": 12345,
@@ -17,13 +19,23 @@ Standard library only. Prints one JSON object to stdout:
     "lines": ["{...}", ...]
   }
 
-"guessed" is true only when a manually attached Pi session was found by the folder and time
-fallback (find_pi_transcript step 2): a best match, not proof. The chat sends nothing then.
+"guessed" is true when:
+- a manually attached Pi session was found by the folder and time fallback (find_pi_transcript step 2), or
+- a Claude Code session with no desktop-chat record was found by the process fallback (find_claude_fallback).
+The chat treats a guessed session as read-only and sends nothing to it.
 
-A Claude Code session is found by its ID only (--claude-id: the menu's launch ID, or the ID that
-the session reported in its desktop-chat record): <config root>/projects/*/<id>.jsonl, where the
-roots are CLAUDE_CONFIG_DIR and ~/.claude, or the path that the session reported (--claude-path)
-when it has that shape. No process of the computer is inspected.
+A Claude Code session with an explicit ID (--claude-id: the menu's launch ID, or the ID that
+the session reported in its desktop-chat record) is found by its ID only:
+<config root>/projects/*/<id>.jsonl, where the roots are CLAUDE_CONFIG_DIR and ~/.claude, or
+the path that the session reported (--claude-path) when it has that shape. No process of the
+computer is inspected when an explicit ID is given.
+
+Without an explicit ID, find_claude_fallback (Linux only, via /proc) locates the Claude Code
+process inside the terminal (--pid within --shell-pid), checks its process-bound session
+registry (<config root>/sessions/<pid>.json verified against /proc/<pid>/stat starttime) or
+its open tasks directory fd (/proc/<pid>/fd -> .../claude-<uid>/<slug>/<id>/tasks), and reads
+that session file as guessed=true (read-only). On non-Linux systems without /proc it returns
+"claude_fallback_unsupported_system" and no session.
 
 An agy (Antigravity CLI) session is found from its process, on Linux only (find_agy_transcript):
 --pid is the foreground process of the terminal and --shell-pid the process of the terminal. The
@@ -42,7 +54,7 @@ import stat
 import sys
 
 TIMEOUT_SECONDS = 8
-DEFAULT_MAX_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_BYTES = 3 * 1024 * 1024  # fewer spawns on a large transcript; text that doubles in JSON (quotes, backslashes) stays under the 8 MiB stdout cap of exec()
 HEADER_MAX_BYTES = 65536
 SKIP_SCAN_CHUNK = 65536
 CLOCK_SLACK = 2
@@ -57,6 +69,10 @@ AGY_TRANSCRIPT = (".system_generated", "logs", "transcript_full.jsonl")
 AGY_STREAMING_RE = re.compile(rb"[IWEF]\d{4} [0-9:.]+ +\d+ [^\]\s]+\] Streaming conversation ([A-Za-z0-9-]+)\s*\Z")
 AGY_LOG_MAX_BYTES = 16 * 1024 * 1024
 PROC_MAX_DEPTH = 64
+CLAUDE_PROC_NAMES = ("claude", "claude1", "claude2")
+CLAUDE_STARTED_AT_SLACK_S = 60.0
+# A process with more open files than this gets no answer from its open files (fail closed).
+CLAUDE_FD_SCAN_MAX = 4096
 
 
 def emit(obj):
@@ -80,10 +96,10 @@ def parse_iso_epoch(value):
         return None
 
 
-def claude_config_roots():
-    """Claude Code's config folders: CLAUDE_CONFIG_DIR when set, then ~/.claude."""
+def claude_config_roots(extra=()):
+    """Claude Code's config folders: optional extra roots, CLAUDE_CONFIG_DIR when set, then ~/.claude."""
     out = []
-    for raw in (os.environ.get("CLAUDE_CONFIG_DIR"), "~/.claude"):
+    for raw in (*extra, os.environ.get("CLAUDE_CONFIG_DIR"), "~/.claude"):
         if not raw:
             continue
         try:
@@ -121,13 +137,15 @@ def first_session_id(f):
     return None
 
 
-def find_claude_transcript(session_id, hint_path):
+def find_claude_transcript(session_id, hint_path, roots=None, ambiguous_reason="no_claude_session", contain=False):
     """The transcript of Claude Code session `session_id`, found by its ID only.
 
     Candidates: <root>/projects/*/<id>.jsonl for each config root (claude_config_roots), and
     `hint_path` (the path that the session reported itself) when it has that same shape. A
     candidate counts only when its first record that names a session names this one. Exactly one
     distinct file: its path. None or more than one: no session (never a guess by folder or time).
+    With `contain`, a candidate also counts only when its real path is inside the real `projects`
+    folder of one of the roots: a link in a project folder cannot lead to a file outside them.
     """
     if not isinstance(session_id, str) or not SESSION_ID_RE.fullmatch(session_id):
         return None, "no_claude_session"
@@ -137,19 +155,266 @@ def find_claude_transcript(session_id, hint_path):
         hint = pathlib.Path(hint_path)
         if hint.name == name and hint.parent.parent.name == "projects":
             cands.append(hint)
-    for root in claude_config_roots():
+    project_dirs = []
+    for root in (claude_config_roots() if roots is None else roots):
         cands.extend(pathlib.Path(root, "projects").glob(f"*/{name}"))
+        try:
+            project_dirs.append(pathlib.Path(root, "projects").resolve())
+        except OSError:
+            continue
     found = set()
     for cand in cands:
         try:
             real = cand.resolve()
         except OSError:
             continue
+        if contain and not any(real.parent.parent == d for d in project_dirs):
+            continue
         if real.name == name and real.is_file() and claude_file_session(real) == session_id:
             found.add(str(real))
     if len(found) == 1:
         return found.pop(), None
+    if len(found) > 1:
+        return None, ambiguous_reason
     return None, "no_claude_session"
+
+
+def proc_is_claude(pid):
+    """True when /proc/<pid> runs Claude Code: its comm, argv[0], or node running a claude entry."""
+    try:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+            if f.read().strip() in CLAUDE_PROC_NAMES:
+                return True
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            parts = [p.decode("utf-8", errors="replace") for p in f.read().split(b"\0") if p]
+    except OSError:
+        return False
+    if not parts:
+        return False
+    base0 = os.path.basename(parts[0])
+    if base0 in CLAUDE_PROC_NAMES:
+        return True
+    if base0 in ("node", "nodejs") and len(parts) >= 2 and os.path.basename(parts[1]) in CLAUDE_PROC_NAMES:
+        return True
+    return False
+
+
+def proc_starttime(pid):
+    """Field 22 (starttime in clock ticks since boot) of /proc/<pid>/stat as a digit string, or None."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            fields = f.read().rsplit(")", 1)[-1].split()
+        val = fields[19]
+        return val if val.isdigit() else None
+    except (OSError, IndexError):
+        return None
+
+
+def proc_boot_time():
+    """System boot time in epoch seconds from /proc/stat (`btime`), or None."""
+    try:
+        with open("/proc/stat", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return float(int(parts[1]))
+    except OSError:
+        return None
+    return None
+
+
+def proc_start_epoch(starttime):
+    """Approximate process start time in epoch seconds from /proc/<pid>/stat starttime, or None."""
+    if not starttime or not starttime.isdigit():
+        return None
+    btime = proc_boot_time()
+    if btime is None:
+        return None
+    try:
+        clk = os.sysconf("SC_CLK_TCK")
+    except (AttributeError, OSError, ValueError):
+        return None
+    if not isinstance(clk, int) or clk <= 0:
+        return None
+    return btime + int(starttime) / float(clk)
+
+
+def proc_env_value(pid, key):
+    """Read one exact environment variable `key` from /proc/<pid>/environ, or None."""
+    prefix = f"{key}=".encode("ascii")
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw = f.read(256 * 1024)
+    except OSError:
+        return None
+    for entry in raw.split(b"\0"):
+        if entry.startswith(prefix):
+            val = entry[len(prefix) :].decode("utf-8", errors="replace").strip()
+            return val or None
+    return None
+
+
+def find_claude_proc(pid, shell_pid):
+    """The outermost Claude Code process on the chain from `pid` up to `shell_pid`, or None.
+
+    The outermost one is the session that the terminal shows. A Claude Code that a tool of this
+    session started (for example `claude -p`) is deeper in the chain and must not win.
+    """
+    chain = []
+    cur = pid
+    seen = set()
+    for _ in range(PROC_MAX_DEPTH):
+        if cur in seen:
+            return None
+        seen.add(cur)
+        chain.append(cur)
+        if cur == shell_pid:
+            for candidate in reversed(chain):
+                if proc_is_claude(candidate):
+                    return candidate
+            return None
+        cur = proc_parent(cur)
+        if not cur:
+            return None
+    return None
+
+
+def claude_session_file_ids(claude_pid, starttime, roots):
+    """Session IDs from <root>/sessions/<claude_pid>.json verified against `claude_pid` and `starttime`."""
+    seen_files = set()
+    session_ids = set()
+    proc_epoch = None
+    for root in roots:
+        cand = pathlib.Path(root, "sessions", f"{claude_pid}.json")
+        try:
+            real = cand.resolve()
+        except OSError:
+            continue
+        if real in seen_files or not real.is_file():
+            continue
+        seen_files.add(real)
+        try:
+            with open(real, "rb") as f:
+                raw = f.read(HEADER_MAX_BYTES + 1)
+            if len(raw) > HEADER_MAX_BYTES:
+                continue
+            data = json.loads(raw.decode("utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        rec_pid = data.get("pid")
+        if isinstance(rec_pid, bool) or rec_pid != claude_pid:
+            continue
+        sid = data.get("sessionId")
+        if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
+            continue
+        rec_start = data.get("procStart")
+        if rec_start is not None:
+            if isinstance(rec_start, bool) or str(rec_start) != starttime:
+                continue
+        else:
+            started_at = parse_iso_epoch(data.get("startedAt"))
+            if proc_epoch is None:
+                proc_epoch = proc_start_epoch(starttime)
+            if started_at is None or proc_epoch is None or abs(started_at - proc_epoch) > CLAUDE_STARTED_AT_SLACK_S:
+                continue
+        session_ids.add(sid)
+    return session_ids
+
+
+def claude_open_task_ids(claude_pid):
+    """Session IDs from open .../claude-<uid>/<slug>/<sid>/tasks fds held by `claude_pid`."""
+    try:
+        uid = os.stat(f"/proc/{claude_pid}").st_uid
+        names = os.listdir(f"/proc/{claude_pid}/fd")
+    except OSError:
+        return set()
+    if len(names) > CLAUDE_FD_SCAN_MAX:
+        return set()
+    want_prefix = f"claude-{uid}"
+    found = set()
+    for name in names:
+        try:
+            target = os.readlink(f"/proc/{claude_pid}/fd/{name}")
+        except OSError:
+            continue
+        if target.endswith(" (deleted)"):
+            continue
+        parts = pathlib.PurePosixPath(target).parts
+        if len(parts) < 5 or parts[-1] != "tasks":
+            continue
+        sid = parts[-2]
+        slug = parts[-3]
+        bucket = parts[-4]
+        if bucket == want_prefix and slug and SESSION_ID_RE.fullmatch(sid):
+            found.add(sid)
+    return found
+
+
+def owned_config_dir(raw, claude_pid):
+    """True when the real folder of `raw` belongs to this reader's user or to the user of `claude_pid`.
+
+    The value comes from the environment of a process, so it is not trusted: the reader can run
+    as root, and a folder of a third user must not become a config root.
+    """
+    try:
+        real = pathlib.Path(os.path.expanduser(raw)).resolve()
+        owner = os.stat(real).st_uid
+        return real.is_dir() and owner in (os.geteuid(), os.stat(f"/proc/{claude_pid}").st_uid)
+    except OSError:
+        return False
+
+
+def find_claude_fallback(pid, shell_pid):
+    """Process-bound Claude Code fallback when no desktop-chat record exists.
+
+    Returns (path, reason, found_by, session_id). Linux only (/proc). Never picks by folder alone.
+    Always treated as guessed=True (read-only) by main().
+    """
+    if not sys.platform.startswith("linux") or not os.path.isdir("/proc/self/fd"):
+        return None, "claude_fallback_unsupported_system", None, None
+    if not (isinstance(pid, int) and pid > 0 and isinstance(shell_pid, int) and shell_pid > 0):
+        return None, "no_claude_session", None, None
+    claude_pid = find_claude_proc(pid, shell_pid)
+    if claude_pid is None:
+        return None, "no_claude_session", None, None
+    starttime = proc_starttime(claude_pid)
+    if starttime is None:
+        return None, "no_claude_session", None, None
+    proc_cfg = proc_env_value(claude_pid, "CLAUDE_CONFIG_DIR")
+    if proc_cfg and not owned_config_dir(proc_cfg, claude_pid):
+        proc_cfg = None
+    roots = claude_config_roots(extra=(proc_cfg,) if proc_cfg else ())
+    if not roots:
+        return None, "no_claude_session", None, None
+
+    sid, found_by = None, None
+    session_ids = claude_session_file_ids(claude_pid, starttime, roots)
+    if len(session_ids) == 1:
+        sid, found_by = next(iter(session_ids)), "claude_sessions"
+    elif len(session_ids) > 1:
+        return None, "ambiguous_claude_session", None, None
+    else:
+        fd_ids = claude_open_task_ids(claude_pid)
+        if len(fd_ids) == 1:
+            sid, found_by = next(iter(fd_ids)), "claude_open_files"
+        elif len(fd_ids) > 1:
+            return None, "ambiguous_claude_session", None, None
+        else:
+            return None, "no_claude_session", None, None
+
+    # The process can end during the lookup, and its PID go to another process.
+    if not proc_is_claude(claude_pid) or not proc_in_terminal(claude_pid, shell_pid) or proc_starttime(claude_pid) != starttime:
+        return None, "no_claude_session", None, None
+
+    path, reason = find_claude_transcript(
+        sid, None, roots=roots, ambiguous_reason="ambiguous_claude_session", contain=True
+    )
+    if not path:
+        return None, reason, None, None
+    return path, None, found_by, sid
 
 
 def pi_session_dir_name(cwd):
@@ -606,6 +871,7 @@ def main(argv=None):
     max_bytes = max(4096, min(args.max_bytes, 6 * 1024 * 1024))
     guessed = False
     found_by = None
+    verify_claude_id = None
 
     if args.file:
         target_path = os.path.expanduser(args.file)
@@ -616,7 +882,15 @@ def main(argv=None):
             fail("missing --agent or --file", code=2)
         cwds = [c for c in (args.fg_cwd, args.cwd) if c]
         if args.agent == "claude":
-            target_path, missing_reason = find_claude_transcript(args.claude_id, args.claude_path)
+            if args.claude_id is not None or args.claude_path is not None:
+                target_path, missing_reason = find_claude_transcript(args.claude_id, args.claude_path)
+                verify_claude_id = args.claude_id
+            else:
+                target_path, missing_reason, found_by, verify_claude_id = find_claude_fallback(
+                    args.pid, args.shell_pid
+                )
+                if target_path:
+                    guessed = True
         elif args.agent == "agy":
             target_path, missing_reason, found_by = find_agy_transcript(args.pid, args.shell_pid)
         elif args.pi_id is not None or args.pi_path is not None:
@@ -658,7 +932,7 @@ def main(argv=None):
 
     lines, next_offset, size, eof, reset_from_file, file_id = read_from_offset(
         target_path, offset, expected_file_id, max_bytes, args.pi_id, args.verify_only,
-        args.claude_id if args.agent == "claude" and not args.file else None,
+        verify_claude_id if args.agent == "claude" and not args.file else None,
     )
     out = {
         "ok": True,

@@ -16,6 +16,12 @@ export { splitAddress, terminalInstanceKey };
 
 export const UNSUPPORTED_AGENT_LINE = "This agent has no chat view yet. Use its terminal.";
 export const NO_CLAUDE_SESSION_LINE = "No Claude Code session file found for this terminal.";
+export const NO_CLAUDE_RECORD_FALLBACK_LINE =
+  "No session record and no matching Claude Code session file found for this terminal. Install the hook (scripts/mods-local claude-hook), then run /compact or restart the session.";
+export const AMBIGUOUS_CLAUDE_SESSION_LINE =
+  "More than one Claude Code session file matched this terminal. Install the hook (scripts/mods-local claude-hook), then run /compact or restart the session.";
+export const CLAUDE_FALLBACK_UNSUPPORTED_LINE =
+  "No session record found, and process lookup is unavailable on this system. Install the hook (scripts/mods-local claude-hook), then run /compact or restart the session.";
 export const NO_PI_SESSION_LINE = "No Pi session file found for this terminal.";
 export const AMBIGUOUS_PI_SESSION_LINE = "Chat cannot tell which Pi session belongs to this terminal.";
 export const STARTUP_GRACE_MS = 60_000;
@@ -26,6 +32,7 @@ export const PI_RECORD_UNVERIFIED_LINE = "This Pi terminal reports a session tha
 export function agentDisplayName(kind) {
   if (kind === "claude") return "Claude Code";
   if (kind === "pi") return "Pi";
+  if (kind === "agy") return "agy";
   return "Agent";
 }
 
@@ -150,7 +157,11 @@ export function isStartingSession({
   graceMs = STARTUP_GRACE_MS,
 } = {}) {
   if (everVerified) return false;
-  if (missingReason === "ambiguous_pi_session") return false;
+  if (
+    missingReason === "ambiguous_pi_session"
+    || missingReason === "ambiguous_claude_session"
+    || missingReason === "claude_fallback_unsupported_system"
+  ) return false;
   if (typeof createdMs === "number" && Number.isFinite(createdMs)) {
     const age = nowMs - createdMs;
     return age >= -5_000 && age < graceMs;
@@ -170,12 +181,22 @@ export function missingSessionMessage({
   missingReason = null,
   starting = false,
   agentName = null,
+  hasRecord = false,
 } = {}) {
   if (starting) {
     return `Starting ${agentName || agentDisplayName(agent)}…`;
   }
   if (agent === "pi" || missingReason === "ambiguous_pi_session" || missingReason === "no_pi_session") {
     return missingReason === "ambiguous_pi_session" ? AMBIGUOUS_PI_SESSION_LINE : NO_PI_SESSION_LINE;
+  }
+  if (missingReason === "ambiguous_claude_session") {
+    return AMBIGUOUS_CLAUDE_SESSION_LINE;
+  }
+  if (missingReason === "claude_fallback_unsupported_system") {
+    return CLAUDE_FALLBACK_UNSUPPORTED_LINE;
+  }
+  if (!hasRecord && (agent === "claude" || missingReason === "no_claude_session")) {
+    return NO_CLAUDE_RECORD_FALLBACK_LINE;
   }
   return NO_CLAUDE_SESSION_LINE;
 }
@@ -297,6 +318,8 @@ export function resolveBoundTarget(binding, {
   terminals = [],
   panes = [],
   agents = [],
+  allowAgy = false,
+  expectedPaneId = null,
 } = {}) {
   if (!binding || binding.mode === "none") {
     return {
@@ -330,8 +353,16 @@ export function resolveBoundTarget(binding, {
   const agentList = Array.isArray(agents) ? agents : [];
 
   const menu = binding.mode === "pane";
-  const pane = menu ? boundPane(binding, paneList) : paneList.find((p) => p.terminal === binding.address);
+  const pane = menu ? boundPane(binding, paneList) : paneList.find((p) => p && p.terminal === binding.address);
   if (menu && !pane) return { kind: "none", message: "Cannot identify the bound terminal pane.", instanceKey: null };
+  if (!menu && typeof expectedPaneId === "string" && expectedPaneId && pane && pane.pane !== expectedPaneId) {
+    return {
+      kind: "none",
+      address: binding.address,
+      message: `Bound terminal pane ${expectedPaneId} is no longer holding ${binding.address}.`,
+      instanceKey: null,
+    };
+  }
   const address = menu ? pane.terminal : binding.address;
   const terminal = list.find((t) => t && t.address === address) ?? null;
   if (!terminal) {
@@ -355,7 +386,7 @@ export function resolveBoundTarget(binding, {
   const meta = terminalSessionMeta(terminal, pane, agent);
   const { machine, bare, status } = meta;
   const name = terminalDisplayName(terminal, pane, agent, address);
-  const kind = liveTerminalKind(terminal);
+  const kind = liveTerminalKind(terminal, { allowAgy });
   const program = terminal.program ?? agent?.program ?? pane?.program ?? null;
 
   if (!kind || (menu && kind !== binding.ref.agent)) {
