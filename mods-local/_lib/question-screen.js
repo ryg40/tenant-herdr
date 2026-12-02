@@ -32,7 +32,9 @@ const SCROLL_INFO_RE = /^\s*\(\d+\/\d+\)\s*$/;
 const OVERFLOW_GLYPH_RE = /[↑↓↕]/;
 const SUBMIT_ANSWERS_RE = /^(\s*)(❯)?\s*1\.\s+Submit answers\s*$/;
 const CANCEL_ANSWERS_RE = /^(\s*)(❯)?\s*2\.\s+Cancel\s*$/;
-const MAX_QUESTION_WRAP_LINES = 4;
+// A terminal behind the chat view can be about 70 columns wide: a question text of about 300 characters
+// takes 5 lines there. The exact comparison of the joined text is the guard; this is only a bound.
+const MAX_QUESTION_WRAP_LINES = 12;
 const MAX_DESCRIPTION_WRAP_LINES = 8;
 // Claude Code (2.1.331 to 2.1.334 at least) draws a dim left bar and one space before each line of a
 // question text that holds a newline or is wider than 80 cells, on its question step and before its

@@ -561,6 +561,8 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   - The Claude Code screen check is proven on 2.1.333 and 2.1.334. It accepts the dim `│ ` bar that
     Claude Code draws before each line of a question text wider than 80 cells (or with a line
     break), on the question step and on the Review heading, only when every line of that text has it.
+    A question text can take up to 12 screen lines: the terminal behind the chat view can be about
+    70 columns wide, where a text of about 300 characters takes 5 lines.
   - Limit: the screen check fails closed whenever the dialog screen cannot be confirmed (a narrow,
     wrapped, clipped, or scrolled terminal, a preview box, another version of the program, or an
     incomplete read) and sends nothing; **Submit** also cannot see a keystroke typed in the

@@ -1850,3 +1850,62 @@ test("Claude Code bar before an option row, on only some lines of a question tex
   assert.equal(verifyQuestionScreenStep({ harness: "pi", question: { questions: piQs }, screenText: REAL_SCREENS.pi2qStart }).ok, true);
   assert.equal(verifyQuestionScreenStep({ harness: "pi", question: { questions: piQs }, screenText: piBarred }).reason, "screen_question_mismatch");
 });
+
+// Dialog part of a real Claude Code 2.1.334 screen of the owner's pane while the chat view was shown:
+// the terminal was 70 columns wide, and the question text takes 5 lines (tenant-pi ticket 485).
+test("Claude Code question text of 5 lines in a 70-column terminal passes at the start, and 13 lines are refused", () => {
+  const RULE_70 = "─".repeat(70);
+  const questions = [
+    {
+      question: "[A] The capture of the last dialog did not run, so this dialog repeats it: a background command now reads the screen of this pane while the dialog is open. Its question text is wider than 80 cells, as in the dialogs that the card refused. Press Send answer in the card first, then tell me here what the card did?",
+      header: "Card test 3",
+      multiSelect: false,
+      options: [
+        { label: "The card showed the error", description: "The red line \"Could not confirm this dialog is at its start on screen\" came again, and you answered in the terminal." },
+        { label: "The card sent the answers", description: "No error line came, and the dialog closed after Send answer." },
+      ],
+    },
+    {
+      question: "Pick a size?",
+      header: "Capture",
+      multiSelect: false,
+      options: [{ label: "Yes", description: "Yes." }, { label: "No", description: "No." }],
+    },
+  ];
+  const screen = (questionLines) => [
+    RULE_70,
+    "←  ☐ Card test 3  ☐ Capture  ✔ Submit  →",
+    "",
+    ...questionLines,
+    "",
+    "❯ 1. The card showed the error",
+    "     The red line \"Could not confirm this dialog is at its start on",
+    "     screen\" came again, and you answered in the terminal.",
+    "  2. The card sent the answers",
+    "     No error line came, and the dialog closed after Send answer.",
+    "  3. Type something.",
+    RULE_70,
+    "  4. Chat about this",
+    "",
+    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+  ].join("\n");
+  const captured = [
+    "│ [A] The capture of the last dialog did not run, so this dialog",
+    "│ repeats it: a background command now reads the screen of this pane",
+    "│ while the dialog is open. Its question text is wider than 80 cells,",
+    "│ as in the dialogs that the card refused. Press Send answer in the",
+    "│ card first, then tell me here what the card did?",
+  ];
+  const step = { kind: "question", questionIndex: 0 };
+  assert.deepEqual(
+    verifyQuestionScreenStep({ harness: "claude", question: { questions }, screenText: screen(captured), step }),
+    { ok: true },
+  );
+  const words = questions[0].question.split(" ");
+  const thirteen = Array.from({ length: 13 }, (_, i) => `│ ${words.slice(i * 5, i === 12 ? undefined : i * 5 + 5).join(" ")}`);
+  assert.equal(thirteen.map((l) => l.slice(2)).join(" "), questions[0].question);
+  assert.equal(
+    verifyQuestionScreenStep({ harness: "claude", question: { questions }, screenText: screen(thirteen), step }).reason,
+    "screen_unrecognized",
+  );
+});
