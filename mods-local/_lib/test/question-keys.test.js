@@ -10,6 +10,7 @@ import {
   probeKeysConditionsSupport,
   sendQuestionKeySequence,
   sendQuestionKeys,
+  verifyQuestionScreenStep,
 } from "../question-keys.js";
 import { nodes } from "../a2ui/tree.js";
 import { buildTurnBoxItems } from "../../chat-pane/folded-history.js";
@@ -553,6 +554,212 @@ const REAL_SCREENS = {
     "❯ 1. Submit answers",
     "  2. Cancel",
     " Enter to select · ↑/↓ to navigate · n to add a note · Esc to cancel",
+  ].join("\n"),
+};
+
+// Dialog part of real Claude Code 2.1.334 screens (`hc read --json --lines 0`) recorded in sandbox `qbar`
+// (tenant-pi ticket 485). Claude Code draws `│ ` before each line of a question text over 80 cells.
+const RULE_100 = "─".repeat(100);
+const RULE_200 = "─".repeat(200);
+const BAR_LONG_A = "[A] The nightly build of the demo project finished, but the new report page is not live yet. An install replaces the report folder in the config directory of the app and needs a closed main window (all panes of the window close for some seconds; a backup is made; the reverse step is the rollback command of the tool). Install the new page now?";
+const BAR_LONG_B = "[B] The release of the sample library waits for one more check. The check reads each test file of the library again and writes a short record of the result (it takes about two minutes; nothing is sent to another computer; the old record stays in place; a failed check stops the release). Run the check before the release?";
+const BAR_LONG_M = "Which parts of the demo project should the next nightly build include? Each part adds some minutes to the build, and a part that is not picked keeps its last good copy from the earlier build (the copies stay on this computer; nothing is deleted; a later build can pick the part again, and the list can change).";
+const BAR_MEDIUM = "The nightly build of the demo project finished and the new report page is ready; should the install run now while the main window is open?";
+const BAR_SCREENS = {
+  claudeBar2qStart200: [
+    RULE_200,
+    "←  ☐ Install  ☐ Check  ✔ Submit  →",
+    "",
+    "│ [A] The nightly build of the demo project finished, but the new report page is not live yet. An install replaces the report folder in the config directory of the app and needs a closed main window",
+    "│ (all panes of the window close for some seconds; a backup is made; the reverse step is the rollback command of the tool). Install the new page now?",
+    "",
+    "❯ 1. Install now",
+    "     The window closes and opens again.",
+    "  2. Not now",
+    "     The report page stays as it is.",
+    "  3. I close it myself",
+    "     You close the window, then the install runs.",
+    "  4. Type something.",
+    RULE_200,
+    "  5. Chat about this",
+    "",
+    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+  ].join("\n"),
+  claudeBar2qQ2At200: [
+    RULE_200,
+    "←  ☒ Install  ☐ Check  ✔ Submit  →",
+    "",
+    "│ [B] The release of the sample library waits for one more check. The check reads each test file of the library again and writes a short record of the result (it takes about two minutes; nothing is",
+    "│ sent to another computer; the old record stays in place; a failed check stops the release). Run the check before the release?",
+    "",
+    "❯ 1. Run the check",
+    "     About two minutes.",
+    "  2. Skip it",
+    "     The release goes on without it.",
+    "  3. Type something.",
+    RULE_200,
+    "  4. Chat about this",
+    "",
+    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+  ].join("\n"),
+  claudeBar2qReview200: [
+    RULE_200,
+    "←  ☒ Install  ☒ Check  ✔ Submit  →",
+    "",
+    "Review your answers",
+    "",
+    " │ ● [A] The nightly build of the demo project finished, but the new report page is not live yet. An install replaces the report folder in the config directory of the app and needs a closed main",
+    " │   window (all panes of the window close for some seconds; a backup is made; the reverse step is the rollback command of the tool). Install the new page now?",
+    "   → Not now",
+    " │ ● [B] The release of the sample library waits for one more check. The check reads each test file of the library again and writes a short record of the result (it takes about two minutes; nothing is",
+    " │   sent to another computer; the old record stays in place; a failed check stops the release). Run the check before the release?",
+    "   → Run the check",
+    "",
+    "❯ 1. Submit answers",
+    "  2. Cancel",
+  ].join("\n"),
+  claudeBar2qStart100: [
+    RULE_100,
+    "←  ☐ Install  ☐ Check  ✔ Submit  →",
+    "",
+    "│ [A] The nightly build of the demo project finished, but the new report page is not live yet. An",
+    "│ install replaces the report folder in the config directory of the app and needs a closed main",
+    "│ window (all panes of the window close for some seconds; a backup is made; the reverse step is the",
+    "│ rollback command of the tool). Install the new page now?",
+    "",
+    "❯ 1. Install now",
+    "     The window closes and opens again.",
+    "  2. Not now",
+    "     The report page stays as it is.",
+    "  3. I close it myself",
+    "     You close the window, then the install runs.",
+    "  4. Type something.",
+    RULE_100,
+    "  5. Chat about this",
+    "",
+    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+  ].join("\n"),
+  claudeBar2qQ2At100: [
+    RULE_100,
+    "←  ☒ Install  ☐ Check  ✔ Submit  →",
+    "",
+    "│ [B] The release of the sample library waits for one more check. The check reads each test file of",
+    "│ the library again and writes a short record of the result (it takes about two minutes; nothing is",
+    "│ sent to another computer; the old record stays in place; a failed check stops the release). Run",
+    "│ the check before the release?",
+    "",
+    "❯ 1. Run the check",
+    "     About two minutes.",
+    "  2. Skip it",
+    "     The release goes on without it.",
+    "  3. Type something.",
+    RULE_100,
+    "  4. Chat about this",
+    "",
+    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+  ].join("\n"),
+  claudeBar2qReview100: [
+    RULE_100,
+    "←  ☒ Install  ☒ Check  ✔ Submit  →",
+    "",
+    "Review your answers",
+    "",
+    " │ ● [A] The nightly build of the demo project finished, but the new report page is not live yet. An",
+    " │   install replaces the report folder in the config directory of the app and needs a closed main",
+    " │   window (all panes of the window close for some seconds; a backup is made; the reverse step is",
+    " │   the rollback command of the tool). Install the new page now?",
+    "   → Not now",
+    " │ ● [B] The release of the sample library waits for one more check. The check reads each test file",
+    " │   of the library again and writes a short record of the result (it takes about two minutes;",
+    " │   nothing is sent to another computer; the old record stays in place; a failed check stops the",
+    " │   release). Run the check before the release?",
+    "   → Run the check",
+    "",
+    "❯ 1. Submit answers",
+    "  2. Cancel",
+  ].join("\n"),
+  claudeBarMultiStart100: [
+    RULE_100,
+    "←  ☐ Parts  ✔ Submit  →",
+    "",
+    "│ Which parts of the demo project should the next nightly build include? Each part adds some minutes",
+    "│ to the build, and a part that is not picked keeps its last good copy from the earlier build (the",
+    "│ copies stay on this computer; nothing is deleted; a later build can pick the part again, and the",
+    "│ list can change).",
+    "",
+    "❯ 1. [ ] Reports",
+    "         The report pages.",
+    "  2. [ ] Docs",
+    "         The manual and the guide.",
+    "  3. [ ] Samples",
+    "         The sample programs.",
+    "  4. [ ] Type something",
+    "     Submit",
+    RULE_100,
+    "  5. Chat about this",
+    "",
+    "Enter to select · ↑/↓ to navigate · Esc to cancel",
+  ].join("\n"),
+  claudeBarMultiReview100: [
+    RULE_100,
+    "←  ☒ Parts  ✔ Submit  →",
+    "",
+    "Review your answers",
+    "",
+    " │ ● Which parts of the demo project should the next nightly build include? Each part adds some",
+    " │   minutes to the build, and a part that is not picked keeps its last good copy from the earlier",
+    " │   build (the copies stay on this computer; nothing is deleted; a later build can pick the part",
+    " │   again, and the list can change).",
+    "   → Reports, Samples",
+    "",
+    "❯ 1. Submit answers",
+    "  2. Cancel",
+  ].join("\n"),
+  claudeBarMediumStart200: [
+    RULE_200,
+    "←  ☐ Medium  ☐ Size  ✔ Submit  →",
+    "",
+    "│ The nightly build of the demo project finished and the new report page is ready; should the install run now while the main window is open?",
+    "",
+    "❯ 1. Install now",
+    "     The window closes and opens again.",
+    "  2. Not now",
+    "     Nothing changes.",
+    "  3. Type something.",
+    RULE_200,
+    "  4. Chat about this",
+    "",
+    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+  ].join("\n"),
+  claudeBarMediumQ2At200: [
+    RULE_200,
+    "←  ☒ Medium  ☐ Size  ✔ Submit  →",
+    "",
+    "Pick a size?",
+    "",
+    "❯ 1. Small",
+    "     Compact",
+    "  2. Large",
+    "     Spacious",
+    "  3. Type something.",
+    RULE_200,
+    "  4. Chat about this",
+    "",
+    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
+  ].join("\n"),
+  claudeBarMediumReview200: [
+    RULE_200,
+    "←  ☒ Medium  ☒ Size  ✔ Submit  →",
+    "",
+    "Review your answers",
+    "",
+    " │ ● The nightly build of the demo project finished and the new report page is ready; should the install run now while the main window is open?",
+    "   → Install now",
+    " ● Pick a size?",
+    "   → Large",
+    "",
+    "❯ 1. Submit answers",
+    "  2. Cancel",
   ].join("\n"),
 };
 
@@ -1495,4 +1702,151 @@ test("recorded start screens let proven Claude Code and Pi key sequences run and
   });
   assert.equal(singleOut.sent, true);
   assert.equal(singleCalls.some((a) => a[0] === "read"), false);
+});
+
+const BAR_INSTALL_QUESTION = {
+  question: BAR_LONG_A,
+  header: "Install",
+  multiSelect: false,
+  options: [
+    { label: "Install now", description: "The window closes and opens again." },
+    { label: "Not now", description: "The report page stays as it is." },
+    { label: "I close it myself", description: "You close the window, then the install runs." },
+  ],
+};
+const BAR_TWO_LONG_QS = [
+  BAR_INSTALL_QUESTION,
+  {
+    question: BAR_LONG_B,
+    header: "Check",
+    multiSelect: false,
+    options: [
+      { label: "Run the check", description: "About two minutes." },
+      { label: "Skip it", description: "The release goes on without it." },
+    ],
+  },
+];
+
+test("Claude Code bar before a question text over 80 cells passes at the start, at question switches and on Review, and the card sends its key plan", async () => {
+  const longMultiQs = [{
+    question: BAR_LONG_M,
+    header: "Parts",
+    multiSelect: true,
+    options: [
+      { label: "Reports", description: "The report pages." },
+      { label: "Docs", description: "The manual and the guide." },
+      { label: "Samples", description: "The sample programs." },
+    ],
+  }];
+  const mediumThenShortQs = [
+    {
+      question: BAR_MEDIUM,
+      header: "Medium",
+      multiSelect: false,
+      options: [
+        { label: "Install now", description: "The window closes and opens again." },
+        { label: "Not now", description: "Nothing changes." },
+      ],
+    },
+    {
+      question: "Pick a size?",
+      header: "Size",
+      multiSelect: false,
+      options: [{ label: "Small", description: "Compact" }, { label: "Large", description: "Spacious" }],
+    },
+  ];
+  const cases = [
+    ["2 long questions, 200 columns", BAR_TWO_LONG_QS, [1, 0], ["2", "1", "enter"], [BAR_SCREENS.claudeBar2qStart200, BAR_SCREENS.claudeBar2qQ2At200, BAR_SCREENS.claudeBar2qReview200]],
+    ["2 long questions, 100 columns (4 lines each)", BAR_TWO_LONG_QS, [1, 0], ["2", "1", "enter"], [BAR_SCREENS.claudeBar2qStart100, BAR_SCREENS.claudeBar2qQ2At100, BAR_SCREENS.claudeBar2qReview100]],
+    ["1 long multi-select, 100 columns", longMultiQs, [[0, 2]], ["1", "3", "tab", "enter"], [BAR_SCREENS.claudeBarMultiStart100, BAR_SCREENS.claudeBarMultiReview100]],
+    ["1 barred line, then a question with no bar, 200 columns", mediumThenShortQs, [0, 1], ["1", "2", "enter"], [BAR_SCREENS.claudeBarMediumStart200, BAR_SCREENS.claudeBarMediumQ2At200, BAR_SCREENS.claudeBarMediumReview200]],
+  ];
+
+  for (const [label, questions, picks, expectedKeys, screens] of cases) {
+    const snap = parseTranscript(claudePendingLines({ questions }));
+    const card = snap.turns[0].items[0];
+    const target = targetOf("claude");
+    const keyCalls = [];
+    let readIdx = 0;
+    const out = await deliverQuestionAnswers({
+      boundAddress: "t8",
+      expectedInstanceKey: target.instanceKey,
+      expectedSession: EXPECT,
+      cardItemKey: card.itemKey,
+      cardCallId: card.id,
+      picks,
+      readFresh: async () => ({ target, verifiedSession: SESSION, turns: snap.turns }),
+      hcFn: async (args) => {
+        if (args[0] === "read") {
+          const text = screens[Math.min(readIdx, screens.length - 1)];
+          readIdx += 1;
+          return hcReadJson(text);
+        }
+        keyCalls.push(args);
+        return { code: 0, stdout: JSON.stringify({ status: "blocked", turn: 1 }), stderr: "" };
+      },
+    });
+    assert.equal(out.sent, true, label);
+    assert.equal(readIdx, screens.length, `${label} reads each step`);
+    assert.deepEqual(
+      keyCalls,
+      expectedKeys.map((k) => [
+        "keys", "--json", "--if-blocked", "question", "--if-app", "claude-code", "--if-record", `desktop-chat=${SID}`, "--", "t8", k,
+      ]),
+      label,
+    );
+  }
+});
+
+test("Claude Code bar before an option row, on only some lines of a question text, on a Review answer line, or on a Pi screen is refused", async () => {
+  const snap = parseTranscript(claudePendingLines({ questions: BAR_TWO_LONG_QS }));
+  const card = snap.turns[0].items[0];
+  const target = targetOf("claude");
+  const start = BAR_SCREENS.claudeBar2qStart200;
+  for (const [label, screenText] of [
+    ["bar before option row 1", start.replace("❯ 1. Install now", "│ ❯ 1. Install now")],
+    ["bar before option row 2", start.replace("  2. Not now", "│   2. Not now")],
+    ["bar on only the first question line", start.replace("│ (all panes", "(all panes")],
+  ]) {
+    const keyCalls = [];
+    const out = await deliverQuestionAnswers({
+      boundAddress: "t8",
+      expectedInstanceKey: target.instanceKey,
+      expectedSession: EXPECT,
+      cardItemKey: card.itemKey,
+      cardCallId: card.id,
+      picks: [1, 0],
+      readFresh: async () => ({ target, verifiedSession: SESSION, turns: snap.turns }),
+      hcFn: async (args) => {
+        if (args[0] === "read") return hcReadJson(screenText);
+        keyCalls.push(args);
+        return { code: 0, stdout: "{}", stderr: "" };
+      },
+    });
+    assert.notEqual(screenText, start, label);
+    assert.equal(out.sent, false, label);
+    assert.equal(out.stoppedMidSequence, false, label);
+    assert.deepEqual(keyCalls, [], `${label} sends zero hc keys`);
+  }
+
+  const review = BAR_SCREENS.claudeBar2qReview200;
+  const reviewStep = { kind: "review", picks: [1, 0] };
+  for (const [label, screenText] of [
+    ["bar before a Review answer line", review.replace("   → Not now", " │ → Not now")],
+    ["bar on only the first line of a Review heading", review.replace(" │   window (all panes", "     window (all panes")],
+  ]) {
+    assert.notEqual(screenText, review, label);
+    const res = verifyQuestionScreenStep({ harness: "claude", question: { questions: BAR_TWO_LONG_QS }, screenText, step: reviewStep });
+    assert.equal(res.reason, "screen_review_mismatch", label);
+  }
+
+  // The bar is accepted for Claude Code only: the same bar on a Pi screen stays a mismatch.
+  const piQs = [
+    { question: "Pick a color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Warm primary" }, { label: "Blue", description: "Cool primary" }] },
+    { question: "Pick a size?", header: "Size", multiSelect: false, options: [{ label: "Small", description: "Compact" }, { label: "Medium", description: "Standard" }, { label: "Large", description: "Spacious" }] },
+  ];
+  const piBarred = REAL_SCREENS.pi2qStart.replace(" Pick a color?", "│ Pick a color?");
+  assert.notEqual(piBarred, REAL_SCREENS.pi2qStart);
+  assert.equal(verifyQuestionScreenStep({ harness: "pi", question: { questions: piQs }, screenText: REAL_SCREENS.pi2qStart }).ok, true);
+  assert.equal(verifyQuestionScreenStep({ harness: "pi", question: { questions: piQs }, screenText: piBarred }).reason, "screen_question_mismatch");
 });

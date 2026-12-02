@@ -34,6 +34,10 @@ const SUBMIT_ANSWERS_RE = /^(\s*)(❯)?\s*1\.\s+Submit answers\s*$/;
 const CANCEL_ANSWERS_RE = /^(\s*)(❯)?\s*2\.\s+Cancel\s*$/;
 const MAX_QUESTION_WRAP_LINES = 4;
 const MAX_DESCRIPTION_WRAP_LINES = 8;
+// Claude Code (2.1.331 to 2.1.334 at least) draws a dim left bar and one space before each line of a
+// question text that holds a newline or is wider than 80 cells, on its question step and before its
+// Review heading. Accepted only there, on every line of that text at once.
+const CLAUDE_GUTTER = "│ ";
 
 function normText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim();
@@ -220,7 +224,13 @@ function verifyQuestionBody({
   if (firstOptIdx <= 0) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
 
   // Verify question text above option 1.
-  const qLines = slice.slice(0, firstOptIdx).map((l) => l.trim()).filter(Boolean);
+  let qLines = slice.slice(0, firstOptIdx).map((l) => l.trim()).filter(Boolean);
+  if (harness === "claude" && qLines.some((l) => l.startsWith(CLAUDE_GUTTER))) {
+    if (!qLines.every((l) => l.startsWith(CLAUDE_GUTTER))) {
+      return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+    }
+    qLines = qLines.map((l) => l.slice(CLAUDE_GUTTER.length));
+  }
   if (qLines.length === 0 || qLines.length > MAX_QUESTION_WRAP_LINES) {
     return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
   }
@@ -408,18 +418,21 @@ function verifyTabBar({ line, questions, answeredCount, uncheckedMark, checkedMa
   return fail("screen_tab_mismatch", SCREEN_UNRECOGNIZED_LINE);
 }
 
-function verifyReviewSummaryLines({ lines, questions, picks, labelOf }) {
+function verifyReviewSummaryLines({ lines, questions, picks, labelOf, claudeGutter = false }) {
   if (!Array.isArray(picks) || picks.length !== questions.length) {
     return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
   }
   const entries = [];
   for (const raw of lines) {
-    const t = normText(raw);
+    let t = normText(raw);
     if (!t) continue;
+    // Claude Code bars each line of a heading, never an answer line; a mix in one heading is refused.
+    const barred = claudeGutter && t.startsWith(CLAUDE_GUTTER);
+    if (barred) t = t.slice(CLAUDE_GUTTER.length);
     if (t.startsWith("● ")) {
-      entries.push({ heading: t.slice(2).trim(), answer: null });
+      entries.push({ heading: t.slice(2).trim(), answer: null, barred });
     } else if (t.startsWith("→ ")) {
-      if (entries.length === 0 || entries[entries.length - 1].answer !== null) {
+      if (barred || entries.length === 0 || entries[entries.length - 1].answer !== null) {
         return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
       }
       entries[entries.length - 1].answer = t.slice(2).trim();
@@ -429,6 +442,9 @@ function verifyReviewSummaryLines({ lines, questions, picks, labelOf }) {
         return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
       }
       const cur = entries[entries.length - 1];
+      if (cur.answer === null ? barred !== cur.barred : barred) {
+        return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
+      }
       if (cur.answer === null) cur.heading = `${cur.heading} ${t}`.trim();
       else cur.answer = `${cur.answer} ${t}`.trim();
     } else {
@@ -450,7 +466,8 @@ function verifyReviewSummaryLines({ lines, questions, picks, labelOf }) {
 }
 
 /**
- * Pure fail-closed verifier for Claude Code `AskUserQuestion` screens (proven on v2.1.333).
+ * Pure fail-closed verifier for Claude Code `AskUserQuestion` screens (proven on v2.1.333 and,
+ * with the `│ ` bar before each line of a question text wider than 80 cells, on v2.1.334).
  * Supports:
  * - `step = { kind: "question", questionIndex }`: verifies active question `questionIndex`
  *   (all earlier tabs `☒`, current and later tabs `☐`, question text + options + untouched
@@ -501,6 +518,7 @@ export function verifyClaudeQuestionScreen({ question, screenText, step = { kind
       questions: qs,
       picks: step.picks,
       labelOf: (q) => normText(q?.question),
+      claudeGutter: true,
     });
   }
 

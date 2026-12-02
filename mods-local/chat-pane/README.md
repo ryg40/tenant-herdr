@@ -558,6 +558,9 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
     a sequence stops partway through, the card stops at once, sends no more keys (never `Esc`),
     shows the error, and offers only **Finish in the terminal** (no retry).
   - Unproven harnesses (`agy`), >9 options, and free-text/Other answers stay in the terminal.
+  - The Claude Code screen check is proven on 2.1.333 and 2.1.334. It accepts the dim `│ ` bar that
+    Claude Code draws before each line of a question text wider than 80 cells (or with a line
+    break), on the question step and on the Review heading, only when every line of that text has it.
   - Limit: the screen check fails closed whenever the dialog screen cannot be confirmed (a narrow,
     wrapped, clipped, or scrolled terminal, a preview box, another version of the program, or an
     incomplete read) and sends nothing; **Submit** also cannot see a keystroke typed in the
