@@ -52,7 +52,9 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
   program text on another machine, including `--pid` and `--shell-pid` for agy and for the
   Claude Code no-record fallback.
 - `chat-target.js`: terminal address splitting, live agent classification, `desktop-chat` record
-  reading, and terminal session metadata shared with `timeline-panel`.
+  reading, and terminal session metadata shared with `timeline-panel`. `foregroundAgentKind` (the
+  chat bridge uses it) gives the agent kind that the process in front shows itself by its name or
+  command line, never by the agent's report.
 - `markdown.js`: theme hex color normalization, link filtering (`openExternalUrl`), and converting
   Markdown images to links (`imagesAsLinks`) for `TextView.markdown`.
 - `transcript.js`: the parser of Claude Code and Pi transcripts and of agy logs, including the
@@ -72,6 +74,12 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
   refusal lines.
 - `deliver.js`: the conditions of a follow-up from the agent's own report (nothing goes to a
   `blocked` agent), and the last check of the session before the send.
+- `stop.js`: the stop of a turn (used by the chat bridge and the picked chat-mode composer): a new `hc get` of the same address (or a
+  new read that the caller made and checked), then `hc interrupt` only while the agent reports
+  `working` and its `desktop-chat` record names the chat's session. `accepted` needs the full
+  receipt of the core (a known word and the key); an answer that can come after the key, such as
+  `unavailable`, is `unconfirmed`. `hc interrupt` has no condition option, so a change between the
+  read and the key is not caught.
 - `question-keys.js` and `question-screen.js`: the pure guard, terminal-screen verifiers,
   condition builder, and guarded `hc keys` sequence sender for answering live question cards in
   proven harnesses (`pi` and `claude`) with a hard key allowlist (`1`–`9`, `tab`, `up`, `enter`;
@@ -88,16 +96,188 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
   and offer only **Finish in the terminal** with no retry.
 
 The rest stays in `chat-pane`: the default `Boxes` view (`boxes.js`, `boxes-view.js`), the
-`Classic` view (`render.js`), chat mode (`folded-history.js`, `folded-view.js`, `question-card.js`,
-`queued-messages.js`),
+`Classic` view (`render.js`), chat mode (`folded-history.js`, `folded-view.js`, `thread-format.js`,
+`thread-view.js`, `chat-theme.js`, `question-card.js`, `queued-messages.js`, `composer-stop.js`),
 the shared composer key rules (`composer-keys.js`), the target binding (`target.js`), the host bridge
 (`host.js`), the draft launch, and the two files that report a session (`pi-session.js` and
 `claude-session.py`): a launch finds them in the installed `chat-pane` of the space's machine.
 The icons `arrow-up.svg`, `arrow-down.svg`, and `copy.svg` use Lucide shapes (ISC License).
 The tests of the shared modules are in `mods-local/_lib/test/` (`chat-read.test.js`,
 `chat-readers.test.js`, `transcript.test.js`, `send-safety.test.js`, `question-keys.test.js`,
-`agy-reader.test.js`).
+`agy-reader.test.js`, `stop.test.js`).
 `scripts/test-mods --unit` runs them with the tests of `chat-pane`.
+
+## Chat bridge (outside the app)
+
+`bridge/` is a headless Node program: the chat logic of this fork outside the app. It needs no
+window, opens no network port, sends nothing over the network and has no npm dependency. It loads
+the shared modules of `_lib` and `target.js` unchanged, it asks `hc` for the terminals, and it sends
+a prompt or the stop key through `hc`. It has
+two modes, and `docs/chat-stream.md` of the repository is the contract of what they write (version 1):
+
+```sh
+node <Herdr home>/mods/chat-pane/bridge/main.mjs list
+node <Herdr home>/mods/chat-pane/bridge/main.mjs stream <terminal address>
+```
+
+### The mode `list`
+
+It prints one JSON document and ends with exit code 0: each live terminal of this core and of its
+connected machines.
+
+```json
+{ "v": 1, "terminals": [ { "address": "t7", "name": "worker-1", "machine": null, "agent": "claude-code",
+  "state": "working", "chat": "record", "can_send": true, "title": "Fix the tests", "cwd": "/home/me/repo" } ] }
+```
+
+- `machine`: null for this machine. `name`, `title` and `cwd` are null when the terminal has none.
+- `agent`: `claude-code` or `pi`, else the app that the program reports, else null (a shell).
+- `state`: the state that the agent itself reports (`idle`, `working`, `done`, `blocked`, `error`),
+  else null.
+- `chat`: `record` when the `desktop-chat` record of the terminal names its session, `guessed` for
+  Claude Code or Pi without that record (only a guess can find the session: the list does not look
+  for its session file and does not say that one exists), `none` for each other terminal and for a
+  record that the chat cannot use.
+- `can_send`: true for a `record` on this machine whose session file the reader finds. A new
+  session has no file before its first prompt: false then. It does not follow the state: a
+  `blocked` agent keeps it, and a send to it is refused then.
+
+Standard output holds only JSON. On a failure it holds one line
+`{"type":"error","code":...,"text":...,"fatal":true}`, and the exit code is not 0. The codes are
+`no_hc` (no `hc` on the `PATH`), `no_core` (no core answers), `hc_failed`, `hc_timeout` (no
+terminals within 4 s), `unsupported` (a system where the bridge cannot keep `hc` from starting a
+core, such as Windows), `old_node`, `usage` (exit code 2) and `internal`. Each other text, also
+that of `hc`, goes to standard error.
+
+### The mode `stream`
+
+It writes the session of one terminal as JSON lines: `hello`, a snapshot of the last 30 turns, then
+each new or changed item and each change of the agent state, until its standard input closes, it
+gets SIGTERM, or the terminal ends. `test/fixtures/chat-stream-v1.jsonl` is a recorded session with
+made-up texts.
+
+- The state and the session record come from one child `hc events --terminal <address>`. Its first
+  line holds the terminal, and the bridge applies each later change to it. The stream runs no
+  `hc get`: from an agent's terminal, that marks a terminal as seen by its parent. A command runs
+  its `hc` as from no terminal (see below).
+- The session is read again each second while the agent works or waits for an answer, each 3 seconds
+  else, and at once when the state or the record changes. While the agent works, a new line of the
+  session file shows in about a second. The rules of the read are those of `pollOnce` in `main.js`.
+- The parser has no events. The bridge compares the turns after each read and writes what is new or
+  changed. It also decides that a turn is over: the next turn starts, or the agent does not work, runs
+  no tool, and reported its state at least one second before the read.
+- When the terminal ends, the bridge reads the session one last time, for at most 1 second, before it
+  writes `exit`: the last entry often comes after the last read. It ends at once when its standard input
+  closes and on a signal.
+- A record of another session gives `session.changed` and a new snapshot. A record that goes away
+  alone changes nothing: `/clear` and `/new` clear it before the next one comes.
+- A terminal without a record streams read-only, with the session that the reader guesses. A terminal
+  on another machine is refused.
+- A record whose session has no file yet (a new session before its first prompt) streams read-only
+  with `read_only_reason` `no_session_file`. When the file of that session appears, one more `hello`
+  says `can_send` true, but not after the terminal named another session. The first prompt of a new
+  session goes in the terminal.
+- Standard input is read as commands, one JSON object in each line: `prompt.send` (`id`, `text`) and
+  `turn.stop` (`id`). At most 32 of them wait, one runs at a time, and each one that waits gets its
+  answer before `exit`. Each line gets one `command.result`, with one exception: before `hello`, the
+  lines above the 32 that wait share one `command.result` with `id` null (`too many commands before
+  hello`), as `docs/chat-stream.md` says. A client matches the answers by `id`, not by their order,
+  and uses text IDs: a numeric `id` that is not a safe integer gets `refused` with `id` null.
+- The bridge binds each command, when it reads the line, to the session that the stream shows then
+  (after its `session.ready`), and to the process in front of its terminal then. The command acts only
+  while the stream still shows that session from the same file: it never follows a later session.
+- Both commands act only while the agent itself is in front: the process in front shows itself as the
+  agent by its name or command line (`foregroundAgentKind` of `_lib/chat-target.js`: `claude`, the Pi
+  names, `node .../pi`, or a shell wrapper whose command names the agent). The report and the record
+  do not prove it: the core can keep them after another program took the agent's place. A command is
+  refused when the stream saw the process in front change after it read the line, also when the new
+  `hc get` does not show that change.
+- `prompt.send` keeps the send rules of the chat view, unchanged: `deliverChecked` of `_lib/deliver.js`
+  (the reader checks the session file again, and a new `hc get` gives the terminal of this moment),
+  then `sendMessage` of `_lib/send.js` (`hc send --if <state> --if-app <app> --if-record
+  desktop-chat=<session>`). Nothing goes to a `blocked` agent, to a terminal whose record names
+  another session than the stream, after the session file changed, from a read-only stream, or with an
+  empty text, a text with a NUL or one above 60,000 bytes. Directly before `hc send`, the bridge checks
+  again that the stream shows the session with no change of the process in front, and that the
+  session file on disk, read through one open file, is the same file, not shorter than the part read,
+  and starts with the bytes that the verify-only read of `_lib/chat_read.py` checked up to the line
+  that names the session (its `head`). A send counts as refused only when the answer of `hc` proves
+  that nothing was typed; `unavailable` can come after typing, so it gives `unconfirmed`. Only a
+  receipt with `started: false` gives `the agent did not start working`.
+- `turn.stop` passes the same checks as a send (`deliverChecked`: the session file, a new `hc get`
+  with the same terminal instance and the same process in front, which shows itself as the agent,
+  the last check before the key), then runs
+  `hc interrupt` (`_lib/stop.js`) only when that read shows the state `working` and the record of the
+  stream; `accepted` carries the word of `hc interrupt` in `reason`.
+- The `hc` of a command runs without the `HC_TERMINAL_ID` of the program that started the bridge: the
+  core adds no sender tag to the text, so it does not show as a note of another agent. (A text that
+  itself looks like a note of `hc` still shows as one.) `docs/chat-stream.md` names each reason of a
+  refusal.
+
+### What it needs
+
+- Node 22.15 or later.
+- `hc` (herdr-core) on the `PATH`, with a running core. The bridge never starts a core, where `hc`
+  itself would start one. On a system with no runtime folder (no `XDG_RUNTIME_DIR` and no
+  `/run/user/<uid>`, such as macOS), set `HC_SOCKET` to the socket of the core: without it the
+  bridge answers `no_core` there.
+- `python3` on the `PATH` for a session read (`_lib/chat_read.py`). The mode `list` uses it only to
+  find the session file of each record on this machine.
+- The installed layout: `<Herdr home>/mods/chat-pane/bridge/` beside `<Herdr home>/mods/_lib/`. The
+  session reader comes from the same `mods/_lib` as the JavaScript.
+
+Its files: `main.mjs` (the modes), `host.mjs` (the module `herdr` for `_lib`: `appHome`, `exec` and
+`readTextFile` as in the app, for this machine only), `hc.mjs` (the lines of `hc events`, and the `hc`
+of a command),
+`terminals.mjs` (the map from a terminal of `hc` to the shape of the app and to its chat, and one
+terminal with its changes), `list.mjs` and `stream.mjs` (one for each mode), `session.mjs` (the read of
+a session), `thread.mjs` (the turns as lines), `commands.mjs` (standard input), `handlers.mjs` (the
+commands `prompt.send` and `turn.stop`), `lines.mjs` (lines end at the line feed only), `fit.mjs` (the
+size limit of a line) and `output.mjs`. The tests are `test/bridge.test.js`, with a fake `hc`, and
+`test/bridge-commands.test.js`, with a fake `hc` function.
+
+### The launcher `herdr-chat-bridge`
+
+servr of tenant-pi looks for the program `herdr-chat-bridge` on its `PATH` at each use. The install
+of the local mods writes it with one flag:
+
+```sh
+scripts/mods-local install --with-chat-bridge
+```
+
+- The launcher is `~/.local/bin/herdr-chat-bridge` (of the `HOME` of the run). `HOME` must be the
+  absolute path of a folder, and the real path of `~/.local/bin` must be inside the real path of
+  `HOME` and outside the real path of the Herdr home; else install names the folder, writes nothing
+  and exits 1. Install makes the missing folders of `~/.local/bin` with mode 0755 less the umask,
+  and leaves the mode of a folder that is there. It says one line when `node` or `~/.local/bin` is
+  not on the `PATH` (each entry as written: a literal `~` does not count).
+- It is a shell file with one command:
+  `exec node '<Herdr home>/mods/chat-pane/bridge/main.mjs' "$@"`. `exec` puts node in the place of
+  the shell, so a program that stops its child stops the bridge.
+- `scripts/mods-local diff --with-chat-bridge` and `install --with-chat-bridge --dry-run` name it and
+  write nothing. Without the flag, install writes nothing outside the Herdr home and leaves an earlier
+  launcher as it is.
+- The record of the Herdr home keeps the identity of the launcher (inode, times, mode) and its
+  content. Install never writes over a file at that path that it did not place for this Herdr home,
+  also not a copy with the same bytes: it names the file, writes nothing and exits 1.
+- The reverse step: `scripts/mods-local rollback` removes the launcher while it is the file that
+  install placed. Another file at that path stays, and rollback names it: also a copy with the same
+  bytes, and a file after a run that stopped before its record. Remove such a file by hand when it
+  is yours. Rollback with another `HOME` than the install skips the launcher, names it and exits 1.
+  The folder `~/.local/bin` stays.
+- A `scripts/mods-local` from before `--with-chat-bridge` refuses a record that holds the launcher.
+  Run `rollback` with the new tool first, and do not remove the record to get past the refusal.
+
+The launcher belongs to one Herdr home. With two homes, decide which home servr uses, and give the
+flag only to the install of that home. The install of the other home with the flag refuses, because
+the launcher is a file that its record did not write. To move the launcher to the other home:
+
+1. Remove it: run `scripts/mods-local rollback --home <first home>` (it rolls back the whole install
+   of that home), or move `~/.local/bin/herdr-chat-bridge` away by hand.
+2. Run `scripts/mods-local install --home <other home> --with-chat-bridge`.
+
+A later rollback of the first home leaves the launcher of the other home. The bridge of a home
+without the launcher runs as `node <Herdr home>/mods/chat-pane/bridge/main.mjs`.
 
 ## Opening the pane
 
@@ -187,19 +367,102 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   chat mode ("Folded history") for flipping any live agent terminal pane (Claude Code, Pi, or
   read-only agy) in place. Open it from the **Chat** button in `pane-local`, the command
   `flat-tabs.toggle-chat`, or the default key `ctrl-shift-m` (added to `keys.json` by
-  `scripts/mods-local install` when neither the key nor the command is bound there). Renders
-  one centered reading column with calm spacing: earlier turns as one quiet folded row each
-  (no `"You"` chip; prompt preview, tool count, state mark), and the newest turn and any clicked
-  older turn without an outer card box — compact right-aligned rounded user bubbles, plain
-  Markdown replies on the pane background with generous line height and framed code/tables,
-  one quiet clickable disclosure line per thinking block (`"Thought for 12 s"` when timestamps
-  measure a duration) and per tool group (`"Ran 3 commands"`), terminal text colors per harness
-  (`../_lib/harness-colors.js`), a hover **Copy** action on user and assistant messages, a
-  borderless working line with a soft breathing dot (using native `gpui-base` opacity motion),
-  and sticky-bottom scrolling with a floating **Jump to bottom** button when scrolled up.
-  Frame borders, backgrounds, and controls remain on app theme tokens so both the hairline and
-  pill looks stay consistent. A large rounded composer with a circular send button sits above
-  ops-footer layout v4 rows:
+  `scripts/mods-local install` when neither the key nor the command is bound there). Chat mode has
+  two theme-selected thread views sharing one centered reading column, earlier folded turns (one
+  quiet row each, clickable to expand), hover **Copy** actions, and sticky-bottom scrolling with a
+  floating **Jump to bottom** button when scrolled up:
+  - **Legacy themes** (`tokyo-pill`, `slate-glass`, `obsidian-hairline`, where `hasChatTokens` is
+    false; `folded-view.js`): draws the newest turn and clicked older turns with compact
+    right-aligned user bubbles, plain Markdown replies with framed code/tables, one clickable
+    disclosure line per thinking block (`"Thought for 12 s"` when timestamps measure a duration)
+    and per adjacent tool group (`"Ran 3 commands"`), terminal text colors per harness
+    (`../_lib/harness-colors.js`) on dark themes, a borderless working line with a soft breathing
+    dot (native `gpui-base` opacity motion), app theme tokens for frames/controls, and the 60-turn
+    starting window that grows on **Show earlier**.
+  - **Picked Torch Light Thread view** (`torch-light`, `statue-light`, `statue-dark`, `soft-day`,
+    where `hasChatTokens` is true; `thread-format.js`, `thread-view.js`): uses chat tokens only
+    (`chat-theme.js`, never harness colors) and renders the 56 px header band (agent mark,
+    agent/model/level, folder/branch line, live state with time or an explicit `Error` pill when
+    the agent reports `error`, `"N question(s)"` pill (sharing one blocked-question display selector
+    with picked cards that skips trailing non-closing background-task and skipped-entry notices,
+    capturing the rendered question and session at render time) that unfolds the turn and
+    reveals/scrolls to that exact pending question (cancelling the jump if the captured session or
+    question no longer matches) even outside the mounted window, and `Chat` / `Terminal` pill switch), the continuous vertical
+    thread line with one node per event row, borderless user bubbles, assistant Markdown with
+    numbered code blocks and header Copy buttons, individual one-click foldable thinking and tool
+    rows with chevrons (no tool grouping) whose disclosure keys are scoped per turn so folding or
+    unfolding another turn never moves open state, spinning nodes and live elapsed clocks for
+    running tools while the turn is active (unrelated notices such as skipped long entries or
+    background task notices leave them running; an interruption notice belonging to the turn marks
+    them `interrupted` in both expanded and folded picked turn summaries; closing a turn without
+    interruption evidence leaves unresolved tools in a static `no result` state in both expanded
+    rows and folded picked turn summaries, even when the turn has a reply, with no spinner,
+    running clock, or `interrupted` label), and dashed rails for queued bubbles. Edit and write
+    rows parse output lazily when opened (and cache the parsed result until the transcript
+    changes). Ordinary tool output draws a diff card only when each `@@` hunk has valid
+    safe-integer ranges (nonempty ranges start at line 1 or above) and satisfies its declared
+    old/new line counts without consuming file headers (`--- a/...`, `+++ b/...`, `diff --git ...`,
+    or a `---`/`+++` pair before `@@`) or hunk headers (`@@ ...`) (with a transcript-reader
+    `truncated` cut at EOF as the only exception for the last hunk); an invalid hunk and all text
+    after it stay plain output, and `(+N -M)` count hints count only on a single-line edit summary
+    (`Updated <path> (+N -M)`). Explicit `item.diff` fields also accept strict numbered (1-based
+    safe-integer) or bare patches (leaving unknown line numbers blank and keeping body lines such
+    as `--- old` and `+++ new`). File boundaries, hunk descriptions (text after the second `@@`),
+    `\ No newline at end of file`, and git extended headers (`index`, similarity/dissimilarity
+    index, mode, rename/copy, and `Binary files ... differ` notices) stay visible as unnumbered
+    metadata rows without counting as source lines; a file section with no hunk is drawn only
+    beside a valid hunk for a complete metadata-only change (`old mode` + `new mode`, a
+    rename/copy `from`/`to` pair, `Binary files ... differ`, or `index` with `new file mode` or
+    `deleted file mode`, with no `---`/`+++` pair or unpaired header line). Ambiguous headers,
+    text outside hunks, and header-shaped text after the last hunk stay in the separate plain
+    output box; a final trailing newline is not counted as a context row; and capped or
+    reader-truncated patches report partial counts. Ordinary signed or numbered output,
+    summary-only responses, and failed edit diagnostics render as plain output. For 1,000+ row threads, the view starts on the latest
+    `120` rows and moves a bounded sliding window (up to `160` mounted rows, stepping by `80` with
+    **Show earlier** and **Show newer**). While unpinned, the window anchors to a row estimated to
+    be in the current viewport (from measured content/viewport bounds when available, preserving
+    its window offset) and keeps the previously-latest turn expanded without inserting an
+    older-turn heading, history bar, or earlier-page button above the reader when a new turn
+    arrives (clearing the auto-preserved state once the reader returns to the bottom or folds
+    older turns, and moving those turn IDs into `openTurns` when leaving the picked chat themes).
+  A large rounded composer with a circular send button sits above
+  ops-footer layout v4 rows. On the four chat themes (`torch-light`, `statue-light`, `statue-dark`,
+  `soft-day`), the chat-mode composer aligns to the 760 px thread column with a top tray showing the
+  known pane values (model, thinking level, folder, Git branch with changed count when known for the
+  current folder, and pane address; unknown values are omitted), a roomy text area with a queue/send
+  hint line, a 38 px round send button (off when empty or unready), and a **Stop** button shown only
+  while the agent reports `working` on a verified Claude Code or Pi session with its `desktop-chat`
+  record. The tray's changed count is the sum of the footer's staged, modified, and untracked
+  counters, so a file with both staged and unstaged changes counts twice, as in the footer. Clicking
+  **Stop** verifies the session file with the verify-only reader and a fresh `hc get` (matching
+  terminal identity, foreground process, and record path) and runs `stopTurn` from `../_lib/stop.js`
+  only while the button's session and turn stay live, shows the returned outcome (`stopped`,
+  `still_working`, `exited`, `unknown`, `refused` with its reason, or `unconfirmed`) in a calm line
+  above the composer while that scope still matches, and never sends a second key by itself. **Esc**
+  in the composer does not stop the agent: only the **Stop** button does. Legacy themes (`tokyo-pill`,
+  `slate-glass`, `obsidian-hairline`) keep the earlier chat-mode composer without the tray or
+  **Stop** button.
+  Footer below the composer:
+  - On the four chat themes (`torch-light`, `statue-light`, `statue-dark`, `soft-day`), the footer
+    aligns to the 760 px column on the muted ground with three terminal-style sections (model and
+    location live in the header band and composer tray):
+    1. **Context line**: `context`, `used/window` tokens, floored percentage (from the 0–1 clamped
+       ratio), and a stage badge (`PLAN` at 60%, `WARN` at 75%, `CRIT` at 90%; omitted below 60%
+       and when window size is unknown) from the same `contextStageForPercent` rule on the left,
+       with session `in`, `out`, `cache`, and cost totals on the right.
+    2. **Context bar**: 22 px proportional segments (`sys`, `prompt`, `assistant`, `think`, `tools`,
+       `free`) using `chatTokens(t)` (`seg_sys`..`seg_free`, `seg_ink`, `seg_ink_think`, all at
+       >= 4.5:1 contrast), with overhanging 60% (`plan`), 75% (`warn`), and 90% (`crit`) threshold
+       marks and labels derived from that same floored percentage and `contextStageForPercent` rule.
+    3. **Quota rows**: one single-line aligned row per account showing the first `cols` windows
+       that fit the pane width (1–3 slots) as 22 px filled meter boxes (`meter` / `meter_low`,
+       `"<window> <pct>% left"` or `"<window> n/a"`) and relative reset times beside each meter
+       when wide enough (`again.svg`), keeping remaining windows and full period/reset details in
+       the row hover tooltip.
+    With no context file and no quota files, the footer renders a calm empty state (`no context
+    file` / `No context data` and `quota  no quota data`) without failing.
+  - On legacy themes (`tokyo-pill`, `slate-glass`, `obsidian-hairline`), the footer keeps the
+    earlier 4-section ops-footer layout v4 unchanged:
   1. **Model row**: muted provider, model name, bold thinking level (`warning` for `high`/`xhigh`/`max`,
      `accent` for other levels, hidden when `off`), and right-aligned session token totals and cost.
   2. **Location row**: directory name, branch, Git facts (`staged`, `modified`, `untracked`,
@@ -259,8 +522,30 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   mod guard; on an `hc` or core without `--if-blocked`, live cards render read-only with
   **Answer in the terminal**. In proven harnesses (`pi` and `claude`) on a core that supports
   guarded keys:
-  - A live 1-question single-select card (1–9 options) sends its option digit on one click and waits
-    for the transcript to record the answer.
+  - On the four chat themes (`torch-light`, `statue-light`, `statue-dark`, `soft-day`), every live
+    inline question card renders with a colored head (`ask`, `ask_foreground`, `ask_label`,
+    `ask_muted`), numbered option rows with key hints, and a **Recommended** pill for any option
+    whose label ends with `"(Recommended)"` (showing the label without that suffix, passed through
+    A2UI `walkr_optionDetails`). Clicking an option or pressing a plain number key (`1`–`9` after
+    focusing the card or using the question pill, while the composer is not focused; startup never
+    steals focus) only selects it locally and sends no keys; option rows, the root digit handler,
+    and **Send answer** are bound to the rendered instance, transcript file, and question item
+    (and **Send answer** also checks the rendered draft revision/selection, refusing stale clicks
+    after a session or draft change). **Send answer** stays off until a selection is made and is
+    the single step that sends the guarded keys, with **Answer in the terminal** beside it. Before
+    the picked key command starts, the lock (scoped by terminal address, session, item key, and
+    call ID) is written and saved in `chat-pane.mode-state`; it is removed only on a proven
+    pre-dispatch refusal, and kept on `sent` or an unknown outcome (such as a throw, lost reply, or
+    mid-sequence stop) across remounts, transcript resets, incomplete reads, and instance-key drift
+    until the transcript reaches EOF without that pending question or the terminal switches to
+    another session, offering **Answer in the terminal** instead of a second Send if the outcome is
+    unknown or the wait window ends. When a trailing non-closing notice follows a live blocked question and the unchanged
+    send guard cannot prove it, the card stays live with **Answer in the terminal** only (and keeps
+    its draft) so it agrees with the header pill. Once answered, the card folds to one calm
+    `"You answered"` row naming the answer; clicking that row opens the full card read-only.
+  - On legacy themes (`tokyo-pill`, `slate-glass`, `obsidian-hairline`), a live 1-question
+    single-select card (1–9 options) keeps its 1-click send and earlier look, and answered cards
+    stay expanded read-only.
   - A live multi-question or multi-select card (1–9 options per question) collects picks locally in
     the card (sending nothing while picking) and enables a primary **Submit** button once every
     question has a pick; clicking **Submit** runs a fresh state and transcript read, reads the live
@@ -285,13 +570,16 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   buttons. For faster card loading, chat mode wakes its poll loop immediately on terminal status
   changes and local transcript folder updates (`watchFolder`), caches parsed transcripts across
   Terminal/Chat flips (rendering read-only on frame 1 until the fresh incremental poll verifies the
-  file), and memoizes folded turn lists and question card surfaces. In chat mode, a message that passes
-  the send guard renders in the thread immediately as a right-aligned user bubble (carrying a quiet
-  `"queued"` mark while the agent works on an earlier turn) and is replaced 1-to-1 once the
-  transcript holds it (`queued-messages.js`); refused, failed, or unconfirmed sends remove it
-  immediately, terminal exit or transcript switch clears the queue, and a confirmed queued message
-  whose agent returns to a non-`working` state expires after 30 seconds, at a fresh completed
-  transcript poll without pickup. Clicking **Terminal** (or running
+  file), and memoizes folded turn lists, picked thread projections, parsed diffs, and question card
+  surfaces. In chat mode, a message that passes the send guard renders in the thread immediately as
+  a right-aligned user bubble: when sent while the agent is working (`showQueuedMark: true`), it
+  carries a `"queued"` mark (and a dashed rail plus `"Queued"` / `"starts after this turn"` caption
+  on the picked view); when sent to an idle agent (`showQueuedMark: false`), it renders as a plain
+  user bubble with no `"Queued"` mark or dashed rail while waiting for the transcript to record it.
+  Each entry is replaced 1-to-1 once the transcript holds it (`queued-messages.js`); refused,
+  failed, or unconfirmed sends remove it immediately, terminal exit or transcript switch clears the
+  queue, and a confirmed queued message whose agent returns to a non-`working` state expires after
+  30 seconds, at a fresh completed transcript poll without pickup. Clicking **Terminal** (or running
   `flat-tabs.toggle-chat` again) closes only the chat mod pane, focuses `termPane` back in place,
   and restores the tab's pre-flip pane count and zoom state while keeping unsent draft text and
   opened turn/thinking state in `chat-pane.mode-state`. If the bound terminal exits while chat mode
@@ -310,6 +598,8 @@ In both chat mode and Desktop Chat composers:
 - **Enter** while an input method (IME) composition is active does not send.
 - **Enter** when the composer is empty/whitespace or when sending is disabled (for example a
   `blocked` or read-only agent) sends nothing and adds no new line.
+- **Esc** in the composer does not stop the agent; only the **Stop** button (in the picked
+  chat-mode composer) does.
 
 ## Header, view switch, Terminal button, and live status
 
@@ -585,17 +875,33 @@ its MIT copyright and permission notice.
   notice once the entry has a terminating newline, rather than split into fragments.
 - Remote read output budgets and helper source packaging/versioning are not bounded or
   version-checked in this round.
-- Scroll-follow uses a wheel-direction heuristic because `ScrollHandle` does not expose
-  the current scroll offset or viewport end.
-- History starts with the latest 80 blocks and grows by 80 blocks with `"Show earlier"`,
-  rather than using a virtual list or bounded parser memory store.
+- `ScrollHandle` does not expose the current scroll offset or viewport end directly. Legacy chat
+  mode and Desktop Chat use a wheel-direction heuristic; the picked chat view computes follow
+  state from measured content and viewport `bounds` on wheel and pointer events (never guessing
+  from pointer position on the scrollbar track), and falls back to wheel direction on wheel
+  events only when bounds have not been measured yet. On pointer release, if content or viewport
+  bounds are not yet measured, or if a scrollbar drag is released outside the window without
+  moving the pointer back into the thread, the prior follow state is kept until the next pointer
+  or wheel measurement inside the thread.
+- Known limit (picked chat scrollbar release): releasing the scrollbar thumb inside the window
+  can read content `bounds` from the previous frame, so the follow state can be wrong until the
+  next pointer or wheel event.
+- Known limit (picked chat auto-preserved turn fold): a turn that stays open because the reader was
+  in it has no fold control until the reader returns to the bottom or uses the fold of the older
+  turns.
+- Known limit (picked chat auto-preserved turn growth): these turns stay open, and their count
+  grows, until the reader returns to the bottom.
+- Desktop Chat starts with the latest 80 blocks and grows by 80 blocks with `"Show earlier"`, and
+  legacy chat mode starts with the latest 60 turns and grows with `"Show earlier"`, rather than
+  using a virtual list or bounded parser memory store. The picked chat view uses a bounded sliding
+  window (starting at 120 rows, up to 160 mounted rows) over the in-memory parsed transcript.
 - **Chat mode in a tab with 2 or more panes**: chat mode enters with `pane.split` and `pane.zoom`,
   so while chat mode is open it hides the other panes of that tab too. Flipping back via
   **Terminal** or `flat-tabs.toggle-chat` (`ctrl-shift-m`) closes the chat pane and restores the
   tab's pane count and zoom state from before the flip.
 - Hidden tabs do not pause polling while the mod instance remains mounted.
 - Not included: chat list sidebar, outputs panel, model/provider/thinking/tool pickers,
-  abort button, or message editing.
+  message editing, or a Stop button in Desktop Chat (`Boxes`/`Classic`) or legacy themes.
 
 ## What the native view does not show
 

@@ -1,6 +1,6 @@
 # To-do panel
 
-An opt-in right-rail mod that keeps one Markdown to-do list for each project in the mod storage of the Herdr app home. The project is the main Git checkout of the focused local terminal, so linked worktrees share one list.
+A right-rail mod that keeps one Markdown to-do list for each project in the mod storage of the Herdr app home. The project is the main Git checkout of the focused local terminal, so linked worktrees share one list.
 
 ## Features
 
@@ -33,12 +33,13 @@ No `todo` CLI command, no agent rule, no prompt hook, no Set up button, no `TODO
 
 Linux is Tier 1. macOS is supported next. Windows is not supported.
 
-`todo-panel` is opt-in and is not included in `layouts-local/tenant-*.json`. Close Herdr before writing to the app home:
+`layouts-local/tenant-hairline.json` has the hidden `todo-panel` block; `layouts-local/tenant-pill.json` does not. Close Herdr before writing to the app home:
 
 1. Install the local mods with the To-do panel flag:
    ```sh
    scripts/mods-local install --with-todo-panel
    ```
+   The panel comes without its flag, also with `--no-defaults`, when the home has no `mods/todo-panel/` and `tenant-hairline.json` names it: install writes `layouts-local/tenant-hairline.json` (the home has no `layouts/tenant-hairline.json`), or the home's file names it. A panel folder that is there is replaced or updated only with the flag.
 2. Preview, then apply, the layout plan for your layout (for example `personal`) to add the hidden `todo-panel` block to its right rail and hairline twin:
    ```sh
    scripts/mods-local layout-plan personal

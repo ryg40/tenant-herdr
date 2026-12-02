@@ -1,0 +1,93 @@
+// The terminal map: from a terminal of `hc` to the shape of the app and to its chat.
+import { APP_OF, foregroundAgentKind, isLiveTerminal } from "../../_lib/chat-target.js";
+import { appTerminal, chatTarget, foregroundIdentity, splitAddress } from "../target.js";
+import { hcEvents } from "./hc.mjs";
+
+export { appTerminal, chatTarget, foregroundIdentity };
+
+/**
+ * What runs in a terminal (in the app's shape), apart from the session that the stream reads:
+ * { target, identity, agent, generation }. `target` is its chat target, `identity` the process in
+ * front (foregroundIdentity), `agent` the agent kind that this process shows itself
+ * (foregroundAgentKind of _lib/chat-target.js, not the report), and `generation` counts each change
+ * of `identity` since the first one: `before` is the value of the terminal before this change.
+ */
+export function liveTerminal(terminal, before = null) {
+  const identity = foregroundIdentity(terminal);
+  const generation = (before?.generation ?? 0) + (before && before.identity === identity ? 0 : 1);
+  return { target: chatTarget(terminal), identity, agent: foregroundAgentKind(terminal), generation };
+}
+
+/**
+ * - "record": the terminal names its session in its desktop-chat record.
+ * - "guessed": a chat agent without that record. Only a guess can find its session.
+ * - "none": no chat agent, or a record that the chat cannot use.
+ */
+export function chatState(target) {
+  if (target.kind !== "ready") return "none";
+  return target.recordTitle ? "record" : "guessed";
+}
+
+/** The name of the agent in a terminal, as the contract gives it, or null (a shell). */
+export function agentName(terminal, target) {
+  return APP_OF[target.agent] ?? terminal.report?.app ?? null;
+}
+
+/** One terminal of the list document, from a terminal in the app's shape. */
+export function listEntry(terminal) {
+  const target = chatTarget(terminal);
+  const chat = chatState(target);
+  const { machine } = splitAddress(terminal.address);
+  return {
+    address: terminal.address,
+    name: terminal.name || null,
+    machine,
+    agent: agentName(terminal, target),
+    state: terminal.status,
+    chat,
+    // The bridge sends only on this machine, and only to a session that its terminal names.
+    can_send: chat === "record" && machine === null,
+    title: terminal.title || null,
+    cwd: terminal.cwd || null,
+  };
+}
+
+// A terminal of `hc` after one event about it (herdr-core, schema/README.md): null when it is gone.
+// The chat reads no other fact of a terminal.
+function applyEvent(terminal, type, data) {
+  switch (type) {
+    case "created":
+    case "restarted": return data;
+    case "removed": return null;
+    case "finished": return { ...terminal, state: "finished" };
+    case "lost": return { ...terminal, pid: null, foreground: null };
+    case "status": return { ...terminal, status: data.status, records: data.records };
+    case "turn": return { ...terminal, turn: data.turn };
+    case "foreground": return { ...terminal, foreground: data };
+    default: return terminal;
+  }
+}
+
+/**
+ * Yields the live terminal at `address`, now and after each change that the chat reads, in the shape
+ * of the app. Ends when the terminal ends, and at once when there is none. Throws as hcEvents.
+ */
+export async function* followTerminal(address, { signal } = {}) {
+  let terminal = null;
+  let seq = 0;
+  const at = (terminals) => terminals.find((entry) => entry?.address === address) ?? null;
+  for await (const event of hcEvents(["--terminal", address], { signal })) {
+    const { params } = event;
+    let next = terminal;
+    // The first line, and the fresh start for a reader that fell behind.
+    const whole = Array.isArray(event.terminals) ? event : event.method === "missed" ? params : null;
+    if (whole) {
+      next = at(whole.terminals);
+      seq = whole.seq;
+    } else if (event.method === "event" && params.terminal === address && params.seq > seq) {
+      next = applyEvent(terminal, params.type, params.data);
+    }
+    if (!next || !isLiveTerminal(next)) return;
+    if (next !== terminal) yield appTerminal(terminal = next);
+  }
+}

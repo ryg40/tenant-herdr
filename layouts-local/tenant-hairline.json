@@ -30,7 +30,7 @@
           "children": [
             { "id": "sidebar-switches", "type": "block", "content": { "mod": "sidebar-switches" }, "size": { "px": 32 }, "min": 32, "max": 32 },
             { "id": "spaces", "type": "block", "content": { "mod": "spaces-status", "props": { "helper": "herdr-role-set" } }, "size": { "weight": 1 }, "min": 90 },
-            { "id": "quota", "type": "block", "content": { "mod": "quota-meters" }, "size": { "weight": 0.42 }, "min": 60 },
+            { "id": "quota", "type": "block", "content": { "mod": "quota-meters" }, "size": { "weight": 0.3 }, "min": 60 },
             { "id": "hosts", "type": "block", "content": { "mod": "overview", "props": { "view": "hosts" } }, "size": { "weight": 1 }, "min": 90 },
             { "id": "agents", "type": "block", "hidden": true, "content": { "mod": "agents-local" }, "size": { "weight": 1 }, "min": 90 }
           ]
@@ -131,6 +131,8 @@
                     { "id": "tree", "type": "block", "content": { "mod": "rail-files" }, "size": { "weight": 2 }, "min": 42, "title": "Files" },
                     { "id": "artifacts", "type": "block", "content": { "mod": "artifacts" }, "size": { "px": 244 }, "min": 42, "title": "Artifactr" },
                     { "id": "walkr", "type": "block", "content": { "mod": "walkr" }, "size": { "px": 112 }, "min": 42, "title": "Walkr" },
+                    { "id": "todo-panel", "type": "block", "hidden": true, "content": { "mod": "todo-panel" }, "size": { "weight": 1 }, "min": 42, "title": "To-do" },
+                    { "id": "timeline-panel", "type": "block", "hidden": true, "content": { "mod": "timeline-panel" }, "size": { "weight": 1 }, "min": 42, "title": "Timeline" },
                     {
                       "id": "owner-rail-right",
                       "type": "block",

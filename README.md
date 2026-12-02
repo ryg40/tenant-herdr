@@ -15,6 +15,8 @@ scripts/install-linux
 
 On macOS, run `scripts/install-macos`; on Windows, run `scripts/install-windows.ps1`. Linux is the main platform of the fork.
 Then close the app, and install the local mods with `scripts/mods-local install`.
+It also writes the fork defaults of `defaults-local/` (UI font, theme, key bindings and the start layout `tenant-hairline`) where the app home has no value of its own, the UI font and theme only into a `settings.json` that the app made; `--no-defaults` leaves them out. Close the app before you run it.
+The start layout goes into each app home whose `shared.json` has no `"layout"` key. The app writes that key at its first start, so to start a new home with this layout, run the install before the first start: [defaults-local/README.md](defaults-local/README.md) gives the steps.
 
 This fork sends no telemetry and no feedback, the app does not update itself, and it has no default release address.
 By default, the setup screen hides both "Install it for me" and "Update herdr-core" and downloads nothing; instead it shows manual build-from-source steps.
@@ -27,6 +29,15 @@ The local mods use parts of two other repositories. These are the first snapshot
 
 - [ryg40/tenant-herdr-core](https://github.com/ryg40/tenant-herdr-core), tag `portable/20261201-51dbc3a`: `hc keys` with `--if-blocked`, `--if-app` and `--if-record`. The question cards of chat mode send keys only with these conditions. An older core cannot accept such an answer: the card becomes read only when the app detects the missing support.
 - [ryg40/tenant-pi](https://github.com/ryg40/tenant-pi), tag `portable/20261201-383f108`: the tracked Claude Code status line and its installer. When the transcript of a Claude Code session does not report the context window, the context bar of chat mode takes it from the cache of this status line. When neither source reports it, the bar shows no percent for that session. [The chat pane document](mods-local/chat-pane/README.md) gives the install steps.
+- [ryg40/tenant-pi](https://github.com/ryg40/tenant-pi), tag `portable/20261202-3f2065f`: the section Chatr of servr, the local web server of tenant-pi. It is the reader of the chat bridge (see below). An older tenant-pi has no such section.
+
+### Chat bridge
+
+New in this snapshot: the chat of a Herdr terminal in a web page. The section Chatr of servr shows the terminals of the core and the thread of one agent terminal, live. You can send a prompt from the page and stop a turn with Stop.
+The page, servr and Herdr run on the same machine: the bridge opens no network port and sends nothing over the network.
+
+The chat bridge is a headless Node program of the mod `chat-pane`. Install it and its launcher `herdr-chat-bridge` with `scripts/mods-local install --with-chat-bridge`. It needs `node` and `hc` on the `PATH`, and a running core.
+[The chat pane document](mods-local/chat-pane/README.md#chat-bridge-outside-the-app) gives the details, and [docs/chat-stream.md](docs/chat-stream.md) is the contract of its output (version 1).
 
 The parts below about updates, telemetry and feedback describe upstream's release.
 

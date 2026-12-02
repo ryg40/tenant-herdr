@@ -120,6 +120,20 @@ test("Claude: a newer session reading gives 5h and 7d; the model windows come fr
   assert.deepEqual(row.sources, ["usage.json", "rate-limits.json"]);
 });
 
+test("Claude: an idle session that writes an old percent of the same window does not hide the higher use", () => {
+  const [row] = claudeRows({
+    usage: usage(3 * MIN, [limit("weekly_all", 63, 2 * DAY)]),
+    "rate-limits": session(MIN, null, [34, 2 * DAY]),
+  }, NOW);
+  assert.deepEqual(row.windows.map((w) => [w.label, w.remaining]), [["7d", 37]]);
+  // A new window (another reset) starts low again: there the newest reading wins.
+  const [next] = claudeRows({
+    usage: usage(3 * MIN, [limit("weekly_all", 63, 2 * DAY)]),
+    "rate-limits": session(MIN, null, [2, 9 * DAY]),
+  }, NOW);
+  assert.deepEqual(next.windows.map((w) => [w.label, w.remaining]), [["7d", 98]]);
+});
+
 test("Claude: an older session reading is not used, and a missing slot takes no row", () => {
   const rows = claudeRows({
     store: { active: "1", switchedAt: NOW - DAY },

@@ -60,7 +60,9 @@ reads no settings file. A writer that uses another folder is not read.
   `copilot-usage.json`. An older version of the Claude Code status line writes neither file.
 - Claude: the usage reading holds every window of the usage endpoint. The status line reading (`5h` and
   `7d` only) is newer while a Claude Code session runs. Each window comes from the newest reading that has
-  it (the usage reading on a tie). A reading that gives no window does not count, not even its age.
+  it (the usage reading on a tie). When both readings give a window with the same reset (still ahead) and their percents differ, the
+  reading with less left wins: each Claude Code session writes its own last percent with the time of now, so an idle
+  session can write an old percent as the newest one, and the use of one window never falls. A reading that gives no window does not count, not even its age.
 - Two accounts in one slot: when both readings of a slot hold an account hash and the two hashes differ,
   the slot changed its login between them, and the slot takes no row until the hashes agree. This holds
   also when one of the readings is older than a day: the age only selects the windows. A newer time

@@ -17,6 +17,7 @@ import {
   selectFooterQuotaRows,
 } from "../../_lib/ops-footer.js";
 import { READER, buildRows, readerFiles } from "../../_lib/quota-sources.js";
+import { contextStageForPercent } from "../folded-history.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const READER_PATH = path.resolve(HERE, "../../_lib", READER);
@@ -86,4 +87,60 @@ test("damaged ops-footer settings and damaged cache files do not break the chat 
   const bar = buildContextBarModel({ used: 12_500, window: null, estimates: null, widthPx: 500 });
   assert.equal(bar.knownWindow, false);
   assert.equal(bar.rightPercent, "");
+});
+
+test("contextStageForPercent switches stage word and mark states together at 60, 75, and 90 percent", () => {
+  const pastPercents = (used, window) => contextStageForPercent(used, window).marks.filter((m) => m.past).map((m) => m.percent);
+
+  for (const window of [null, undefined, Number.NaN, 0, -1, Number.POSITIVE_INFINITY]) {
+    const res = contextStageForPercent(59_600, window);
+    assert.equal(res.percent, null, `unknown window (${window})`);
+    assert.equal(res.stageWord, null, `unknown window stage (${window})`);
+    assert.deepEqual(pastPercents(59_600, window), [], `unknown window marks (${window})`);
+  }
+  for (const [used, window, want] of [
+    [-1, 100_000, 0],
+    [0, 100_000, 0],
+    [59_600, 100_000, 59],
+    [59_900, 100_000, 59],
+  ]) {
+    const res = contextStageForPercent(used, window);
+    assert.equal(res.percent, want, `below 60 (${used}/${window})`);
+    assert.equal(res.stageWord, null, `below 60 stage (${used}/${window})`);
+    assert.deepEqual(pastPercents(used, window), [], `marks below 60 (${used}/${window})`);
+  }
+  for (const [used, window, want] of [
+    [60_000, 100_000, 60],
+    [64_000, 100_000, 64],
+    [74_600, 100_000, 74],
+    [74_900, 100_000, 74],
+  ]) {
+    const res = contextStageForPercent(used, window);
+    assert.equal(res.percent, want, `at 60..74 (${used}/${window})`);
+    assert.equal(res.stageWord, "PLAN", `at 60..74 stage (${used}/${window})`);
+    assert.deepEqual(pastPercents(used, window), [60], `marks at 60..74 (${used}/${window})`);
+  }
+  for (const [used, window, want] of [
+    [75_000, 100_000, 75],
+    [82_000, 100_000, 82],
+    [89_600, 100_000, 89],
+    [89_900, 100_000, 89],
+  ]) {
+    const res = contextStageForPercent(used, window);
+    assert.equal(res.percent, want, `at 75..89 (${used}/${window})`);
+    assert.equal(res.stageWord, "WARN", `at 75..89 stage (${used}/${window})`);
+    assert.deepEqual(pastPercents(used, window), [60, 75], `marks at 75..89 (${used}/${window})`);
+  }
+  for (const [used, window, want] of [
+    [90_000, 100_000, 90],
+    [95_000, 100_000, 95],
+    [100_000, 100_000, 100],
+    [125_000, 100_000, 100],
+    [1, Number.MIN_VALUE, 100],
+  ]) {
+    const res = contextStageForPercent(used, window);
+    assert.equal(res.percent, want, `at 90+ (${used}/${window})`);
+    assert.equal(res.stageWord, "CRIT", `at 90+ stage (${used}/${window})`);
+    assert.deepEqual(pastPercents(used, window), [60, 75, 90], `marks at 90+ (${used}/${window})`);
+  }
 });

@@ -10,6 +10,10 @@ export const SESSION_ID_RE = /^[A-Za-z0-9-]+$/;
 const SHELLS = new Set([
   "sh", "bash", "dash", "ash", "csh", "zsh", "fish", "ksh", "tcsh", "nu", "cmd", "pwsh", "powershell",
 ]);
+// The flag of a shell that runs one command: a wrapper (`bash -lc`, `zsh -ic`).
+const WRAPPER_FLAG = /^-[il]*c$/;
+// The programs that run an agent as a script (`node .../pi`, as src/programs.rs names it).
+const INTERPRETERS = new Set(["node", "nodejs", "bun"]);
 
 /** Split a Herdr address or space id like "otherbox/t7" into { machine, bare }. */
 export function splitAddress(addr) {
@@ -38,9 +42,47 @@ export function normalizedStatus(terminal, agent) {
   return "idle";
 }
 
+// A program as the word that starts it: its file name, without a login dash or ".exe", in lowercase.
+function programName(word) {
+  return String(word ?? "").split(/[\\/]/).pop().replace(/^-|\.exe$/gi, "").toLowerCase();
+}
+
 export function foregroundProgram(terminal) {
-  const word = terminal?.foreground?.argv?.[0] || terminal?.foreground?.name || "";
-  return String(word).split(/[\\/]/).pop().replace(/^-|\.exe$/gi, "").toLowerCase();
+  return programName(terminal?.foreground?.argv?.[0] || terminal?.foreground?.name || "");
+}
+
+// The chat agent kind that a command line (argv) starts, or null: its program (`claude`, `pi`,
+// `pi-bolt`), the script of an interpreter (`node .../pi`), or the command of a wrapper: the app's
+// own form (`zsh -ic '"$@"; exec "$0" -i' zsh claude ...`, src/programs.rs) or a command text whose
+// words name one agent (`bash -lc "exec claude"`).
+function commandKind(argv) {
+  const program = programName(argv[0]);
+  const kind = chatAgentKind(program);
+  if (kind || argv.length < 2) return kind;
+  if (INTERPRETERS.has(program)) {
+    const script = argv.slice(1).find((a) => !a.startsWith("-"));
+    return script ? chatAgentKind(programName(script).replace(/\.[cm]?js$/, "")) : null;
+  }
+  const flag = SHELLS.has(program) ? argv.findIndex((a, i) => i > 0 && WRAPPER_FLAG.test(a)) : -1;
+  if (flag < 0) return null;
+  const text = argv[flag + 1] ?? "";
+  if (text.includes('"$@"') || text.startsWith("command $argv[2..]")) return commandKind(argv.slice(flag + 3));
+  const named = new Set(text.split(/[\s;&|()<>`'"]+/).map((word) => chatAgentKind(programName(word))).filter(Boolean));
+  return named.size === 1 ? [...named][0] : null;
+}
+
+/**
+ * The chat agent kind that the process in front of `terminal` shows itself, or null: its name
+ * (`comm`) or its command line (commandKind), and both agree when both name one. Never the agent's
+ * report: the core can keep a report after another program took the foreground. For a wrapper in
+ * front, its command names the agent; which child of the wrapper runs now is not seen.
+ */
+export function foregroundAgentKind(terminal) {
+  const fg = terminal?.foreground;
+  if (!fg || typeof fg !== "object") return null;
+  const argv = Array.isArray(fg.argv) ? fg.argv.filter((a) => typeof a === "string") : [];
+  const kinds = new Set([chatAgentKind(programName(fg.name)), argv.length ? commandKind(argv) : null].filter(Boolean));
+  return kinds.size === 1 ? [...kinds][0] : null;
 }
 
 export function sessionAgentKind(key, { allowAgy = false } = {}) {
@@ -65,7 +107,7 @@ export function liveTerminalKind(terminal, { allowAgy = false } = {}) {
   const program = foregroundProgram(terminal);
   if (SHELLS.has(program)) {
     // A wrapper can lead the agent's foreground group. A plain interactive shell cannot.
-    const wrapper = terminal.foreground?.argv?.some((a) => /^-[il]*c$/.test(a));
+    const wrapper = terminal.foreground?.argv?.some((a) => WRAPPER_FLAG.test(a));
     if (!wrapper) return null;
   }
   return sessionAgentKind(terminal.report?.app || program, { allowAgy });

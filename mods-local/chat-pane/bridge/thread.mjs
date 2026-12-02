@@ -1,0 +1,113 @@
+// The thread of one session as lines of the stream. The parser (_lib/transcript.js) builds turns and
+// items in place and has no events: the thread keeps what it wrote and writes what is new or changed.
+import { isDeepStrictEqual } from "node:util";
+import { lineId } from "./fit.mjs";
+
+export const SNAPSHOT_TURNS = 30;
+
+// The notice turn that the parser starts where the owner stopped the turn before it.
+const INTERRUPTED = "Request interrupted";
+
+function userOf(turn) {
+  if (turn.rawUser === null) return null;
+  return {
+    text: turn.hcNote?.text ?? turn.user ?? turn.rawUser,
+    from: turn.isOwner ? "owner" : "hc",
+    hc_from: turn.hcNote?.from ?? turn.hcFrom,
+    hc_note: turn.hcNote,
+  };
+}
+
+function questionsOf({ questions }) {
+  return questions.map(({ question, header, multiSelect, options }) => (
+    { question, header, multi_select: multiSelect, options }));
+}
+
+function answersOf({ answers, globalNote }) {
+  const list = answers.map(({ questionIndex, question, kind, selected, customText, notes }) => (
+    { question_index: questionIndex, question, kind, selected, custom_text: customText, notes }));
+  // A note on the questions as a whole.
+  if (globalNote) {
+    list.push({ question_index: null, question: null, kind: "note", selected: [], custom_text: null, notes: globalNote });
+  }
+  return list;
+}
+
+// The lines that show an item now: [type, fields].
+function linesOf(item) {
+  if (item.kind === "text") return [["message", { role: "assistant", text: item.text, at: item.ts ?? null }]];
+  if (item.kind === "thinking") return [["thinking", { text: item.text, at: item.ts ?? null }]];
+  const { question, status } = item;
+  const lines = [question
+    ? ["question.open", { questions: questionsOf(question) }]
+    : ["tool.start", { tool: item.tool, header: item.header, arg: item.arg, at: item.startedAt }]];
+  if (status === "running") return lines;
+  lines.push(question
+    ? ["question.answered", { state: question.state, answers: answersOf(question) }]
+    : ["tool.end", {
+      status, output: item.output, total_lines: item.totalLines, truncated: item.truncated, duration_ms: item.durationMs,
+    }]);
+  return lines;
+}
+
+// The fields of one line type. Most values are texts that the parser keeps: `===` is enough for them.
+const same = (a, b) => a !== undefined
+  && Object.keys(b).every((key) => a[key] === b[key] || isDeepStrictEqual(a[key], b[key]));
+
+export class Thread {
+  #output;
+  #first = null;
+  // Turn ID -> { ended, items: Map(item ID -> Map(line type -> the fields that were written)) }.
+  #turns = new Map();
+
+  constructor(output) {
+    this.#output = output;
+  }
+
+  /** Forgets what was written: from here on the thread is the last turns of `turns`. */
+  start(turns) {
+    const sent = turns.slice(-SNAPSHOT_TURNS);
+    this.#first = sent[0]?.id ?? null;
+    this.#turns.clear();
+    return { turns_total: turns.length, turns_sent: sent.length, first_turn: this.#first };
+  }
+
+  /** Writes what is new. `over(turn)` tells if the last turn is over. */
+  write(turns, over) {
+    turns.forEach((turn, index) => {
+      if (this.#first !== null && turn.id < this.#first) return;
+      let seen = this.#turns.get(turn.id);
+      if (!seen) {
+        seen = { ended: false, items: new Map() };
+        this.#turns.set(turn.id, seen);
+        this.#output.write("turn.start", { turn: turn.id, at: turn.startedAt, user: userOf(turn), notice: turn.notice });
+      }
+      this.#writeItems(turn, seen);
+      const next = turns[index + 1];
+      if (seen.ended || !(next || over(turn))) return;
+      seen.ended = true;
+      const reason = next ? (next.notice === INTERRUPTED ? "interrupted" : "next_turn") : "idle";
+      this.#output.write("turn.end", { turn: turn.id, at: turn.endedAt, reason });
+    });
+  }
+
+  #writeItems(turn, seen) {
+    const gone = new Set(seen.items.keys());
+    for (const item of turn.items) {
+      gone.delete(item.itemKey);
+      if (!seen.items.has(item.itemKey)) seen.items.set(item.itemKey, new Map());
+      const written = seen.items.get(item.itemKey);
+      for (const [type, fields] of linesOf(item)) {
+        if (same(written.get(type), fields)) continue;
+        written.set(type, fields);
+        // The agent went on with a turn that was over: it ends again.
+        seen.ended = false;
+        this.#output.write(type, { turn: turn.id, item: lineId(item.itemKey), ...fields });
+      }
+    }
+    for (const item of gone) {
+      seen.items.delete(item);
+      this.#output.write("item.removed", { turn: turn.id, item: lineId(item) });
+    }
+  }
+}

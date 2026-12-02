@@ -47,7 +47,7 @@ function tryParseJson(text) {
 // The receipt of a send (herdr-core SendResult, what `hc send --json` prints on stdout): the turn
 // when the text went in, the status word then or null, and whether the agent started working
 // (null: it reports no status). Any other object is no receipt.
-function sendReceipt(parsed) {
+export function sendReceipt(parsed) {
   if (!parsed || "error" in parsed) return null;
   if (!Number.isSafeInteger(parsed.turn) || parsed.turn < 0) return null;
   if (parsed.status !== null && typeof parsed.status !== "string") return null;

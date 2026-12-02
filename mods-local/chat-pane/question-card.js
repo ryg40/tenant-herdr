@@ -10,21 +10,419 @@ import { Surfaces } from "../_lib/a2ui/surfaces.js";
 import { surfaceTree } from "../_lib/a2ui/tree.js";
 import {
   STOPPED_MID_SEQUENCE_LINE,
+  classifyQuestionCard,
   isDraftComplete,
   isSingleClickQuestion,
+  setDraftSinglePick,
+  toggleDraftMultiPick,
 } from "../_lib/question-keys.js";
+import { isComposingEvent } from "./composer-keys.js";
+import { liveDisplayPendingQuestions } from "./thread-format.js";
 
 const MAX_QUESTIONS = 12;
 const MAX_OPTIONS = 12;
+const RECOMMENDED_SUFFIX_RE = /\s*\(Recommended\)\s*$/i;
+const DIGIT_KEY_RE = /^[1-9]$/;
 
 export const JUMP_TERMINAL_BUTTON_ID = "jump-terminal";
 export const SUBMIT_ANSWERS_BUTTON_ID = "submit-answers";
 export const LIVE_PICKER_ID = "q0-pick";
+export const PICKED_SENT_TIMEOUT_LINE =
+  "Answer was sent, but not recorded in the transcript yet. Answer in the terminal.";
 
 function clip(text, max) {
   const s = String(text ?? "").trim();
   if (s.length <= max) return s;
   return `${s.slice(0, Math.max(1, max - 1))}…`;
+}
+
+/** Strip a trailing "(Recommended)" suffix from an option label and flag it as recommended. */
+export function parseOptionLabel(rawLabel) {
+  const raw = String(rawLabel ?? "").trim();
+  if (!raw || !RECOMMENDED_SUFFIX_RE.test(raw)) {
+    return { label: raw, recommended: false };
+  }
+  const stripped = raw.replace(RECOMMENDED_SUFFIX_RE, "").trim();
+  if (!stripped) {
+    return { label: raw, recommended: false };
+  }
+  return { label: stripped, recommended: true };
+}
+
+/** Concise answer text for the picked folded "You answered ..." row. */
+export function questionAnswerSummary(question) {
+  if (!question || question.state !== "answered") return "";
+  const answers = Array.isArray(question.answers) ? question.answers : [];
+  const parts = [];
+  for (const a of answers) {
+    if (!a || a.kind === "unanswered") continue;
+    if (Array.isArray(a.selected) && a.selected.length > 0) {
+      const labels = a.selected.map((s) => parseOptionLabel(s).label);
+      if (a.customText) labels.push(a.customText);
+      parts.push(labels.join(", "));
+    } else if (a.customText) {
+      parts.push(a.customText);
+    } else if (a.raw) {
+      parts.push(a.raw);
+    }
+  }
+  if (parts.length > 0) return clip(parts.join(" · "), 240);
+  if (question.globalNote) return clip(question.globalNote, 240);
+  return "";
+}
+
+/** Header label and right-hand meta hint for the picked question card head. */
+export function questionHeadMeta(mode, { questions = [], sending = false, waiting = false } = {}) {
+  const count = Array.isArray(questions) ? questions.length : 0;
+  const firstOptCount = count === 1 && Array.isArray(questions[0]?.options) ? questions[0].options.length : 0;
+  if (mode === "answered") return { label: "Answered", rightHint: "" };
+  if (mode === "cancelled") return { label: "Cancelled", rightHint: "" };
+  if (mode === "stale") return { label: "Unanswered", rightHint: "" };
+  if (mode === "live_stopped") return { label: "Stopped", rightHint: "Finish in terminal" };
+  if (mode === "live_terminal") return { label: "Asks you", rightHint: "Answer in terminal" };
+  if (mode === "live_interactive") {
+    if (sending) return { label: "Asks you", rightHint: "Sending…" };
+    if (waiting) return { label: "Asks you", rightHint: "Waiting for answer…" };
+    if (count === 1 && firstOptCount >= 1 && firstOptCount <= 9) {
+      return {
+        label: "Asks you",
+        rightHint: firstOptCount === 1 ? "Key 1" : `Keys 1 to ${firstOptCount}`,
+      };
+    }
+    if (count > 1) return { label: "Asks you", rightHint: `${count} questions` };
+    return { label: "Asks you", rightHint: "" };
+  }
+  return { label: "Question", rightHint: "" };
+}
+
+/**
+ * Classify a plain digit key (`1`..`9`, no modifiers, composer unfocused) for a live interactive
+ * 1-question card on a picked chat theme. Only selects/toggles locally; never sends keys.
+ */
+export function classifyQuestionKey(event, {
+  composerFocused = false,
+  item = null,
+  mode = "stale",
+  sending = false,
+  waiting = false,
+} = {}) {
+  if (composerFocused || sending || waiting || mode !== "live_interactive") return null;
+  if (!event || typeof event !== "object" || isComposingEvent(event)) return null;
+  const mods = event.modifiers && typeof event.modifiers === "object" ? event.modifiers : {};
+  if (mods.control || mods.alt || mods.platform || mods.shift || mods.function) return null;
+  const key = typeof event.key === "string" ? event.key : "";
+  if (!DIGIT_KEY_RE.test(key)) return null;
+  const qs = item?.question?.questions;
+  if (!Array.isArray(qs) || qs.length !== 1) return null;
+  const q0 = qs[0];
+  const opts = Array.isArray(q0?.options) ? q0.options : [];
+  if (opts.length < 1 || opts.length > 9) return null;
+  const optionIndex = Number(key) - 1;
+  if (optionIndex < 0 || optionIndex >= opts.length) return null;
+  return {
+    kind: q0.multiSelect ? "toggle" : "select",
+    questionIndex: 0,
+    optionIndex,
+  };
+}
+
+/** Pure local selection update for a click or number key on a question card. Sends no keys. */
+export function selectQuestionDraft(question, draftPicks, action) {
+  if (!question || !action || typeof action !== "object") return draftPicks ?? null;
+  if (action.kind === "toggle") {
+    const qi = action.questionIndex;
+    const oi = action.optionIndex;
+    const prevList = Array.isArray(draftPicks?.[qi]) ? draftPicks[qi] : [];
+    const checked = typeof action.checked === "boolean" ? action.checked : !prevList.includes(oi);
+    return toggleDraftMultiPick(question, draftPicks, qi, oi, checked);
+  }
+  if (action.kind === "select") {
+    return setDraftSinglePick(question, draftPicks, action.questionIndex, action.optionIndex);
+  }
+  return draftPicks ?? null;
+}
+
+/** Resolve the "Send answer" submission payload from selected draft picks, or null if incomplete. */
+export function submitQuestionAction({ item, draftPicks }) {
+  const question = item?.question;
+  if (!question || !isDraftComplete(question, draftPicks)) return null;
+  if (isSingleClickQuestion(question)) {
+    return { kind: "single", optionIndex: draftPicks[0], picks: null };
+  }
+  return { kind: "multi", optionIndex: null, picks: draftPicks };
+}
+
+/** Deep-clone a question draft picks array (or return null). */
+export function cloneDraftPicks(draftPicks) {
+  if (!Array.isArray(draftPicks)) return null;
+  return draftPicks.map((p) => (Array.isArray(p) ? [...p] : p));
+}
+
+/** Structural equality for two question draft pick arrays. */
+export function draftPicksEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const ai = a[i];
+    const bi = b[i];
+    if (Array.isArray(ai) || Array.isArray(bi)) {
+      if (!Array.isArray(ai) || !Array.isArray(bi) || ai.length !== bi.length) return false;
+      for (let j = 0; j < ai.length; j += 1) {
+        if (ai[j] !== bi[j]) return false;
+      }
+    } else if (ai !== bi) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Stable lock key scoping a picked send to one terminal, session (ID or transcript path), and call. */
+export function sentQuestionLockKey({ address = null, sessionId = null, transcriptPath = null, itemKey = null, callId = null } = {}) {
+  const sessionKey = (typeof sessionId === "string" && sessionId)
+    ? `sid:${sessionId}`
+    : ((typeof transcriptPath === "string" && transcriptPath) ? `path:${transcriptPath}` : null);
+  if (typeof address !== "string" || !address || !sessionKey || typeof itemKey !== "string" || !itemKey) return null;
+  return `${address}\0${sessionKey}\0${itemKey}\0${callId ?? ""}`;
+}
+
+/** Build `{ key, entry }` for a picked post-send lock, or null when required scope fields are missing. */
+export function makePickedSentLock({ address = null, sessionId = null, transcriptPath = null, itemKey = null, callId = null, at = Date.now(), timedOut = false, multiStep = false, error = null, nonce = null } = {}) {
+  const key = sentQuestionLockKey({ address, sessionId, transcriptPath, itemKey, callId });
+  if (!key) return null;
+  return {
+    key,
+    entry: {
+      address,
+      sessionId: typeof sessionId === "string" && sessionId ? sessionId : null,
+      transcriptPath: typeof transcriptPath === "string" && transcriptPath ? transcriptPath : null,
+      itemKey,
+      callId: callId ?? null,
+      at: typeof at === "number" && Number.isFinite(at) ? at : 0,
+      timedOut: Boolean(timedOut),
+      multiStep: Boolean(multiStep),
+      error: typeof error === "string" && error ? error : null,
+      ...(typeof nonce === "string" && nonce ? { nonce } : {}),
+    },
+  };
+}
+
+/** Capture the rendered session + question item binding (and optional rendered draft) for a picked control. */
+export function makeQuestionBinding({
+  instanceKey = null,
+  transcriptPath = null,
+  transcriptFileId = null,
+  item = null,
+  draftRevision = null,
+  draftPicks = undefined,
+} = {}) {
+  if (
+    typeof instanceKey !== "string" || !instanceKey
+    || typeof transcriptPath !== "string" || !transcriptPath
+    || typeof transcriptFileId !== "string" || !transcriptFileId
+    || !item || typeof item !== "object"
+    || typeof item.itemKey !== "string" || !item.itemKey
+  ) {
+    return null;
+  }
+  return {
+    instanceKey,
+    transcriptPath,
+    transcriptFileId,
+    item,
+    itemKey: item.itemKey,
+    callId: item.id ?? null,
+    ...(Number.isInteger(draftRevision) ? { draftRevision } : {}),
+    ...(draftPicks !== undefined ? { draftPicks: cloneDraftPicks(draftPicks) } : {}),
+  };
+}
+
+/**
+ * Verify that a picked control's rendered binding still matches the current pane state.
+ * When `requireDraft` is true (Send answer), also requires the rendered draft revision and
+ * picks snapshot to match the current draft unchanged since render.
+ */
+export function matchQuestionBinding(binding, current, { requireDraft = false } = {}) {
+  if (!binding || typeof binding !== "object" || !current || typeof current !== "object") {
+    return { ok: false, reason: "missing_binding" };
+  }
+  if (
+    typeof binding.instanceKey !== "string" || !binding.instanceKey
+    || typeof binding.transcriptPath !== "string" || !binding.transcriptPath
+    || typeof binding.transcriptFileId !== "string" || !binding.transcriptFileId
+    || !binding.item || typeof binding.item !== "object"
+    || typeof binding.itemKey !== "string" || !binding.itemKey
+  ) {
+    return { ok: false, reason: "incomplete_binding" };
+  }
+  if (current.instanceKey !== binding.instanceKey) {
+    return { ok: false, reason: "instance_changed" };
+  }
+  if (current.targetInstanceKey !== undefined && current.targetInstanceKey !== binding.instanceKey) {
+    return { ok: false, reason: "target_instance_changed" };
+  }
+  if (current.transcriptPath !== binding.transcriptPath || current.transcriptFileId !== binding.transcriptFileId) {
+    return { ok: false, reason: "session_changed" };
+  }
+  if (!current.activeItem || current.activeItem !== binding.item) {
+    return { ok: false, reason: "item_changed" };
+  }
+  if (current.activeItem.itemKey !== binding.itemKey || (current.activeItem.id ?? null) !== (binding.callId ?? null)) {
+    return { ok: false, reason: "item_id_changed" };
+  }
+  if (requireDraft) {
+    if (!Number.isInteger(binding.draftRevision) || !Number.isInteger(current.draftRevision)) {
+      return { ok: false, reason: "missing_draft_revision" };
+    }
+    if (binding.draftRevision !== current.draftRevision) {
+      return { ok: false, reason: "draft_revision_changed" };
+    }
+    if (!Array.isArray(binding.draftPicks) || !draftPicksEqual(binding.draftPicks, current.draftPicks)) {
+      return { ok: false, reason: "draft_picks_changed" };
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+/**
+ * Pure view-layer gate for a picked "Send answer" click before invoking `_lib/question-keys.js`.
+ * Checks the rendered session/item/draft binding, active locks, and resolves the action payload.
+ */
+export function preparePickedQuestionSend({
+  binding,
+  current,
+  inFlight = false,
+  awaiting = false,
+  stopped = false,
+  sentLock = null,
+  keysSupported = true,
+}) {
+  const match = matchQuestionBinding(binding, current, { requireDraft: true });
+  if (!match.ok) return { ok: false, reason: match.reason };
+  if (inFlight) return { ok: false, reason: "in_flight" };
+  if (awaiting) return { ok: false, reason: "awaiting" };
+  if (stopped) return { ok: false, reason: "stopped" };
+  if (sentLock) return { ok: false, reason: "already_sent" };
+  if (!keysSupported) return { ok: false, reason: "keys_unsupported" };
+  const action = submitQuestionAction({ item: binding.item, draftPicks: binding.draftPicks });
+  if (!action) return { ok: false, reason: "incomplete_draft" };
+  return {
+    ok: true,
+    action,
+    expectedInstanceKey: binding.instanceKey,
+    expectedSession: { path: binding.transcriptPath, fileId: binding.transcriptFileId },
+    cardItemKey: binding.itemKey,
+    cardCallId: binding.callId ?? null,
+    multiStep: action.kind !== "single" || !isSingleClickQuestion(binding.item?.question),
+  };
+}
+
+/**
+ * Picked-theme display classification built on the unchanged `_lib/question-keys.js` guard and
+ * the header pill's `liveDisplayPendingQuestions` selector:
+ * - Never promotes a card to `live_interactive` when `_lib/question-keys.js` cannot prove it.
+ * - Keeps live cards behind non-closing notices visible as `live_terminal` ("Answer in the terminal").
+ * - After a successful picked send whose wait window ended (`sentLocked && !waiting`), shows
+ *   `live_terminal` ("Answer in the terminal" only, never a second Send).
+ */
+export function classifyPickedQuestionCard({
+  item,
+  target,
+  boundAddress,
+  expectedInstanceKey,
+  turns,
+  sessionVerified = false,
+  keysSupported = true,
+  stopped = false,
+  sentLocked = false,
+  waiting = false,
+}) {
+  const baseMode = classifyQuestionCard({
+    item,
+    target,
+    boundAddress,
+    expectedInstanceKey,
+    turns,
+    sessionVerified,
+    keysSupported,
+    stopped,
+  });
+  if (baseMode === "answered" || baseMode === "cancelled") {
+    return baseMode;
+  }
+  let mode = baseMode;
+  if (mode === "stale" && item?.question?.state === "pending") {
+    const liveList = liveDisplayPendingQuestions({
+      turns,
+      target,
+      boundAddress,
+      expectedInstanceKey,
+    });
+    if (liveList.some((q) => q.item === item)) {
+      mode = stopped ? "live_stopped" : "live_terminal";
+    }
+  }
+  if (mode === "live_interactive" && sentLocked && !waiting) {
+    return "live_terminal";
+  }
+  return mode;
+}
+
+/**
+ * Reconcile persisted picked post-send locks for one terminal:
+ * - Deletes locks belonging to another session of that terminal when the current session is known.
+ * - Deletes locks of the current session only when `transcriptReady` is true (read to EOF, not reading)
+ *   and the question is no longer pending in `activeKeys`.
+ * - Flips waiting locks of the current session to timed-out after `timeoutMs`.
+ */
+export function reconcilePickedSentLocks(sentMap, { address = null, sessionId = null, transcriptPath = null, activeKeys = null, transcriptReady = false, nowMs = Date.now(), timeoutMs = 12_000 } = {}) {
+  if (!sentMap || typeof address !== "string" || !address) return false;
+  const curId = typeof sessionId === "string" && sessionId ? sessionId : null;
+  const curPath = typeof transcriptPath === "string" && transcriptPath ? transcriptPath : null;
+  if (!curId && !curPath) return false;
+  let changed = false;
+  for (const [lockKey, entry] of [...sentMap.entries()]) {
+    if (entry.address !== address) continue;
+    const sameById = Boolean(entry.sessionId && curId && entry.sessionId === curId);
+    const sameByPath = Boolean(entry.transcriptPath && curPath && entry.transcriptPath === curPath);
+    if ((entry.sessionId && curId && !sameById) || (!sameById && entry.transcriptPath && curPath && !sameByPath)) {
+      sentMap.delete(lockKey);
+      changed = true;
+    } else if ((sameById || sameByPath) && transcriptReady && activeKeys && !activeKeys.has(entry.itemKey)) {
+      sentMap.delete(lockKey);
+      changed = true;
+    } else if ((sameById || sameByPath) && !entry.timedOut && nowMs - entry.at >= timeoutMs) {
+      entry.timedOut = true;
+      entry.error = PICKED_SENT_TIMEOUT_LINE;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** Verify that a question pill's render-captured target still matches the current session and active question. */
+export function matchPillJumpTarget(captured, {
+  instanceKey = null,
+  targetInstanceKey = null,
+  transcriptPath = null,
+  transcriptFileId = null,
+  liveQuestions = [],
+} = {}) {
+  if (!captured || typeof captured !== "object") return false;
+  if (typeof captured.instanceKey !== "string" || !captured.instanceKey) return false;
+  if (captured.instanceKey !== instanceKey) return false;
+  if (targetInstanceKey !== null && targetInstanceKey !== undefined && captured.instanceKey !== targetInstanceKey) {
+    return false;
+  }
+  if ((captured.transcriptPath ?? null) !== (transcriptPath ?? null)) return false;
+  if ((captured.transcriptFileId ?? null) !== (transcriptFileId ?? null)) return false;
+  if (!Array.isArray(liveQuestions) || liveQuestions.length === 0) return false;
+  const currentTarget = liveQuestions[liveQuestions.length - 1];
+  if (!currentTarget || currentTarget.turnId !== captured.turnId) return false;
+  if (captured.item) {
+    return currentTarget.item === captured.item;
+  }
+  return Boolean(captured.itemKey) && currentTarget.itemKey === captured.itemKey;
 }
 
 function statusLabel(mode, { sending = false, waiting = false, singleClick = true } = {}) {
@@ -77,6 +475,7 @@ export function buildQuestionCardSurface({
   sending = false,
   waiting = false,
   errorText = null,
+  picked = false,
 }) {
   const question = item?.question;
   if (!question || !Array.isArray(question.questions) || question.questions.length === 0) {
@@ -85,19 +484,24 @@ export function buildQuestionCardSurface({
 
   const questions = question.questions.slice(0, MAX_QUESTIONS);
   const answers = Array.isArray(question.answers) ? question.answers : [];
-  const singleClick = isSingleClickQuestion(question);
+  const rawSingleClick = isSingleClickQuestion(question);
+  const twoStep = Boolean(picked) || !rawSingleClick;
+  const singleClick = !twoStep;
   const isInteractive = mode === "live_interactive" && !sending && !waiting;
-  const isMultiForm = mode === "live_interactive" && !singleClick;
+  const isMultiForm = mode === "live_interactive" && twoStep;
   const canSubmit = isMultiForm && isInteractive && isDraftComplete(question, draftPicks);
   const rawError = mode === "live_stopped"
     ? (typeof errorText === "string" && errorText.trim() ? errorText : STOPPED_MID_SEQUENCE_LINE)
     : errorText;
   const cleanError = typeof rawError === "string" && rawError.trim() ? clip(rawError, 260) : null;
-  const showError = Boolean(cleanError && (mode === "live_interactive" || mode === "live_stopped"));
+  const showError = Boolean(
+    cleanError && (mode === "live_interactive" || mode === "live_stopped" || (picked && mode === "live_terminal")),
+  );
 
   const components = [];
   const bodyChildren = [];
   const dataModel = {};
+  const optionMeta = [];
 
   // Header row: question header/count on the left, status caption on the right.
   const leftTitle = questions.length === 1
@@ -142,6 +546,8 @@ export function buildQuestionCardSurface({
 
     const ans = answers.find((a) => a && a.questionIndex === qi) ?? null;
     const opts = Array.isArray(q.options) ? q.options.slice(0, MAX_OPTIONS) : [];
+    const parsedOpts = opts.map((o) => (picked ? parseOptionLabel(o.label) : { label: String(o.label ?? ""), recommended: false }));
+    optionMeta.push(parsedOpts.map((p) => ({ recommended: p.recommended })));
     const qData = {};
     dataModel[`q${qi}`] = qData;
     const draftForQ = Array.isArray(draftPicks) ? draftPicks[qi] : null;
@@ -163,7 +569,7 @@ export function buildQuestionCardSurface({
           const cbComp = {
             id: cbId,
             component: "CheckBox",
-            label: clip(opt.label, 240),
+            label: clip(parsedOpts[oi].label, 240),
             value: { "@path": `/q${qi}/${optKey}` },
           };
           if (showError && !errorAttached && qi === lastQi && oi === opts.length - 1) {
@@ -216,7 +622,7 @@ export function buildQuestionCardSurface({
         if (idx >= 0) chosenValues = [String(idx)];
       } else if (
         (mode === "live_interactive" || mode === "live_stopped")
-        && !singleClick
+        && twoStep
         && Number.isInteger(draftForQ)
         && draftForQ >= 0
         && draftForQ < opts.length
@@ -225,12 +631,21 @@ export function buildQuestionCardSurface({
       }
       qData.selected = chosenValues;
 
-      const pickerOptions = opts.map((o, oi) => ({
-        label: clip(o.label, 240),
+      const pickerOptions = parsedOpts.map((p, oi) => ({
+        label: clip(p.label, 240),
         value: String(oi),
       }));
       const optionDetails = opts
-        .map((o, oi) => (o.description ? { value: String(oi), description: clip(o.description, 480) } : null))
+        .map((o, oi) => {
+          const description = o.description ? clip(o.description, 480) : undefined;
+          const recommended = parsedOpts[oi].recommended ? true : undefined;
+          if (description === undefined && recommended === undefined) return null;
+          return {
+            value: String(oi),
+            ...(description !== undefined ? { description } : {}),
+            ...(recommended ? { recommended: true } : {}),
+          };
+        })
         .filter(Boolean);
 
       const extensions = {};
@@ -309,13 +724,13 @@ export function buildQuestionCardSurface({
       component: "Text",
       variant: "caption",
       text: sending
-        ? (singleClick ? "Sending key to terminal…" : "Sending answers to terminal…")
-        : (singleClick ? "Key sent — waiting for transcript…" : "Answers sent — waiting for transcript…"),
+        ? (rawSingleClick ? "Sending key to terminal…" : "Sending answers to terminal…")
+        : (rawSingleClick ? "Key sent — waiting for transcript…" : "Answers sent — waiting for transcript…"),
     });
     bodyChildren.push("status-wait");
   } else if (isMultiForm) {
     dataModel.canSubmit = Boolean(canSubmit);
-    components.push({ id: "submit-label", component: "Text", variant: "body", text: "Submit" });
+    components.push({ id: "submit-label", component: "Text", variant: "body", text: picked ? "Send answer" : "Submit" });
     const submitBtn = {
       id: SUBMIT_ANSWERS_BUTTON_ID,
       component: "Button",
@@ -326,7 +741,7 @@ export function buildQuestionCardSurface({
     if (!canSubmit) {
       submitBtn["@checks"] = [{
         condition: { "@path": "/canSubmit" },
-        message: "Select an answer for each question to submit.",
+        message: picked ? "Select an option to send." : "Select an answer for each question to submit.",
       }];
     }
     components.push(submitBtn);
@@ -420,9 +835,11 @@ export function buildQuestionCardSurface({
       mode: "stale",
       interactive: false,
       singleClick,
+      twoStep,
       multiForm: false,
       canSubmit: false,
       fallback: true,
+      optionMeta,
     };
   }
 
@@ -433,8 +850,10 @@ export function buildQuestionCardSurface({
     mode,
     interactive: isInteractive,
     singleClick,
+    twoStep,
     multiForm: isMultiForm,
     canSubmit,
     fallback: false,
+    optionMeta,
   };
 }

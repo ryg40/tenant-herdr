@@ -19,6 +19,7 @@ import {
   formatToolDuration,
   withAlpha,
 } from "../_lib/transcript.js";
+import { chatTokens } from "./chat-theme.js";
 import {
   imagesAsLinks,
   markdownStyle,
@@ -45,12 +46,13 @@ import {
 } from "./boxes.js";
 
 function chipFrame(t, m) {
+  const c = chatTokens(t);
   return h_flex().h(CHIP_H).px(10).gap(6).items_center()
     .rounded(m.hairline ? m.chipRadius : 14)
-    .bg(t.chrome ?? t.surface ?? t.raised)
-    .border_1().border_color(t.border)
+    .bg(c.hasChat ? c.muted : (t.chrome ?? t.surface ?? t.raised))
+    .border_1().border_color(c.hasChat ? c.border : t.border)
     .text_size(Math.max(11.5, m.metaSize + 0.5))
-    .text_color(t.muted);
+    .text_color(c.hasChat ? c.mutedForeground : t.muted);
 }
 
 function renderProseBlock(t, m, text, id) {
@@ -63,6 +65,7 @@ function renderProseBlock(t, m, text, id) {
 }
 
 function renderCodeBox(t, mono, m, block, id, fullMessageText, { onOpenMenu = null } = {}) {
+  const c = chatTokens(t);
   const codeText = codeCopyText(block);
   const baseStyle = markdownStyle(t, m);
   const style = {
@@ -73,9 +76,9 @@ function renderCodeBox(t, mono, m, block, id, fullMessageText, { onOpenMenu = nu
   const codeSize = m.monoSize + 0.5;
   let box = v_flex().id(id).w_full().min_w(0).my(6).px(14).py(10)
     .rounded(m.hairline ? m.blockRadius : 12)
-    .bg(t.raised ?? t.surface)
-    .border_1().border_color(t.border)
-    .font_family(mono).text_size(codeSize).line_height(1.45).text_color(t.foreground);
+    .bg(c.hasChat ? c.code : (t.raised ?? t.surface))
+    .border_1().border_color(c.hasChat ? c.codeEdge : t.border)
+    .font_family(mono).text_size(codeSize).line_height(1.45).text_color(c.hasChat ? c.foreground : t.foreground);
 
   if (onOpenMenu) {
     box = box.on_mouse_down("right", (event, cx) => {
@@ -96,6 +99,7 @@ function renderCodeBox(t, mono, m, block, id, fullMessageText, { onOpenMenu = nu
 }
 
 function renderFramedTable(t, m, block, id, width) {
+  const c = chatTokens(t);
   const n = Math.max(1, block.head.length, ...block.rows.map((r) => r.length));
   const cellSize = Math.max(11.5, m.bodySize - 0.5);
   const ws = colWidths(width, [block.head, ...block.rows], n, cellSize);
@@ -103,27 +107,27 @@ function renderFramedTable(t, m, block, id, width) {
   const frameRadius = m.hairline ? m.blockRadius : 12;
   const headRadius = m.hairline ? Math.max(0, m.blockRadius - 1) : 11;
 
-  const renderCell = (key, cellText, c, isHead) => {
+  const renderCell = (key, cellText, cIdx, isHead) => {
     const tv = TextView.markdown(key, imagesAsLinks(cellText ?? ""), cellStyle)
       .w_full().min_w(0)
       .text_size(cellSize).line_height(1.4)
       .selectable(true)
       .on_link_click((url, cx) => openExternalUrl(url, cx));
-    return div().w(ws[c]).flex_none().overflow_hidden().px(10).py(7)
-      .when(block.align[c] === "right", (el) => el.text_right())
-      .when(block.align[c] === "center", (el) => el.text_center())
-      .when(isHead, (el) => el.font_semibold().text_color(t.foreground))
+    return div().w(ws[cIdx]).flex_none().overflow_hidden().px(10).py(7)
+      .when(block.align[cIdx] === "right", (el) => el.text_right())
+      .when(block.align[cIdx] === "center", (el) => el.text_center())
+      .when(isHead, (el) => el.font_semibold().text_color(c.hasChat ? c.strong : t.foreground))
       .child(tv);
   };
 
   const renderRow = (cells, rKey, isHead) => h_flex().w_full().items_start()
-    .when(isHead, (el) => el.bg(t.raised ?? t.surface).rounded_t(headRadius))
-    .when(!isHead, (el) => el.border_t(1).border_color(t.border))
-    .children(Array.from({ length: n }, (_v, c) => renderCell(`${id}-c${rKey}-${c}`, cells[c], c, isHead)));
+    .when(isHead, (el) => el.bg(c.hasChat ? c.codeBand : (t.raised ?? t.surface)).rounded_t(headRadius))
+    .when(!isHead, (el) => el.border_t(1).border_color(c.hasChat ? c.border : t.border))
+    .children(Array.from({ length: n }, (_v, cIdx) => renderCell(`${id}-c${rKey}-${cIdx}`, cells[cIdx], cIdx, isHead)));
 
   return v_flex().id(id).w_full().min_w(0).my(6)
-    .rounded(frameRadius).border_1().border_color(t.border)
-    .text_size(cellSize).text_color(t.foreground)
+    .rounded(frameRadius).border_1().border_color(c.hasChat ? c.codeEdge : t.border)
+    .text_size(cellSize).text_color(c.hasChat ? c.foreground : t.foreground)
     .overflow_hidden()
     .child(renderRow(block.head, "h", true))
     .children(block.rows.map((r, idx) => renderRow(r, idx, false)));
@@ -153,10 +157,11 @@ export function renderBoxesMarkdown(t, mono, m, text, idPrefix, width, {
 }
 
 export function renderTimeSeparator(t, m, label, id) {
-  const ruleColor = withAlpha(t.border, 0.65);
+  const c = chatTokens(t);
+  const ruleColor = c.hasChat ? c.border : withAlpha(t.border, 0.65);
   return h_flex().id(id).w_full().min_w(0).h(TIME_SEP_H).items_center().justify_center().gap(10)
     .child(div().flex_1().h(1).bg(ruleColor))
-    .child(div().flex_none().text_size(Math.max(11, m.metaSize)).text_color(t.dim).child(label))
+    .child(div().flex_none().text_size(Math.max(11, m.metaSize)).text_color(c.hasChat ? c.faint : t.dim).child(label))
     .child(div().flex_1().h(1).bg(ruleColor));
 }
 
@@ -165,6 +170,7 @@ export function renderCallLine(t, mono, m, item, {
   isOpen = false,
   onClick = null,
 } = {}) {
+  const c = chatTokens(t);
   const isOk = item.status === "ok";
   const isError = item.status === "error";
   const isRunning = !isOk && !isError;
@@ -174,32 +180,32 @@ export function renderCallLine(t, mono, m, item, {
 
   let row = h_flex().id(id).w_full().min_w(0).h(CALL_ROW_H).px(8).gap(8).items_center()
     .rounded(m.hairline ? m.chipRadius : 6)
-    .when(isOpen, (el) => el.bg(t.surface ?? t.raised))
+    .when(isOpen, (el) => el.bg(c.hasChat ? c.muted : (t.surface ?? t.raised)))
     .text_size(m.monoSize);
 
   if (onClick) {
     row = row.cursor_pointer()
-      .hover((s) => s.bg(t.hover ?? t.surface ?? t.raised))
+      .hover((s) => s.bg(c.hasChat ? c.muted : (t.hover ?? t.surface ?? t.raised)))
       .on_click((_e, cx) => onClick(item.itemKey, cx));
   }
 
   return row
-    .child(div().flex_none().text_size(10.5).text_color(t.dim).child(isOpen ? "▾" : "▸"))
-    .child(div().flex_none().font_family(mono).font_semibold().text_color(t.foreground).child(oneLine(item.tool) || "tool"))
-    .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(t.muted).child(summary))
+    .child(div().flex_none().text_size(10.5).text_color(c.hasChat ? c.faint : t.dim).child(isOpen ? "▾" : "▸"))
+    .child(div().flex_none().font_family(mono).font_semibold().text_color(c.hasChat ? c.strong : t.foreground).child(oneLine(item.tool) || "tool"))
+    .child(div().flex_1().min_w(0).truncate().font_family(mono).text_color(c.hasChat ? c.mutedForeground : t.muted).child(summary))
     .when(Boolean(took), (el) => el.child(
-      div().flex_none().font_family(mono).text_size(Math.max(10.5, m.metaSize - 0.5)).text_color(t.dim).child(took),
+      div().flex_none().font_family(mono).text_size(Math.max(10.5, m.metaSize - 0.5)).text_color(c.hasChat ? c.faint : t.dim).child(took),
     ))
     .when(hasOutput && !isOpen, (el) => el.child(
-      div().flex_none().font_family(mono).text_size(Math.max(10, m.metaSize - 1)).text_color(t.dim)
+      div().flex_none().font_family(mono).text_size(Math.max(10, m.metaSize - 1)).text_color(c.hasChat ? c.faint : t.dim)
         .child(item.totalLines > 0 ? `${item.totalLines}L` : ""),
     ))
     .child(
       isError
-        ? div().flex_none().font_semibold().text_size(m.metaSize).text_color(t.blocked ?? t.ansi1).child("failed")
+        ? div().flex_none().font_semibold().text_size(m.metaSize).text_color(c.hasChat ? c.destructive : (t.blocked ?? t.ansi1)).child("failed")
         : isRunning
-          ? svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working ?? t.accent).spin(900)
-          : svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.done ?? t.accent),
+          ? svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(c.hasChat ? c.liveLine : (t.working ?? t.accent)).spin(900)
+          : svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(c.hasChat ? c.addInk : (t.done ?? t.accent)),
     );
 }
 
@@ -207,22 +213,27 @@ export function renderToolChipRow(t, m, entry, {
   isOpen = false,
   onToggleGroup = null,
 } = {}) {
+  const c = chatTokens(t);
   const chips = entry.chips || [];
   return h_flex().w_full().min_w(0).py(CHIP_PAD_Y).gap(6).flex_wrap()
-    .children(chips.map((c, idx) => {
+    .children(chips.map((chip, idx) => {
       let el = chipFrame(t, m).id(`chip-${entry.groupKey}-${idx}`)
-        .child(svg(c.icon).size(12).flex_none().text_color(c.hasError ? (t.blocked ?? t.muted) : t.muted))
-        .child(div().min_w(0).truncate().child(oneLine(c.text)))
-        .when(c.running, (x) => x.child(
-          svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working ?? t.accent).spin(900),
+        .child(svg(chip.icon).size(12).flex_none().text_color(
+          chip.hasError
+            ? (c.hasChat ? c.destructive : (t.blocked ?? t.muted))
+            : (c.hasChat ? c.mutedForeground : t.muted),
         ))
-        .when(c.hasError && !c.running, (x) => x.child(
-          div().w(6).h(6).flex_none().rounded_full().bg(t.blocked ?? t.ansi1),
+        .child(div().min_w(0).truncate().child(oneLine(chip.text)))
+        .when(chip.running, (x) => x.child(
+          svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(c.hasChat ? c.liveLine : (t.working ?? t.accent)).spin(900),
         ))
-        .child(div().flex_none().text_color(t.dim).child(isOpen ? "▴" : "▾"));
+        .when(chip.hasError && !chip.running, (x) => x.child(
+          div().w(6).h(6).flex_none().rounded_full().bg(c.hasChat ? c.destructive : (t.blocked ?? t.ansi1)),
+        ))
+        .child(div().flex_none().text_color(c.hasChat ? c.faint : t.dim).child(isOpen ? "▴" : "▾"));
       if (onToggleGroup) {
         el = el.cursor_pointer()
-          .hover((s) => s.bg(t.hover ?? t.raised).text_color(t.foreground))
+          .hover((s) => s.bg(c.hasChat ? c.accent : (t.hover ?? t.raised)).text_color(c.hasChat ? c.strong : t.foreground))
           .on_click((_e, cx) => onToggleGroup(entry.groupKey, cx));
       }
       return el;
@@ -237,6 +248,7 @@ export function renderToolGroupEntry(t, mono, m, entry, {
   onToggleCall = null,
   onToggleToolOutput = null,
 } = {}) {
+  const c = chatTokens(t);
   const box = v_flex().id(`tg-${entry.groupKey}`).w_full().min_w(0).gap(CHIP_GAP)
     .child(renderToolChipRow(t, m, entry, { isOpen, onToggleGroup }));
   if (!isOpen) return box;
@@ -261,7 +273,7 @@ export function renderToolGroupEntry(t, mono, m, entry, {
   }
   return box.child(
     v_flex().w_full().min_w(0).pl(OPEN_INDENT).gap(2)
-      .border_l(1).border_color(withAlpha(t.border, 0.7))
+      .border_l(1).border_color(c.hasChat ? c.borderStrong : withAlpha(t.border, 0.7))
       .children(callRows),
   );
 }
@@ -273,6 +285,7 @@ export function renderAgentNoteEntry(t, mono, m, entry, {
   onToggleNote = null,
   onOpenMenu = null,
 } = {}) {
+  const c = chatTokens(t);
   const note = entry.note ?? { from: "", text: "" };
   const sender = noteSender(note.from);
   const preview = oneLine(note.text);
@@ -281,11 +294,11 @@ export function renderAgentNoteEntry(t, mono, m, entry, {
 
   let chip = chipFrame(t, m).id(`hc-chip-${entry.turn.id}`).max_w_full()
     .child(div().flex_1().min_w(0).truncate().child(label))
-    .when(canOpen, (el) => el.child(div().flex_none().text_color(t.dim).child(isOpen ? "▴" : "▾")));
+    .when(canOpen, (el) => el.child(div().flex_none().text_color(c.hasChat ? c.faint : t.dim).child(isOpen ? "▴" : "▾")));
 
   if (canOpen && onToggleNote) {
     chip = chip.cursor_pointer()
-      .hover((s) => s.bg(t.hover ?? t.raised).text_color(t.foreground))
+      .hover((s) => s.bg(c.hasChat ? c.accent : (t.hover ?? t.raised)).text_color(c.hasChat ? c.strong : t.foreground))
       .on_click((_e, cx) => onToggleNote(entry.turn.id, cx));
   }
 
@@ -299,8 +312,8 @@ export function renderAgentNoteEntry(t, mono, m, entry, {
   const body = renderBoxesMarkdown(t, mono, m, note.text, bodyId, noteWidth, { onOpenMenu });
 
   let bodyBox = div().w_full().min_w(0).pl(OPEN_INDENT)
-    .border_l(2).border_color(withAlpha(t.border, 0.8))
-    .text_color(t.muted)
+    .border_l(2).border_color(c.hasChat ? c.borderStrong : withAlpha(t.border, 0.8))
+    .text_color(c.hasChat ? c.mutedForeground : t.muted)
     .child(body ?? div().text_size(m.bodySize).child(note.text));
 
   if (onOpenMenu) {
@@ -407,6 +420,7 @@ export function renderBoxEntry(t, mono, m, entry, {
 }
 
 export function renderContextMenuView(t, m, { items = [], overlay = null, handle = null, onCopy = null, onClose = null } = {}) {
+  const c = chatTokens(t);
   const list = Array.isArray(items) ? items : [];
   const rowH = m.hairline ? 24 : 28;
   return v_flex().id("chat-context-menu").w_full().min_h(0)
@@ -418,9 +432,9 @@ export function renderContextMenuView(t, m, { items = [], overlay = null, handle
     .children(list.map((item, i) => (
       h_flex().id(`chat-menu-item-${i}`).h(rowH).px(10).items_center()
         .rounded(m.hairline ? m.chipRadius : 6)
-        .text_size(m.bodySize).text_color(t.foreground)
+        .text_size(m.bodySize).text_color(c.hasChat ? c.foreground : t.foreground)
         .cursor_pointer()
-        .hover((s) => s.bg(t.hover ?? t.raised))
+        .hover((s) => s.bg(c.hasChat ? c.accent : (t.hover ?? t.raised)))
         .on_click((_e, cx) => {
           if (onCopy) onCopy(item, cx);
           if (onClose) onClose(overlay);

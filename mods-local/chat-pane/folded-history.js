@@ -3,10 +3,50 @@
 // (compact right-aligned user bubble, quiet inline thinking and tool disclosure lines,
 // and plain Markdown replies) for the newest turn and any clicked older turn.
 // No import from "gpui-kit", "gpui-base", or "herdr", so Node can test and probe it directly.
+import { CONTEXT_THRESHOLDS } from "../_lib/ops-footer.js";
 import { formatDuration } from "../_lib/transcript.js";
 import { buildToolChips, noteSender, oneLine } from "./boxes.js";
 
 export const DEFAULT_VISIBLE_TURNS = 60;
+
+export const PICKED_CONTEXT_MARKS = Object.freeze([
+  Object.freeze({ percent: CONTEXT_THRESHOLDS.prepare, label: "plan", stageWord: "PLAN", tone: "plan" }),
+  Object.freeze({ percent: CONTEXT_THRESHOLDS.transition, label: "warn", stageWord: "WARN", tone: "warn" }),
+  Object.freeze({ percent: CONTEXT_THRESHOLDS.critical, label: "crit", stageWord: "CRIT", tone: "crit" }),
+]);
+
+/**
+ * Single rule for the displayed context percentage, stage word, and 60%/75%/90% threshold marks.
+ * Clamps the used/window ratio to 0..1 first and floors the percentage so display, badge, and
+ * marks always agree. Returns percent null and stageWord null when window is not a finite > 0.
+ */
+export function contextStageForPercent(used, window) {
+  const hasWindow = typeof window === "number" && Number.isFinite(window) && window > 0;
+  let percent = null;
+  if (hasWindow) {
+    const u = typeof used === "number" && Number.isFinite(used) && used >= 0 ? used : 0;
+    const ratio = Math.min(1, Math.max(0, u / window));
+    if (ratio >= 1) {
+      percent = 100;
+    } else if (ratio <= 0) {
+      percent = 0;
+    } else {
+      const scaled = Number.isFinite(u * 100) ? (u * 100) / window : ratio * 100;
+      percent = Math.min(100, Math.floor(scaled));
+    }
+  }
+  let stageWord = null;
+  let tone = null;
+  const marks = PICKED_CONTEXT_MARKS.map((mark) => {
+    const past = percent !== null && percent >= mark.percent;
+    if (past) {
+      stageWord = mark.stageWord;
+      tone = mark.tone;
+    }
+    return { ...mark, past };
+  });
+  return { percent, stageWord, tone, marks };
+}
 
 // Records that Claude Code writes as user text, not owner prompts.
 const SYSTEM_NOISE_RE = /^\s*(?:<local-command-(?:stdout|stderr|caveat)>|<system-reminder>|<bash-(?:input|stdout|stderr)>|Caveat: The messages below were generated)/;

@@ -1,0 +1,60 @@
+{"type":"hello","seq":1,"v":1,"address":"t7","agent":"claude-code","can_send":true,"read_only_reason":null,"limits":{"line_bytes":262144,"command_bytes":65536}}
+{"type":"session.snapshot","seq":2,"session":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01","state":"idle","kind":null,"model":"demo-model-1","thinking":"high","cwd":"/work/demo","turns_total":2,"turns_sent":2,"first_turn":1}
+{"type":"turn.start","seq":3,"turn":1,"at":1768467604000,"user":{"text":"Add a greeting to the demo page.","from":"owner","hc_from":null,"hc_note":null},"notice":null}
+{"type":"thinking","seq":4,"turn":1,"item":"think:1:1","text":"The page is one file. I read it first.","at":1768467606000}
+{"type":"message","seq":5,"turn":1,"item":"text:1:2","role":"assistant","text":"I read the page first.","at":1768467606000}
+{"type":"tool.start","seq":6,"turn":1,"item":"tool:call-1","tool":"Read","header":"read /work/demo/page.html","arg":"/work/demo/page.html","at":1768467606000}
+{"type":"tool.end","seq":7,"turn":1,"item":"tool:call-1","status":"ok","output":"<h1>Demo</h1>\n<p>Nothing here yet.</p>","total_lines":2,"truncated":false,"duration_ms":2000}
+{"type":"tool.start","seq":8,"turn":1,"item":"tool:call-2","tool":"Edit","header":"Edit /work/demo/page.html","arg":"/work/demo/page.html","at":1768467610000}
+{"type":"tool.end","seq":9,"turn":1,"item":"tool:call-2","status":"ok","output":"The file was updated.","total_lines":1,"truncated":false,"duration_ms":2000}
+{"type":"message","seq":10,"turn":1,"item":"text:1:3","role":"assistant","text":"The page now says **Hello, reader.**","at":1768467614000}
+{"type":"turn.end","seq":11,"turn":1,"at":1768467614000,"reason":"next_turn"}
+{"type":"turn.start","seq":12,"turn":2,"at":1768467616000,"user":{"text":"Please run the tests of the demo page.","from":"hc","hc_from":"t9 reviewer-1","hc_note":{"from":"t9 reviewer-1","text":"Please run the tests of the demo page."}},"notice":null}
+{"type":"tool.start","seq":13,"turn":2,"item":"tool:call-3","tool":"Bash","header":"$ make test","arg":"make test","at":1768467618000}
+{"type":"tool.end","seq":14,"turn":2,"item":"tool:call-3","status":"error","output":"test greeting ... FAILED\n1 failed, 3 passed","total_lines":2,"truncated":false,"duration_ms":2000}
+{"type":"message","seq":15,"turn":2,"item":"text:2:4","role":"assistant","text":"One test fails: `greeting` expects a full stop.","at":1768467622000}
+{"type":"turn.end","seq":16,"turn":2,"at":1768467622000,"reason":"idle"}
+{"type":"session.ready","seq":17,"session":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01"}
+{"type":"session.state","seq":18,"state":"working","kind":null,"msg":null,"core_turn":4}
+{"type":"turn.start","seq":19,"turn":3,"at":1768467624000,"user":{"text":"Fix the test, and ask me before you change the page.","from":"owner","hc_from":null,"hc_note":null},"notice":null}
+{"type":"thinking","seq":20,"turn":3,"item":"think:3:5","text":"Two ways: change the test or change the page.","at":1768467626000}
+{"type":"message","seq":21,"turn":3,"item":"text:3:6","role":"assistant","text":"There are two ways.","at":1768467628000}
+{"type":"message","seq":22,"turn":3,"item":"text:3:6","role":"assistant","text":"There are two ways.\n\nI ask you first.","at":1768467628000}
+{"type":"question.open","seq":23,"turn":3,"item":"tool:call-4","questions":[{"question":"Which one do I change?","header":"Change","multi_select":false,"options":[{"label":"The test","description":"It drops the full stop.","preview":null},{"label":"The page","description":"It gets a full stop.","preview":null}]},{"question":"Which checks do I run?","header":"Checks","multi_select":true,"options":[{"label":"Unit tests","description":null,"preview":null},{"label":"Links","description":null,"preview":null},{"label":"Spelling","description":null,"preview":"make spell"}]}]}
+{"type":"session.state","seq":24,"state":"blocked","kind":"question","msg":"Which one do I change?","core_turn":4}
+{"type":"session.state","seq":25,"state":"blocked","kind":"question","msg":"Which one do I change?","core_turn":5}
+{"type":"command.result","seq":26,"id":"c1","command":"prompt.send","result":"refused","reason":"the agent is blocked"}
+{"type":"command.result","seq":27,"id":"c2","command":"turn.stop","result":"refused","reason":"the agent is not working"}
+{"type":"command.result","seq":28,"id":null,"command":null,"result":"refused","reason":"not a JSON object"}
+{"type":"session.state","seq":29,"state":"working","kind":null,"msg":null,"core_turn":5}
+{"type":"question.answered","seq":30,"turn":3,"item":"tool:call-4","state":"answered","answers":[{"question_index":0,"question":"Which one do I change?","kind":"option","selected":["The test"],"custom_text":null,"notes":"Keep the page short."},{"question_index":1,"question":"Which checks do I run?","kind":"multi","selected":["Unit tests","Links"],"custom_text":null,"notes":null}]}
+{"type":"message","seq":31,"turn":3,"item":"text:3:7","role":"assistant","text":"I change the","at":1768467636000}
+{"type":"item.removed","seq":32,"turn":3,"item":"text:3:7"}
+{"type":"tool.start","seq":33,"turn":3,"item":"tool:call-5","tool":"Bash","header":"$ make test links","arg":"make test links","at":1768467640000}
+{"type":"session.state","seq":34,"state":"done","kind":null,"msg":null,"core_turn":5}
+{"type":"session.state","seq":35,"state":"done","kind":null,"msg":null,"core_turn":6}
+{"type":"tool.end","seq":36,"turn":3,"item":"tool:call-5","status":"ok","output":"4 passed\n12 links checked","total_lines":2,"truncated":false,"duration_ms":2000}
+{"type":"message","seq":37,"turn":3,"item":"text:3:8","role":"assistant","text":"The test is fixed, and both checks pass.","at":1768467644000}
+{"type":"turn.end","seq":38,"turn":3,"at":1768467644000,"reason":"idle"}
+{"type":"session.state","seq":39,"state":"working","kind":null,"msg":null,"core_turn":6}
+{"type":"turn.start","seq":40,"turn":4,"at":1768467646000,"user":{"text":"Now build the whole site.","from":"owner","hc_from":null,"hc_note":null},"notice":null}
+{"type":"tool.start","seq":41,"turn":4,"item":"tool:call-6","tool":"Bash","header":"$ make site","arg":"make site","at":1768467648000}
+{"type":"session.state","seq":42,"state":"idle","kind":null,"msg":null,"core_turn":6}
+{"type":"session.state","seq":43,"state":"idle","kind":null,"msg":null,"core_turn":7}
+{"type":"tool.end","seq":44,"turn":4,"item":"tool:call-6","status":"error","output":"The user doesn't want to proceed with this tool use.","total_lines":1,"truncated":false,"duration_ms":2000}
+{"type":"turn.end","seq":45,"turn":4,"at":1768467650000,"reason":"interrupted"}
+{"type":"turn.start","seq":46,"turn":5,"at":1768467650000,"user":null,"notice":"Request interrupted"}
+{"type":"turn.end","seq":47,"turn":5,"at":1768467650000,"reason":"idle"}
+{"type":"error","seq":48,"code":"read_failed","text":"The session file cannot be read now. The chat bridge tries again.","fatal":false}
+{"type":"session.changed","seq":49,"session":"e27b94c3-6f18-4d0a-8a35-1b9c0d2e4f02","previous":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01"}
+{"type":"session.snapshot","seq":50,"session":"e27b94c3-6f18-4d0a-8a35-1b9c0d2e4f02","state":"idle","kind":null,"model":null,"thinking":null,"cwd":"/work/demo","turns_total":1,"turns_sent":1,"first_turn":1}
+{"type":"turn.start","seq":51,"turn":1,"at":1768467654000,"user":{"text":"/clear","from":"owner","hc_from":null,"hc_note":null},"notice":null}
+{"type":"turn.end","seq":52,"turn":1,"at":1768467654000,"reason":"idle"}
+{"type":"session.ready","seq":53,"session":"e27b94c3-6f18-4d0a-8a35-1b9c0d2e4f02"}
+{"type":"session.state","seq":54,"state":"working","kind":null,"msg":null,"core_turn":7}
+{"type":"turn.start","seq":55,"turn":2,"at":1768467656000,"user":{"text":"What does the demo page say?","from":"owner","hc_from":null,"hc_note":null},"notice":null}
+{"type":"message","seq":56,"turn":2,"item":"text:2:1","role":"assistant","text":"It says: Hello, reader.","at":1768467658000}
+{"type":"session.state","seq":57,"state":"done","kind":null,"msg":null,"core_turn":7}
+{"type":"session.state","seq":58,"state":"done","kind":null,"msg":null,"core_turn":8}
+{"type":"turn.end","seq":59,"turn":2,"at":1768467658000,"reason":"idle"}
+{"type":"exit","seq":60,"reason":"stdin_closed","exit_code":0}

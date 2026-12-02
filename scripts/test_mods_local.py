@@ -36,6 +36,32 @@ os.replace = replace
 sys.argv = [tool] + sys.argv[3:]
 runpy.run_path(tool, run_name="__main__")
 """
+# Runs the tool while its new version of the file WATCHED cannot go in (the first link or rename
+# onto that path): "save" makes a program save that file in the moment before, "refuse" makes the
+# disk refuse the new file (a stand-in of the test).
+PLACEMENT_FAILS = """
+import errno, os, runpy, sys
+tool, watched, how = sys.argv[1], sys.argv[2], sys.argv[3]
+real_link, real_rename, fired = os.link, os.rename, []
+def new_version(src, dst):
+    if os.fspath(dst) != watched or fired:
+        return
+    fired.append(True)
+    if how == "refuse":
+        raise OSError(errno.ENOSPC, "No space left on device (a stand-in of the test)")
+    with open(watched + ".save", "wb") as handle:
+        handle.write(b'{\\n  "zoom": 1.0\\n}\\n')
+    os.replace(watched + ".save", watched)
+def link(src, dst, *args, **kwargs):
+    new_version(src, dst)
+    return real_link(src, dst, *args, **kwargs)
+def rename(src, dst, *args, **kwargs):
+    new_version(src, dst)
+    return real_rename(src, dst, *args, **kwargs)
+os.link, os.rename = link, rename
+sys.argv = [tool] + sys.argv[4:]
+runpy.run_path(tool, run_name="__main__")
+"""
 TEMPLATE = {"id": "root", "type": "row", "theme": "tokyo-pill", "gap": 8, "children": [
     {"id": "spaces", "type": "block", "content": {"mod": "spaces-status", "props": {"helper": "h"}}}]}
 
@@ -150,6 +176,83 @@ class ModsLocal(unittest.TestCase):
         for name in ("todo-panel", "timeline-panel"):
             self.src(f"mods-local/{name}/main.js", f"// a stand-in of {name}\nexport default {{}};\n")
             self.src(f"mods-local/{name}/mod.json", "{}\n")
+
+    def fork_defaults(self):
+        """A small defaults-local/ in the checkout: two settings, the start layout and three bindings."""
+        self.src("defaults-local/settings.json", json.dumps({"ui_font": "F", "theme": "t"}, indent=2) + "\n")
+        self.src("defaults-local/shared.json", json.dumps({"layout": "tenant-pill"}, indent=2) + "\n")
+        self.src("defaults-local/keys.json", json.dumps({"global": {"ctrl-shift-d": "pane.split:right", "alt-x": "tab.new"},
+                                                         "terminal": {"ctrl-shift-a": "terminal.select_all"}}, indent=2) + "\n")
+
+    def test_install_never_replaces_a_value_that_the_user_chose(self):
+        self.fork_defaults()
+        mine = {"settings.json": '{\r\n  "zoom": 1.5,\r\n  "theme": "mine",\r\n  "ui_font": "Mine"\r\n}\r\n',
+                "shared.json": '{"layout": "main", "other": 1}\n',
+                "keys.json": json.dumps({"global": {"ctrl-shift-d": "tab.close", "alt-x": "space.new"},
+                                         "terminal": {"ctrl-shift-a": "terminal"}}, indent=2) + "\n"}
+        for name, text in mine.items():
+            (self.home / name).write_bytes(text.encode("utf-8"))
+        self.ok("install")
+        for name, text in mine.items():
+            self.assertEqual((self.home / name).read_bytes(), text.encode("utf-8"), name)
+
+    def test_a_default_that_the_user_removed_does_not_come_back(self):
+        self.fork_defaults()
+        shipped = json.dumps({"global": {"ctrl-shift-p": "app.palette"}}, indent=2) + "\n"
+        self.src("defaults/keys.json", shipped)  # the keys.json that the app ships: no person chose it
+        self.write(self.home / "settings.json", '{\n  "zoom": 1.0\n}\n')  # the app makes it at its first start
+        self.ok("install")
+        settings, shared, keys = (self.home / name for name in ("settings.json", "shared.json", "keys.json"))
+        written = json.loads(settings.read_text(encoding="utf-8"))
+        self.assertIn("theme", written)
+        self.write(settings, json.dumps({k: v for k, v in written.items() if k != "theme"}) + "\n")
+        self.write(shared, "{}\n")
+        # The shipped file again: only the one-time mark keeps the fork keys from coming back.
+        self.write(keys, shipped)
+        removed = {path: path.read_bytes() for path in (settings, shared, keys)}
+        self.ok("install")
+        self.assertEqual({path: path.read_bytes() for path in (settings, shared, keys)}, removed)
+
+    def test_a_failed_placement_never_deletes_the_file_that_the_user_had(self):
+        self.fork_defaults()
+        settings = self.home / "settings.json"
+        mine = b'{\n  "zoom": 1.5,\n  "mine": true\n}\n'
+        saved = b'{\n  "zoom": 1.0\n}\n'
+        runner = self.scratch / "placement-fails.py"
+        runner.write_text(PLACEMENT_FAILS, encoding="utf-8")
+        for case in ("a program saves the file", "the disk refuses the new file"):
+            with self.subTest(case):
+                for leftover in self.home.glob("settings.json*"):
+                    leftover.unlink()
+                settings.write_bytes(mine)
+                command = [sys.executable, str(runner), str(self.repo / "scripts/mods-local"), str(settings),
+                           "save" if case.startswith("a program") else "refuse", "install", "--home", str(self.home)]
+                result = subprocess.run(command, capture_output=True, text=True, env=self.env, timeout=120)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                files = [path.read_bytes() for path in self.home.iterdir() if path.is_file()]
+                self.assertIn(mine, files, result.stdout)
+                if case.startswith("a program"):
+                    self.assertEqual(settings.read_bytes(), saved, result.stdout)
+                else:
+                    self.assertEqual(settings.read_bytes(), mine, result.stdout)
+
+    def test_a_second_rollback_leaves_a_value_that_the_user_saved_after_a_partial_rollback(self):
+        self.fork_defaults()
+        settings, shared = self.home / "settings.json", self.home / "shared.json"
+        self.write(settings, '{\n  "zoom": 1.0\n}\n')
+        self.ok("install")
+        self.ok("claude-hook", "--config", str(self.config), "--apply")
+        # In a copy of the home, rollback leaves the Claude Code settings outside it: a partial rollback.
+        self.home = self.scratch / "a copy of the home"
+        shutil.copytree(self.scratch / "app home's", self.home, symlinks=True)
+        settings, shared = self.home / "settings.json", self.home / "shared.json"
+        self.assertNotEqual(self.tool("rollback").returncode, 0)
+        self.write(shared, json.dumps({"layout": "tenant-pill"}) + "\n")
+        self.write(settings, json.dumps({"zoom": 1.2, "ui_font": "F", "theme": "t"}) + "\n")
+        files = lambda: {path.name: path.read_bytes() if path.exists() else None for path in (settings, shared)}
+        saves = files()
+        self.assertNotEqual(self.tool("rollback").returncode, 0)
+        self.assertEqual(files(), saves)
 
     def test_a_panel_flag_installs_its_panel_and_without_the_flag_the_panel_is_skipped(self):
         self.panels()
@@ -363,6 +466,69 @@ class ModsLocal(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.home / "mods/a/main.js").read_text(encoding="utf-8"), edit, result.stdout)
         self.assertEqual((self.home / "themes/t.json").read_text(encoding="utf-8"), theme, result.stdout)
+
+    def test_install_with_the_chat_bridge_never_replaces_a_file_that_it_did_not_write_at_the_launcher_path(self):
+        self.src("mods-local/chat-pane/bridge/main.mjs", "// a stand-in of the bridge\n")
+        launcher = self.scratch / "user-home/.local/bin/herdr-chat-bridge"
+        other = self.scratch / "another app home"
+        other.mkdir()
+        for case in ("a file of the user", "the launcher of another app home"):
+            with self.subTest(case):
+                if case == "a file of the user":
+                    self.write(launcher, "#!/bin/sh\necho mine\n")
+                else:
+                    launcher.unlink()
+                    result = self.tool("install", "--with-chat-bridge", "--home", str(other), home=False)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                there, home = launcher.read_bytes(), self.home_state()
+                result = self.tool("install", "--with-chat-bridge")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(launcher.read_bytes(), there)
+                self.assertEqual(self.home_state(), home)
+
+    def test_rollback_removes_only_the_launcher_that_the_install_wrote(self):
+        self.src("mods-local/chat-pane/bridge/main.mjs", "// a stand-in of the bridge\n")
+        launcher = self.scratch / "user-home/.local/bin/herdr-chat-bridge"
+        self.ok("install", "--with-chat-bridge")
+        self.assertTrue(os.access(launcher, os.X_OK))
+        self.ok("rollback")
+        self.assertFalse(os.path.lexists(launcher))
+        # A file that took the place of the launcher after the install stays.
+        self.ok("install", "--with-chat-bridge")
+        launcher.unlink()
+        self.write(launcher, "#!/bin/sh\necho mine\n")
+        self.ok("rollback")
+        self.assertEqual(launcher.read_text(encoding="utf-8"), "#!/bin/sh\necho mine\n")
+
+    def test_rollback_keeps_a_copy_with_the_same_bytes_at_the_launcher_path(self):
+        self.src("mods-local/chat-pane/bridge/main.mjs", "// a stand-in of the bridge\n")
+        launcher = self.scratch / "user-home/.local/bin/herdr-chat-bridge"
+        self.ok("install", "--with-chat-bridge")
+        first = launcher.with_name("the launcher, moved away")
+        launcher.rename(first)
+        shutil.copy2(first, launcher)
+        self.ok("rollback")
+        self.assertEqual(launcher.read_bytes(), first.read_bytes())
+
+    def test_install_with_the_chat_bridge_writes_nothing_through_a_link_out_of_the_user_home(self):
+        self.src("mods-local/chat-pane/bridge/main.mjs", "// a stand-in of the bridge\n")
+        outside = self.scratch / "outside the user home"
+        outside.mkdir()
+        (self.scratch / "user-home/.local").mkdir()
+        (self.scratch / "user-home/.local/bin").symlink_to(outside)
+        result = self.tool("install", "--with-chat-bridge")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_install_with_the_chat_bridge_writes_no_launcher_into_the_app_home(self):
+        self.src("mods-local/chat-pane/bridge/main.mjs", "// a stand-in of the bridge\n")
+        home = self.scratch / "user-home/app"
+        home.mkdir()
+        (self.scratch / "user-home/.local").mkdir()
+        (self.scratch / "user-home/.local/bin").symlink_to(home / "mods/chat-pane")
+        result = self.tool("install", "--with-chat-bridge", "--home", str(home), home=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(os.path.lexists(home / "mods/chat-pane/herdr-chat-bridge"))
 
     def test_install_adds_chat_mode_key_only_when_free_and_never_changes_existing_bindings(self):
         self.src("mods-local/flat-tabs/main.js", "export default {};\n")

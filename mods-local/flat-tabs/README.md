@@ -9,7 +9,7 @@ the buttons of the right rail, and the window buttons. It is Herdr's shipped
 ## The buttons of the right rail
 
 Icon buttons show and hide the blocks of the right rail, in this order: Files,
-Artifacts and Walkr, then the opt-in panels To-do (`todo-panel`) and
+Artifacts and Walkr, then the panels To-do (`todo-panel`) and
 Timeline (`timeline-panel`). A lit button means that its block shows.
 
 - A click on a shown block hides it. When it was the last shown of these
@@ -27,10 +27,14 @@ Timeline (`timeline-panel`). A lit button means that its block shows.
   first block that shows the mod (`files` or `rail-files`, `artifacts`,
   `walkr`, `todo-panel`, `timeline-panel`). A layout without the
   block gets no button.
-- The templates of `layouts-local/` have no block of the two panels, so they
-  show no To-do or Timeline button. `scripts/mods-local install
-  --with-todo-panel` (or `--with-timeline-panel`) installs a panel, and
-  `scripts/mods-local layout-plan NAME --apply` then adds its hidden block,
+- `layouts-local/tenant-hairline.json` has the hidden blocks of the two
+  panels, after Walkr; `layouts-local/tenant-pill.json` has none, so it
+  shows no To-do or Timeline button. `scripts/mods-local install` installs
+  a missing panel without its flag, also with `--no-defaults`, when it writes
+  `tenant-hairline.json` (the home has none) or the home's
+  `tenant-hairline.json` names it; a panel folder that is there changes only
+  with `--with-todo-panel` or `--with-timeline-panel`. `scripts/mods-local
+  layout-plan NAME --apply` adds their hidden blocks,
   with the id above, after the other blocks of the rail of a personal layout.
   The two buttons come last because the plan appends the blocks at the end
   of the rail, and the three other buttons keep their places.
@@ -220,9 +224,11 @@ shared with `spaces-status`):
 Linux is Tier 1. macOS is supported next. Windows is not supported.
 
 Install with `scripts/mods-local install` from this checkout: it copies each mod of
-`mods-local/` (the opt-in mods only with their flag: `browser` with `--with-browser`, the panels
-`todo-panel` with `--with-todo-panel` and `timeline-panel` with `--with-timeline-panel`), the
-shared modules of `mods-local/_lib/`, the local themes and the missing layout templates into the
+`mods-local/` (the opt-in `browser` only with `--with-browser`; the panels `todo-panel` and
+`timeline-panel` with `--with-todo-panel` and `--with-timeline-panel`, or without its flag a
+missing panel that `tenant-hairline.json` names, when install writes that template or the home has
+it, also with `--no-defaults`), the shared modules of `mods-local/_lib/`, the local themes, the missing layout templates
+and the fork defaults of `defaults-local/` into the
 app home (`~/.config/herdr-app` by default), and saves what it replaces for
 `scripts/mods-local rollback`. Close the app first,
 and read `scripts/mods-local diff` before (it writes nothing).

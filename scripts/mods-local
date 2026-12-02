@@ -3,8 +3,10 @@
 show what that changes first, and undo it.
 
     scripts/mods-local install [--home PATH] [--dry-run] [--with-browser] [--with-todo-panel]
-                               [--with-timeline-panel] [--bin PATH]
+                               [--with-timeline-panel] [--with-chat-bridge] [--no-defaults]
+                               [--bin PATH]
     scripts/mods-local diff [--home PATH] [--with-browser] [--with-todo-panel] [--with-timeline-panel]
+                            [--with-chat-bridge] [--no-defaults]
     scripts/mods-local layout-plan NAME [--home PATH] [--apply]
     scripts/mods-local claude-hook --config DIR [--config DIR ...] [--home PATH] [--apply]
     scripts/mods-local rollback [--home PATH] [--dry-run] [--force]
@@ -21,9 +23,39 @@ What install manages (nothing else in the app home is touched):
   mods-local/_lib/    -> mods/_lib/    the shared modules (mods import ../_lib/x.js)
   themes-local/*.json -> themes/
   layouts-local/*.json -> layouts/     only when missing: a layout that exists is never written
-  keys.json           adds global "ctrl-shift-m": "flat-tabs.toggle-chat" only when keys.json
-                      exists and neither the key nor the command is bound there
+  keys.json           the chat line of flat-tabs: adds global "ctrl-shift-m": "flat-tabs.toggle-chat"
+                      only when keys.json exists, neither the key nor the command is bound there,
+                      no chord starts with that key, and no earlier install added it (the record
+                      marks it, so a person who removes it does not get it back). It is the only
+                      change of a keys.json that a person chose, also with --no-defaults.
   mods/role-set/      retired: saved in the backup and removed
+  defaults-local/     the fork defaults, each written one time (see below); --no-defaults: none
+
+The fork defaults (defaults-local/): a value that the home has is never replaced, and each default
+is written at most one time: the record marks it, so a default that a person removes later does
+not come back.
+  settings.json, shared.json  each key of the file of defaults-local/ that the file of the home
+                      does not have (shared.json: the start layout). Written only while no app
+                      runs on the home: the app keeps these files in memory and writes them whole.
+                      The tool never makes settings.json: in a home without one, the settings
+                      defaults come with the next install after the first start of the app.
+  keys.json           not on macOS. The whole file, only when keys.json is absent or no person
+                      chose it (byte for byte a keys.json that the app shipped, defaults/keys.json
+                      or src/keys/shipped/, that file with the ctrl-shift-m line of install, or an
+                      earlier fork default, defaults-local/keys-earlier/), and no binding of the
+                      fork default has a mark yet. The tool leaves the fork default out of a
+                      keys.json that a person chose (there its only change is the chat line
+                      above); the plan says so and marks the default as kept.
+  themes-local/<theme>.json of the "theme" of defaults-local/settings.json: written only when the
+                      home has no file of that name, or the file is still the copy that the tool
+                      wrote; not with --no-defaults. It is a theme file, no setting: a later
+                      install without --no-defaults copies it, and the "theme" key stays declined.
+--no-defaults marks each default that is not settled yet as declined: no later install writes it.
+A mark that a stopped run left pending proves no write, also when the file holds the planned value:
+the next run counts that default as done, writes it no more, and claims no write of it.
+Rollback removes a settings.json or shared.json key only while it holds the value that the tool
+wrote (and a file that the tool made, when nothing else is left in it); keys.json goes back with
+the other targets.
 Mod folders are copied, never linked (a linked folder finds ../_lib beside its target), without
 test/, *.test.js, .gitignore, gpui-kit.d.ts, jsconfig.json and __pycache__/. A mod folder is
 replaced whole, so a file that the checkout no longer has does not stay. The app writes
@@ -32,13 +64,45 @@ change. A mod folder that is a symbolic link is replaced by a real folder; the b
 link itself, and nothing is written through it.
 
 The opt-in mods and their flags: browser (--with-browser, needs a servo build), and the panels of
-the right rail todo-panel (--with-todo-panel) and timeline-panel (--with-timeline-panel). Without
-its flag, the plan names an opt-in mod as skipped. A flag of an opt-in mod whose folder this
-checkout does not have prints one line and installs nothing for it. An opt-in mod that an earlier
-install put in stays when its flag is left out, and is not updated then; rollback removes it.
+the right rail todo-panel (--with-todo-panel) and timeline-panel (--with-timeline-panel). An
+opt-in mod that a layout template of layouts-local/ needs comes without its flag, also with
+--no-defaults, while the home has no folder of it: the template names it and this install writes
+the template (the home has no file of its name), or the file of that name in the home names it
+(the app does not offer a layout whose mod is missing). A folder of it that is there is replaced
+or updated only with its flag. Without its flag, the plan names an opt-in mod as skipped.
+A flag of an opt-in mod whose folder this checkout does not have prints one line and installs
+nothing for it. An opt-in mod that an earlier install put in stays when its flag is left out, and
+is not updated then; rollback removes it.
 
 A mod folder that an earlier install put in and that this checkout no longer has is retired only
 while it is as the tool left it; else install leaves it and names it.
+
+--with-chat-bridge (install and diff): also the launcher ~/.local/bin/herdr-chat-bridge of the HOME
+of the run, outside the app home. HOME must be the absolute path of a folder, and the real path of
+~/.local/bin inside the real path of HOME and outside the real path of the app home; else install
+refuses, names the folder and writes nothing. Install makes the missing folders of ~/.local/bin with
+mode 0755 less the umask (no write access for group and other); it leaves the mode of a folder that
+is there. The launcher is a shell file that runs
+exec node '<app home>/mods/chat-pane/bridge/main.mjs' "$@": no shell stays between the caller and
+node. It belongs to one app home: install writes it only where no file is, or over the launcher that
+the record of this app home placed and that is unchanged. The record keeps the identity of that file
+(inode, times, mode) beside its content, so a copy with the same bytes is another file. Any other
+file there (also the launcher of another app home) is never replaced: install names it, writes
+nothing and exits 1. After a run that stopped before its record, the tool never takes a file there
+as its own. Without the flag, install leaves an earlier launcher as it is. rollback removes the
+launcher while it is the file that install placed; another file there stays. Install says when node
+or ~/.local/bin is not on the PATH (each entry as written: a literal ~ is no home there).
+Limits of the launcher: the tool does not guard against a second program of the same user that
+changes the launcher path between a check of the tool and its write.
+- A file that another program puts at the launcher path between the last ownership check of the
+  tool and its replace or removal is replaced or removed.
+- A file that another program swaps in at the launcher path between the placement of the launcher
+  and the read of its identity is recorded as the launcher.
+- After a run that stopped between the placement of the launcher and its record, rollback keeps the
+  launcher, names it and settles the record, so remove that file by hand.
+- While a stopped launcher write is pending and a file is at the launcher path of the HOME of the
+  run, install and claude-hook --apply refuse until a rollback ran, as for each other target in an
+  unknown state.
 
 Before it changes a target, install copies each folder and file that it replaces or retires to
 .local-mods-backups/<time>-<commit>/ in the app home, and checks the copy. Then it writes its
@@ -62,13 +126,27 @@ and nothing changes.
 Personal layouts (layouts/*.json) and Claude Code settings change only with layout-plan --apply
 and claude-hook --apply, and go back with rollback. layout-plan also adds a hidden block of each
 installed panel (a folder mods/<panel>/ in the app home) to the right rail of the layout and of
-its hairline twin, for the rail button of flat-tabs. The tool writes only into the app home and
-the config folders named with --config, and a temporary folder of the system for the check of
---bin. It starts no app and connects to nothing.
+its hairline twin, for the rail button of flat-tabs. The tool writes only into the app home, the
+config folders named with --config, ~/.local/bin with --with-chat-bridge, and a temporary folder
+of the system for the check of --bin. It starts no app and connects to nothing, except that
+install (before it writes settings.json or shared.json) and rollback (before its first change)
+open and close the control socket herdr-app.sock of the app home, with no word sent, to see
+whether an app runs there (the test of the app itself, src/control.rs). Only no herdr-app.sock,
+or a socket there that refuses the connect, counts as no app; anything else counts as an app that
+may run.
 
-Limit: the tool takes no lock. Another run of it, the app, or another program that writes into
-the app home while the tool runs can change a target between its check and its write: close the
-app and run one command at a time.
+Close the app before install and rollback. A command that writes holds a lock of the app home (a
+flock on its folder) from its first read of the record to its last write: a second command that
+writes into the same home refuses. The lock does not stop the app or another program. The tool
+moves settings.json, shared.json and keys.json aside before it puts its version in. It removes the
+version that it moved aside only when that is the version that it planned on and its own version is
+in place; on every other outcome it gives it back, or keeps it beside the file as
+<name>.kept-by-mods-local-<time>, and says so. A run that stopped after the move left the file as
+.<name>.mods-local-old-<pid>: the next install or rollback puts it back while the file is absent,
+else refuses and names it. The tool cannot prove that an app that starts in that moment has not
+read a file yet. It does not guard against another program that replaces the app home folder, or
+a folder on the path of ~/.local/bin of --with-chat-bridge, while it runs (it checks that path
+again before it makes a folder of it, and directly before it writes or removes the launcher).
 
 Exit status: 0 done (diff: nothing to install and nothing found), 1 refused, failed or (diff)
 something to install or found, 2 a bad argument.
@@ -76,11 +154,14 @@ something to install or found, 2 a bad argument.
 import argparse
 import difflib
 import errno
+import fcntl
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -92,6 +173,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODS_SRC = ROOT / "mods-local"
 THEMES_SRC = ROOT / "themes-local"
 LAYOUTS_SRC = ROOT / "layouts-local"
+FORK_SRC = ROOT / "defaults-local"
 MANIFEST = ".local-mods-installed.json"
 BACKUPS = ".local-mods-backups"
 SHARED = "_lib"
@@ -112,6 +194,9 @@ SKIP_FILES = {".gitignore", "gpui-kit.d.ts", "jsconfig.json"}
 APP_MADE_TOP = {"gpui-kit.d.ts", "jsconfig.json"}
 APP_MADE_DIRS = {"__pycache__"}
 HOOK_FILE = "mods/chat-pane/claude-session.py"
+# The launcher of the chat bridge (--with-chat-bridge), in ~/.local/bin of the HOME of the run.
+LAUNCHER = "herdr-chat-bridge"
+BRIDGE_FILE = "mods/chat-pane/bridge/main.mjs"
 HOOK_EVENTS = ("SessionStart", "SessionEnd")
 KEYS_FILE = "keys.json"
 CHAT_MODE_KEY = "ctrl-shift-m"
@@ -170,7 +255,7 @@ def git(*args):
 def checkout():
     """(full commit or "unknown", True when the sources have uncommitted changes)."""
     commit = git("rev-parse", "HEAD") or "unknown"
-    status = git("status", "--porcelain", "--", "mods-local", "themes-local", "layouts-local")
+    status = git("status", "--porcelain", "--", "mods-local", "themes-local", "layouts-local", "defaults-local")
     return commit, bool(status)
 
 
@@ -187,7 +272,7 @@ def header(home, commit, dirty, args=None, writes=False):
         say(f"app home, real path: {real}")
     if writes and args is not None and not args.home:
         say(f"no --home: using {home}")
-    note = " (with uncommitted changes in mods-local/, themes-local/ or layouts-local/)" if dirty else ""
+    note = " (with uncommitted changes in mods-local/, themes-local/, layouts-local/ or defaults-local/)" if dirty else ""
     branch = git("rev-parse", "--abbrev-ref", "HEAD")
     branch = f" on {branch}" if branch and branch != "HEAD" else ""
     say(f"checkout: {short(commit)}{branch}{note}")
@@ -203,6 +288,29 @@ def require_home(home):
     known = [name for name in ("mods", "layouts", "themes", "settings.json", KEYS_FILE, MANIFEST, BACKUPS) if os.path.lexists(home / name)]
     if not known and any(os.scandir(home)):
         raise Refuse(f"{home} holds files but no mods/, layouts/, themes/ or settings.json: it does not look like an app home")
+
+
+# The lock of the app home that this run holds (an open folder with an exclusive flock).
+LOCKS = []
+
+
+def lock_home(home):
+    """Takes the lock of the app home for the rest of this run: an exclusive flock on its folder,
+    without waiting, so a second command that writes into the same home refuses. The app takes no
+    such lock: it does not keep the app out."""
+    try:
+        fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as error:
+        raise Refuse(f"cannot open the app home to lock it ({error.strerror or error}): nothing changed")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        os.close(fd)
+        if error.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+            raise Refuse("another run of scripts/mods-local writes into this app home now (it holds the lock of the "
+                         "home): run the command again after it ends; nothing changed")
+        raise Refuse(f"cannot lock the app home ({error.strerror or error}): nothing changed")
+    LOCKS.append(fd)
 
 
 def real_dir(home, rel, create=False):
@@ -358,9 +466,10 @@ def opted_in(args):
     return {name for name in OPT_IN if getattr(args, "with_" + name.replace("-", "_"), False)}
 
 
-def wanted(opted):
+def wanted(opted, needed=()):
     """target rel path -> {kind, source, state} for everything that install manages, and the
-    names of the opt-in mods left out. `opted`: the opt-in mods that the flags name."""
+    names of the opt-in mods left out. `opted`: the opt-in mods that the flags name; `needed`: the
+    missing opt-in mods that a layout template needs (template_mods)."""
     out, left_out = {}, []
     if not MODS_SRC.is_dir():
         raise Refuse(f"no {rel_to(ROOT, MODS_SRC)}/ in this checkout")
@@ -370,7 +479,7 @@ def wanted(opted):
             kind = "lib"
         elif name.startswith("_") or not is_mod_folder(folder):
             continue
-        elif name in OPT_IN and name not in opted:
+        elif name in OPT_IN and name not in opted and name not in needed:
             left_out.append(name)
             continue
         else:
@@ -402,16 +511,17 @@ FORMAT = 2
 KINDS = {"mod": "mods", "lib": "mods", "theme": "themes", "template": "layouts", "layout": "layouts", "twin": "layouts", "keys": ""}
 CREATED = ("mods", "themes", "layouts")
 CLAUDE_KIND = "claude-settings"
+LAUNCHER_KIND = "chat-bridge-launcher"
 SETTINGS = "settings.json"
 SETTINGS_BACKUP = "settings.json.before-mods-local-"
 STATES = ("absent", "link", "file", "dir", "other")
 
 
 class Changed(Refuse):
-    """A target is not in the state that the plan and the backup saw."""
+    """A target is not in the state that the plan and the backup saw, and the tool wrote nothing there."""
 
-    def __init__(self, name):
-        super().__init__(f"{name} changed since the plan: run the command again")
+    def __init__(self, name, text=None):
+        super().__init__(text or f"{name} changed since the plan: run the command again")
 
 
 def bad(where, why):
@@ -473,7 +583,9 @@ def check_entry(where, entry, backup_ok):
 def validate_manifest(data):
     """Checks the whole record before any use: each target is a direct managed path of its kind,
     each backup is a backup path of its target, `created` names only the three folders, and each
-    entry outside the app home is the absolute path of a settings.json."""
+    entry outside the app home (the area "claude") is the absolute path of a settings.json, or of
+    the launcher of --with-chat-bridge, which has no backup: install never writes over a file that
+    it did not write there."""
     if not isinstance(data, dict) or data.get("format") not in (1, FORMAT) or not isinstance(data.get("targets"), dict):
         raise Refuse(f"{MANIFEST} is not a record of this tool")
     for key, kind in (("claude", dict), ("backups", list), ("created", list)):
@@ -505,9 +617,10 @@ def validate_manifest(data):
         check_entry(where, entry, lambda b, key=key: target_backup_ok(b, key))
     for key, entry in data["claude"].items():
         where = f"claude {key!r}"
-        if not ("\0" not in key and os.path.isabs(key) and os.path.normpath(key) == key and os.path.basename(key) == SETTINGS):
-            bad(where, f"no absolute path of a {SETTINGS}")
-        if not isinstance(entry, dict) or entry.get("kind") != CLAUDE_KIND:
+        kinds = {SETTINGS: CLAUDE_KIND, LAUNCHER: LAUNCHER_KIND}
+        if not ("\0" not in key and os.path.isabs(key) and os.path.normpath(key) == key and os.path.basename(key) in kinds):
+            bad(where, f"no absolute path of a {SETTINGS} or of the launcher {LAUNCHER}")
+        if not isinstance(entry, dict) or entry.get("kind") != kinds[os.path.basename(key)]:
             bad(where, "a kind that this tool does not write")
         if data["format"] == 1:
             entry["home"] = None  # a record of format 1 binds no entry outside the app home (null: not bound)
@@ -518,7 +631,10 @@ def validate_manifest(data):
         mode = entry.get("before", {}).get("mode") if isinstance(entry.get("before"), dict) else None
         if mode is not None and not (type(mode) is int and 0 <= mode <= 0o777):
             bad(where, "a file mode that this tool does not write")
-        check_entry(where, entry, lambda b, key=key: claude_backup_ok(b, key))
+        # A launcher entry has no backup: a "saved" state before the tool, or a backup, is refused.
+        launcher = entry["kind"] == LAUNCHER_KIND
+        check_entry(where, entry, lambda b, key=key, launcher=launcher: not launcher and claude_backup_ok(b, key))
+    check_fork_marks(data)
     return data
 
 
@@ -630,7 +746,7 @@ def write_manifest(home, manifest, commit, dirty):
     """Writes the record; a record with no entry left goes."""
     manifest["format"], manifest["commit"], manifest["dirty"] = FORMAT, commit, dirty
     manifest["updated"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    if not manifest["targets"] and not manifest["claude"] and not any(
+    if not manifest["targets"] and not manifest["claude"] and not manifest.get(FORK_MARKS) and not any(
             os.path.isdir(home / rel) for rel in manifest.get("created", [])):
         if os.path.lexists(home / MANIFEST):
             os.unlink(home / MANIFEST)
@@ -665,28 +781,51 @@ def restores(home, area, entry):
 def settle(home, manifest, here):
     """Settles the pending marks of a run that stopped, by the state found (in memory only): the
     new state in place makes the step done (a rollback step only when that state is what the entry
-    restores), the old state undoes the mark. Returns (area, key) of each target that is in neither
-    state, and of each entry with no state that the tool made ("now"; a stopped rollback can leave
-    one). Entries outside the home that are not bound to this home stay as they are."""
+    restores; a write of the launcher never, as no identity of its file is recorded then), the old
+    state undoes the mark. keys.json is the exception: a write mark there proves no write, so it
+    goes in every state, with no claim. Returns (area, key) of each target that is
+    in neither state, and of each entry with no state that the tool made ("now"; a stopped rollback
+    can leave one). Entries outside the home that are not bound to this home stay as they are, and so
+    does a launcher entry at another path than the launcher path of the HOME of the run: it is not
+    read (rollback skips it and names it)."""
     unknown = []
     for area in ("targets", "claude"):
         for key, entry in list(manifest[area].items()):
             mark = entry.get("pending")
-            if area == "claude" and not bound_here(entry, here):
+            if area == "claude" and (not bound_here(entry, here)
+                                     or entry["kind"] == LAUNCHER_KIND and key != str(launcher_path()[0])):
                 continue
+            if mark is not None and area == "targets" and key == KEYS_FILE and mark["op"] == "write":
+                # A pending mark proves no write of keys.json: a person can have put the same bytes
+                # there. The file stays as it is, the tool claims no write of this run, and the
+                # bindings of the run count as done (settle_key_marks).
+                del entry["pending"]
+                settle_key_marks(manifest, area, key, None)
+                if "now" not in entry:
+                    del manifest[area][key]
+                    continue
+                mark = None
             if mark is not None:
                 cur = state_of(target_path(home, area, key), app_made=app_made_kind(entry))
                 if mark["op"] == "rollback" and mark["to"] != restores(home, area, entry):
                     unknown.append((area, key))  # a rollback mark that does not lead to the state before
                     continue
+                if mark["op"] == "write" and entry["kind"] == LAUNCHER_KIND and cur != mark["from"]:
+                    # The record holds no identity of a launcher that this stopped write placed: a file
+                    # there is never taken as the tool's own (owned).
+                    unknown.append((area, key))
+                    continue
                 if cur == mark["to"] and mark["op"] == "write":
                     entry["now"] = mark["to"]
                     del entry["pending"]
+                    settle_key_marks(manifest, area, key, True)
                 elif cur == mark["to"]:
                     del manifest[area][key]  # a rollback step that was done
                     continue
                 elif cur == mark["from"]:
                     del entry["pending"]
+                    if mark["op"] == "write":
+                        settle_key_marks(manifest, area, key, False)
                     if mark["op"] == "write" and "now" not in entry:
                         del manifest[area][key]
                         continue
@@ -729,6 +868,7 @@ def finish(manifest, step, commit):
         return
     entry["now"], entry["commit"] = entry["pending"]["to"], commit
     del entry["pending"]
+    settle_key_marks(manifest, step.area, step.key, True)
 
 
 class Step:
@@ -776,6 +916,8 @@ def drop_mark(manifest, step):
     if entry is None or "pending" not in entry:
         return
     op = entry.pop("pending")["op"]
+    if op == "write":
+        settle_key_marks(manifest, step.area, step.key, False)
     if op == "write" and "now" not in entry:
         del manifest[step.area][step.key]
 
@@ -946,18 +1088,46 @@ def expect(path, state, name, app_made=False):
         raise Changed(name)
 
 
-def place(src, dst):
-    """Moves `src` to `dst`. A file or a link goes by a hard link and an unlink, so that a file that
-    appeared at `dst` is not replaced (FileExistsError); a folder goes by a rename."""
-    if os.path.isdir(src) and not os.path.islink(src):
-        return os.rename(src, dst)
+# The errors of a hard link on a file system that has none.
+NO_LINKS = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EMLINK, errno.EXDEV}
+
+
+def link_new(src, dst):
+    """Gives the file or link `src` the new name `dst` too, and never replaces what is at `dst`
+    (FileExistsError): a hard link, or on a file system without hard links a new link or a file
+    created exclusively, whose bytes are read back and compared. Any other failure raises."""
     try:
         os.link(src, dst, follow_symlinks=False)
+        return
     except FileExistsError:
         raise
-    except (OSError, NotImplementedError):
-        move_to(src)(dst)  # no hard links here: a rename after a check
-        return
+    except OSError as error:
+        if error.errno not in NO_LINKS:
+            raise
+    if os.path.islink(src):
+        return os.symlink(os.readlink(src), dst)
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        data, mode = handle.read(), stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+    fd = os.open(dst, NEW_FILE, mode)
+    try:
+        fill(fd, data, mode, True)
+        with open(dst, "rb") as handle:
+            if handle.read() != data:
+                raise OSError(errno.EIO, "the copy differs from its source", str(dst))
+    except BaseException:
+        os.unlink(dst)  # the file that this call created; `src` stays
+        raise
+
+
+def place(src, dst):
+    """Moves `src` to `dst`, never over what is at `dst` (FileExistsError): a file or a link by
+    link_new and an unlink of `src`, a folder by a rename."""
+    if os.path.isdir(src) and not os.path.islink(src):
+        if os.path.lexists(dst):
+            raise FileExistsError(errno.EEXIST, "File exists", str(dst))
+        return os.rename(src, dst)
+    link_new(src, dst)
     os.unlink(src)
 
 
@@ -1012,6 +1182,98 @@ def swap(target, staged, src, name, app_made=False):
             say(f"note: could not remove the old copy {old.name} beside {target.name} ({error.strerror}); remove it by hand")
 
 
+def keep_aside(old, path):
+    """Gives the file `old` that a write moved aside from `path` a name of its own beside it,
+    <name>.kept-by-mods-local-<time> (-2, -3 ... when that name is taken), and never replaces a file
+    there (place). Returns that name. When no name can be taken (OSError), `old` stays as it is."""
+    n = 1
+    while True:
+        dest = path.parent / f"{path.name}.kept-by-mods-local-{stamp()}{'' if n == 1 else f'-{n}'}"
+        try:
+            place(old, dest)
+        except FileExistsError:
+            n += 1
+            continue
+        MADE.pop(old, None)
+        return dest.name
+
+
+def give_back(old, path):
+    """Puts the file `old` that a write moved aside back at `path` while nothing is there, else keeps
+    it beside it (keep_aside). Returns None when it is back, else the name under which it stays."""
+    try:
+        place(old, path)
+        MADE.pop(old, None)
+        return None
+    except OSError:
+        pass
+    try:
+        return keep_aside(old, path)
+    except OSError:
+        return old.name
+
+
+def holds(path, sha):
+    """True when `path` is a plain file with the SHA-256 `sha`."""
+    try:
+        return state_of(path).get("sha256") == sha
+    except (OSError, Refuse):
+        return False
+
+
+def checked_write(path, cur, data, mode, name):
+    """Writes the bytes `data` to `path`, which the plan saw in the state `cur` (a file, or absent).
+    A new file is made only while nothing is there. Else the file moves aside, the new one goes in
+    (never over a file that appeared meanwhile), and the version that moved aside is compared with
+    `cur`: it is removed only when it holds `cur` and the new one is in place. In every other case
+    it goes back while `path` is free, or stays beside the file (keep_aside). A version that the tool
+    takes out of `path` again is removed only when it holds `data`; else it goes back first. Raises
+    Changed when `path` does not hold `data` then (the caller records no write), else Refuse."""
+    if cur["state"] == "absent":
+        try:
+            write_new(path, data, mode)
+        except FileExistsError:
+            raise Changed(name)
+        return
+    sha = hashlib.sha256(data).hexdigest()
+    temp = write_temp(path, data, mode, False)
+    try:
+        old = fresh(path, OLD_TAG, move_to(path))[0]
+    except BaseException as error:
+        unmake(temp)
+        raise Changed(name) if isinstance(error, FileNotFoundError) else error
+    try:
+        place(temp, path)
+        MADE.pop(temp, None)
+        failed = None
+    except OSError as error:
+        unmake(temp)  # what appeared at the path while it was free stays
+        failed = error
+    same = holds(old, cur.get("sha256"))
+    if failed is None and same:
+        unmake(old)
+        return
+    ours, later = failed is None, None
+    if ours:
+        try:
+            moved = fresh(path, NEW_TAG, move_to(path))[0]
+        except OSError:
+            moved = None  # the new version stays at the path
+        if moved is not None and holds(moved, sha):
+            unmake(moved)
+            ours = False
+        elif moved is not None:
+            later, ours = give_back(moved, path) or name, False  # a program saved again: its version goes back first
+    kept = give_back(old, path)
+    if kept is None:
+        what = (f"the tool could not put its version in ({reason(failed)}): the file is back as it was" if failed
+                else "it changed after the plan (a program saved it): that version is back in place")
+        raise Changed(name, f"{name}: {what}, and the tool wrote nothing")
+    text = (f"{name} changed while the tool wrote it: the version that it moved aside is kept as {kept} beside it"
+            + (f", and a later version is at {later}" if later else "") + "; look at both")
+    raise Refuse(text) if ours else Changed(name, text)
+
+
 def clean_staged(home):
     """Removes the new copies and temporary files that this run made and left: only a path that
     this run created, and only through folders of the app home that are no link. An old copy
@@ -1033,26 +1295,47 @@ def clean_staged(home):
 # The plan of install
 
 
-def normalize_key(chord):
-    """Normalizes a GPUI key chord string for collision checks (lowercase, sorted modifiers)."""
-    if not isinstance(chord, str):
-        return ""
-    strokes = []
-    for stroke in chord.strip().lower().split():
-        if stroke.endswith("--"):
-            prefix, base = stroke[:-2], "-"
-            mods = [p for p in prefix.split("-") if p]
+# The modifiers of a keystroke as GPUI reads them: secondary is ctrl, or cmd on macOS.
+MODIFIERS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "fn": "fn", "cmd": "cmd", "super": "cmd", "win": "cmd",
+             "secondary": "cmd" if sys.platform == "darwin" else "ctrl"}
+
+
+def stroke_of(text):
+    """One keystroke as GPUI parses it (vendor/gpui-pre/src/platform/keystroke.rs parse): (its
+    modifiers, its key). One upper-case letter as the key adds shift; other keys count in lower
+    case; a stroke of modifiers only has the first of shift, ctrl, alt, cmd and fn as its key."""
+    mods, key, parts, i = set(), None, text.split("-"), 0
+    while i < len(parts):
+        part, i = parts[i], i + 1
+        if part.lower() in MODIFIERS:
+            mods.add(MODIFIERS[part.lower()])
+        elif i < len(parts) and parts[i] == "" and text.endswith("-"):
+            key = "-"
+            break
+        elif i < len(parts) and len(parts[i]) > 1 and parts[i].startswith(">"):
+            key, i = part, i + 1  # key->char: the char only matters for test events
+        elif i < len(parts):
+            return None  # GPUI refuses such a stroke
         else:
-            parts = stroke.split("-")
-            mods, base = [p for p in parts[:-1] if p], parts[-1]
-        strokes.append("-".join(sorted(mods) + [base]) if mods else base)
-    return " ".join(strokes)
+            if len(part) == 1 and "A" <= part <= "Z":
+                mods.add("shift")
+            key = part.lower()
+    if key is None:
+        key = next((m for m in ("shift", "ctrl", "alt", "cmd", "fn") if m in mods), None)
+        mods.discard(key)
+    return (frozenset(mods), key) if key else None
+
+
+def normalize_key(chord):
+    """The keystrokes of a key chord as GPUI reads them (stroke_of), for collision checks."""
+    return [stroke_of(stroke) for stroke in chord.split()] if isinstance(chord, str) else []
 
 
 def key_plan(text, key=CHAT_MODE_KEY, action=CHAT_MODE_ACTION):
     """Adds `"key": "action"` to the "global" section of keys.json text only when neither the key
-    nor the command has a binding in any section of keys.json. Never changes or removes an existing
-    binding. Returns (new text, status) where status is "add", "key-bound", or "action-bound"."""
+    nor the command has a binding in any section of keys.json, and no bound chord starts with the
+    key. Never changes or removes an existing binding. Returns (new text, status) where status is
+    "add", "key-bound", or "action-bound"."""
     try:
         value = json.loads(text)
         root = parse_json(text)
@@ -1060,12 +1343,13 @@ def key_plan(text, key=CHAT_MODE_KEY, action=CHAT_MODE_ACTION):
         raise Refuse(f"no valid JSON ({error})")
     if not isinstance(value, dict) or root.kind != "object":
         raise Refuse("no JSON object")
-    want_key = normalize_key(key)
+    want_key = normalize_key(key)[0]
     for section_val in value.values():
         if not isinstance(section_val, dict):
             continue
         for existing_key, existing_action in section_val.items():
-            if normalize_key(existing_key) == want_key:
+            chord = normalize_key(existing_key)
+            if chord and chord[0] == want_key:  # the key, or the first stroke of a chord
                 return text, "key-bound"
             if existing_action == action:
                 return text, "action-bound"
@@ -1122,10 +1406,15 @@ def plan_keys(home, want):
     }
 
 
-def plan_install(home, opted):
-    """The items of install, the opt-in mods left out, the record (settled in memory) and the
-    targets of an earlier stopped run that are in neither state."""
-    want, left_out = wanted(opted)
+def plan_install(home, opted, defaults=True):
+    """The items of install, the opt-in mods left out, the record (settled in memory), the
+    targets of an earlier stopped run that are in neither state, and the plan of the fork
+    defaults (`defaults`: False for --no-defaults)."""
+    needed = template_mods(home)
+    want, left_out = wanted(opted, needed)
+    theme = fork_theme()
+    if theme and not defaults:
+        del want[theme]
     manifest = read_manifest(home)
     unknown = settle(home, manifest, real_home(home)) if manifest else []
     items = []
@@ -1133,6 +1422,12 @@ def plan_install(home, opted):
         app_made = spec["kind"] in ("mod", "lib")
         cur = state_of(home / rel, app_made=app_made)
         item = {"rel": rel, "spec": spec, "cur": cur, "app_made": app_made}
+        entry = (manifest or {}).get("targets", {}).get(rel, {})
+        if rel == theme and cur["state"] != "absent" and cur != spec["state"] and not (
+                "now" in entry and same_content(cur, entry["now"])):
+            items.append({**item, "action": "keep", "note": " (the theme of the fork defaults: the home has its own "
+                                                            "file of this name, and install never writes over it)"})
+            continue
         if spec["kind"] == "template":
             if cur["state"] == "absent":
                 items.append({**item, "action": "add"})
@@ -1162,10 +1457,13 @@ def plan_install(home, opted):
         if os.path.lexists(home / rel):
             items.append({"rel": rel, "action": "retire", "spec": None, "cur": state_of(home / rel, app_made=True),
                           "app_made": True})
-    keys_item = plan_keys(home, want)
-    if keys_item is not None:
-        items.append(keys_item)
-    return items, left_out, manifest, unknown
+    fork = plan_fork(home, manifest, want, defaults)
+    fork["mods"] = needed
+    if theme and not defaults:
+        fork["notes"].append(f"{theme}: not installed (--no-defaults: it is the theme of the fork defaults)")
+    if fork["keys_item"] is not None:
+        items.append(fork["keys_item"])
+    return items, left_out, manifest, unknown, fork
 
 
 def file_changes(item):
@@ -1191,11 +1489,11 @@ NOTE = {
 }
 
 
-def print_plan(home, items, left_out, detail, opted=()):
+def print_plan(home, items, left_out, detail, opted=(), more=False):
     # A flag of an opt-in mod that this checkout does not have (yet): one line, and nothing installed for it.
     for name in sorted(n for n in opted if not is_mod_folder(MODS_SRC / n)):
         say(f"missing  mods/{name}/ (--with-{name}: this checkout has no {rel_to(ROOT, MODS_SRC)}/{name}/, so nothing is installed for it)")
-    if not items:
+    if not items and not more:
         say("nothing to install: the app home matches this checkout")
     for item in items:
         rel, action, cur, spec = item["rel"], item["action"], item["cur"], item["spec"]
@@ -1216,6 +1514,580 @@ def print_plan(home, items, left_out, detail, opted=()):
                 say(f"    {mark} {name}")
     for name in left_out:
         say(f"skip     mods/{name}/ (opt in with --with-{name})")
+
+
+# ---------------------------------------------------------------------------------------------
+# The fork defaults (defaults-local/): keys of settings.json and shared.json, and keys.json
+#
+# The record keeps a mark for each default that install settled in the home, under "defaults":
+#   "settings.json", "shared.json": {"created": true when the tool made the file,
+#                                    "keys": {key: {"wrote": value} | {"kept": true} | {"declined": true}}}
+#   "keys.json": {section: {key: "added" | "there" | "kept" | "declined"}}
+# A default with a mark is never written again: one that a person removes later stays away.
+# Before a write the record gets the mark "pending" ({"pending": value}, "pending", "created":
+# "pending"), and after the write the mark that it settles to. A pending mark that a stopped run
+# left proves no write: the next run settles it to kept (done, no write claimed) and drops the
+# claim "created"; rollback acts on no pending mark. A key that rollback takes back gets kept too.
+# The chat binding of flat-tabs (global ctrl-shift-m) has one mark: that of the whole fork default
+# when install writes it, else that of the chat line (plan_keys) when install adds the line.
+
+FORK_MARKS = "defaults"
+FORK_JSON = (SETTINGS, "shared.json")
+BINDING_MARKS = ("added", "there", "kept", "declined", "pending")
+APP_SOCKET = "herdr-app.sock"
+EARLIER_KEYS = FORK_SRC / "keys-earlier"
+# The keys.json of defaults-local/ is a default for Linux and Windows; macOS keeps the app's own.
+MACOS = sys.platform == "darwin"
+
+
+def template_mods(home):
+    """The opt-in mods that a layout template of layouts-local/ needs in this home and that the home
+    does not have (no mods/<mod>): those that the template names when install writes it (the home
+    has no file of its name), or that the file of that name in the home names. install puts each
+    one in without its flag, also with --no-defaults: the app does not offer a layout whose mod is
+    missing (src/window.rs layout_names). A mod folder that is there needs its flag."""
+    names = set()
+    for path in sorted(LAYOUTS_SRC.glob("*.json")) if LAYOUTS_SRC.is_dir() else []:
+        mine = home / "layouts" / path.name
+        root = json_object(mine, path.name) if os.path.lexists(mine) else json_object(path, path.name)
+        for node in py_nodes(root):
+            names.update(m for m in mods_of(node) if m in OPT_IN and not os.path.lexists(home / "mods" / m))
+    return names
+
+
+def check_fork_marks(data):
+    """Checks the marks of the fork defaults in the record (a part of validate_manifest)."""
+    marks = data.get(FORK_MARKS, {})
+    if not isinstance(marks, dict):
+        bad(FORK_MARKS, "no object")
+    for name, entry in marks.items():
+        where = f"{FORK_MARKS} {name!r}"
+        if name in FORK_JSON:
+            keys = entry.get("keys") if isinstance(entry, dict) else None
+            created = entry.get("created", False) if isinstance(entry, dict) else None
+            if (not isinstance(keys, dict) or set(entry) - {"keys", "created"}
+                    or not (isinstance(created, bool) or created == "pending")):
+                bad(where, "no marks that this tool writes")
+            for key, mark in keys.items():
+                if not (isinstance(mark, dict) and len(mark) == 1 and ("wrote" in mark or "pending" in mark
+                                                                       or mark.get("kept") is True or mark.get("declined") is True)):
+                    bad(f"{where} {key!r}", "no mark that this tool writes")
+        elif name == KEYS_FILE:
+            if not isinstance(entry, dict) or not all(
+                    isinstance(keys, dict) and all(mark in BINDING_MARKS for mark in keys.values()) for keys in entry.values()):
+                bad(where, "no marks that this tool writes")
+        else:
+            bad(where, "a file that this tool does not write")
+
+
+def fork_file(name):
+    """(text, value) of defaults-local/<name>, a JSON object, or None when the checkout does not have it."""
+    path = FORK_SRC / name
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_file():
+        raise Refuse(f"the checkout has a link or a special file: {rel_to(ROOT, path)}")
+    try:
+        text = path.read_bytes().decode("utf-8")
+        value = json.loads(text)
+    except (OSError, ValueError) as error:
+        raise Refuse(f"{rel_to(ROOT, path)} is no JSON that the tool can read: {error}")
+    if not isinstance(value, dict):
+        raise Refuse(f"{rel_to(ROOT, path)} is no JSON object")
+    return text, value
+
+
+def fork_marks(manifest, name):
+    return ((manifest or {}).get(FORK_MARKS) or {}).get(name) or {}
+
+
+def fork_theme():
+    """themes/<name>.json of the "theme" of defaults-local/settings.json, when themes-local/ has
+    that file, else None. plan_install writes it only into a home that has no file of that name or
+    still the copy that the tool wrote, and never with --no-defaults."""
+    fork = fork_file(SETTINGS)
+    name = fork[1].get("theme") if fork else None
+    if isinstance(name, str) and one_part(name) and (THEMES_SRC / f"{name}.json").is_file():
+        return f"themes/{name}.json"
+    return None
+
+
+def json_object(path, name):
+    """The JSON object of the plain file `path`, or None."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        value = json.loads(read_text(path, name))
+    except (Refuse, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def app_runs(home):
+    """Why an app may run on the home, or None. Only two states mean no app: no herdr-app.sock, or a
+    socket there that refuses the connect (an app that quit leaves it). A connect means that an app
+    runs (src/control.rs listen makes the same test). Anything else means that an app may run: a
+    folder or another file at that path (an app that cannot make its socket runs all the same), or
+    another error. Nothing is sent. No answer proves that an app which starts in this moment has
+    not read a file yet: close the app first."""
+    path = home / APP_SOCKET
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return f"an app may run on this home: the tool cannot test its {APP_SOCKET} ({reason(error)})"
+    if not stat.S_ISSOCK(info.st_mode):
+        kind = "a folder" if stat.S_ISDIR(info.st_mode) else "a link" if stat.S_ISLNK(info.st_mode) else "a file"
+        return (f"an app may run on this home: its {APP_SOCKET} is {kind}, no socket (check that the app is stopped, "
+                f"then move {APP_SOCKET} aside)")
+    if not hasattr(socket, "AF_UNIX"):
+        return f"an app may run on this home: this system cannot test its {APP_SOCKET}"
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(2)
+    try:
+        probe.connect(str(path))
+        return f"an app runs on this home (its {APP_SOCKET} answers)"
+    except (ConnectionRefusedError, FileNotFoundError):
+        return None
+    except OSError as error:
+        return f"an app may run on this home: the tool cannot test its {APP_SOCKET} ({error.strerror or error})"
+    finally:
+        probe.close()
+
+
+def recover_moved(home, write):
+    """A run that stopped after it moved settings.json, shared.json or keys.json aside, and before it
+    put a version in, left the file only beside it (.<name>.mods-local-old-<pid>). No plan starts
+    from that absence: with `write`, a single such copy goes back while its file is absent; in every
+    other case this refuses and names the copy."""
+    for name in (*FORK_JSON, KEYS_FILE):
+        copies = sorted(p for p in home.glob(f".{name}{OLD_TAG}*") if not p.is_symlink() and p.is_file())
+        if not copies:
+            continue
+        path = home / name
+        if write and len(copies) == 1 and not os.path.lexists(path):
+            try:
+                place(copies[0], path)
+            except OSError as error:
+                raise Refuse(f"cannot put {copies[0].name} back as {name} ({reason(error)}): look at it; nothing changed")
+            say(f"restored {name}: an earlier run stopped after it moved the file aside to {copies[0].name}")
+            continue
+        names = ", ".join(p.name for p in copies)
+        then = ("install or rollback (not --dry-run) puts it back first" if not write and len(copies) == 1 and not os.path.lexists(path)
+                else f"look at {name} and at the copy, then move the copy back as {name} or away")
+        raise Refuse(f"an earlier run stopped and left {names} beside {name}: {then}; nothing changed")
+
+
+def unchosen_keys():
+    """The texts of a keys.json that no person chose: each keys.json that the app shipped for Linux
+    and Windows (defaults/keys.json and src/keys/shipped/, read from this checkout), each of them
+    with the ctrl-shift-m line of install, and each earlier fork default in defaults-local/keys-earlier/."""
+    shipped = ROOT / "src" / "keys" / "shipped"
+    paths = [ROOT / "defaults" / KEYS_FILE] + (sorted(shipped.glob("*-keys.json")) if shipped.is_dir() else [])
+    texts = set()
+    for path in paths:
+        try:
+            text = path.read_bytes().decode("utf-8")
+            texts.update((text, key_plan(text)[0]))
+        except (OSError, ValueError, Refuse):
+            continue
+    for path in sorted(EARLIER_KEYS.glob("*.json")) if EARLIER_KEYS.is_dir() else []:
+        try:
+            texts.add(path.read_bytes().decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+    return texts
+
+
+def settle_key_marks(manifest, area, key, done):
+    """The keys.json step of install is done (True), did not change the file (False), or is not
+    known (None: a run that stopped left it): its pending binding marks become added, go, or become
+    kept (done one time, and no write is claimed) (in memory). Called where the record settles a step."""
+    marks = (manifest.get(FORK_MARKS) or {}).get(KEYS_FILE)
+    if area != "targets" or key != KEYS_FILE or not marks:
+        return
+    for section, keys in list(marks.items()):
+        for name, mark in list(keys.items()):
+            if mark == "pending" and done is None:
+                keys[name] = "kept"
+            elif mark == "pending" and done:
+                keys[name] = "added"
+            elif mark == "pending":
+                del keys[name]
+        if not keys:
+            del marks[section]
+    if not marks:
+        del manifest[FORK_MARKS][KEYS_FILE]
+
+
+def settle_fork_json(manifest):
+    """Settles the pending marks of settings.json and shared.json that a stopped install left (in
+    memory). A pending mark proves no write, also when the file holds the planned value (a person
+    can have saved it): the key gets the mark kept (done one time; rollback does not take it), and
+    a file that the tool was making counts as not made by it. True when a mark changed."""
+    changed = False
+    for name in FORK_JSON:
+        entry = fork_marks(manifest, name)
+        for key, mark in entry.get("keys", {}).items():
+            if "pending" in mark:
+                entry["keys"][key], changed = {"kept": True}, True
+        if entry.get("created") == "pending":
+            del entry["created"]
+            changed = True
+    return changed
+
+
+def plan_fork_keys(home, want, manifest, defaults):
+    """The keys.json part of install: (the keys.json item or None, the marks to record, notes).
+    defaults-local/keys.json (not on macOS) is written whole or not at all: whole when the home has
+    no keys.json or one that no person chose (unchosen_keys), and no binding of it has a mark yet.
+    A keys.json of the person stays byte for byte, and the bindings get the mark kept. Else the only
+    change is the chat line of flat-tabs (plan_keys), one time: its binding gets a mark too."""
+    done = fork_marks(manifest, KEYS_FILE)
+    fork = None if MACOS else fork_file(KEYS_FILE)
+    marks, notes = {}, []
+    if fork is not None:
+        fork_text, fork_map = fork
+        source = rel_to(ROOT, FORK_SRC / KEYS_FILE)
+        if not all(isinstance(keys, dict) for keys in fork_map.values()):
+            raise Refuse(f"{source} is no object of sections")
+        todo = [(s, k) for s, keys in fork_map.items() for k in keys if k not in done.get(s, {})]
+
+        def each(mark):
+            out = {}
+            for section, key in todo:
+                # A fork default that is not written leaves the chat binding to the chat line (plan_keys).
+                if mark not in ("kept", "declined") or (section, key) != ("global", CHAT_MODE_KEY):
+                    out.setdefault(section, {})[key] = mark
+            return out
+        path = home / KEYS_FILE
+        cur = state_of(path)
+        text = None
+        if todo and defaults and cur["state"] == "file":
+            try:
+                text = read_text(path, KEYS_FILE)
+            except Refuse:
+                todo = []  # plan_keys names it
+        if not todo:
+            pass
+        elif not defaults:
+            marks = each("declined")
+            notes.append(f"keys.json: declines {len(todo)} bindings of {source}")
+        elif cur["state"] not in ("absent", "file"):
+            pass  # plan_keys names it
+        elif text == fork_text:
+            marks = each("there")
+        elif not any(done.values()) and (text is None or text in unchosen_keys()):
+            data = fork_text.encode("utf-8")
+            mode = stat.S_IMODE(os.lstat(path).st_mode) if text is not None else 0o644
+            state = {"state": "file", "sha256": hashlib.sha256(data).hexdigest(), "exec": is_exec(mode)}
+            what = "no keys.json" if text is None else "the app's keys, no keys of its own"
+            item = {"rel": KEYS_FILE, "action": "add" if text is None else "edit", "cur": cur, "app_made": False,
+                    "spec": {"kind": "keys", "data": data, "mode": mode, "state": state, "old_text": text or "",
+                             "new_text": fork_text},
+                    "note": f" (the fork default {source}: the home has {what})"}
+            return item, each("pending"), notes
+        elif text is not None:
+            marks = each("kept")
+            notes.append(f"keys.json: the home has its own key bindings: {source} is not written (its bindings are "
+                         "marked as kept)")
+    item = None
+    if CHAT_MODE_KEY not in {**done.get("global", {}), **marks.get("global", {})}:
+        item = plan_keys(home, want)
+        if item is not None and item.get("spec") is not None:
+            marks.setdefault("global", {})[CHAT_MODE_KEY] = "pending"
+    return item, marks, notes
+
+
+def plan_fork_json(home, manifest, defaults):
+    """For settings.json and shared.json: the keys of defaults-local/ that the file of the home does
+    not have, each one time. The app keeps these files in memory and writes them whole, so nothing
+    is added while an app runs on the home. The tool never makes settings.json: the app picks its
+    first-start zoom only while the home has none."""
+    plans, runs = [], None
+    for name in FORK_JSON:
+        fork = fork_file(name)
+        if fork is None:
+            continue
+        done = fork_marks(manifest, name).get("keys", {})
+        todo = [(key, value) for key, value in fork[1].items() if key not in done]
+        if not todo:
+            continue
+        plan = {"name": name, "cur": None, "text": None, "new": None, "add": [], "kept": [], "declined": [], "note": None}
+        plans.append(plan)
+        if not defaults:
+            plan["declined"] = [key for key, _ in todo]
+            continue
+        path = home / name
+        cur = plan["cur"] = state_of(path)
+        value = {}
+        if cur["state"] == "file":
+            try:
+                text = read_text(path, name)
+                value, root = json.loads(text), parse_json(text)
+            except (Refuse, ValueError) as error:
+                plan["note"] = f"cannot be read ({error}): nothing written"
+                continue
+            if not isinstance(value, dict) or root.kind != "object":
+                plan["note"] = "no JSON object: nothing written"
+                continue
+            plan["text"] = text
+        elif cur["state"] != "absent":
+            plan["note"] = f"now {describe(cur)}: nothing written"
+            continue
+        elif name == SETTINGS:
+            plan["note"] = ("the home has none yet: the app makes it at its first start, and the settings defaults "
+                            "come with the next install after that start")
+            continue
+        plan["kept"] = [key for key, _ in todo if key in value]
+        add = [(key, val) for key, val in todo if key not in value]
+        if not add:
+            continue
+        runs = app_runs(home) if runs is None else runs
+        if runs:
+            plan["note"] = (f"{runs}: " + ", ".join(json.dumps(key) for key, _ in add)
+                            + " not written; close the app and run install again")
+            continue
+        if plan["text"] is None:
+            new = json.dumps(dict(add), indent=2, ensure_ascii=False) + "\n"
+        else:
+            new = apply_edits(plan["text"], [insert_members(plan["text"], root, add)])
+            if json.loads(new) != {**value, **dict(add)}:
+                plan["note"] = "the edit does not give the planned JSON (a bug of the tool): nothing written"
+                continue
+        plan["add"], plan["new"] = add, new
+    return plans
+
+
+def plan_fork(home, manifest, want, defaults):
+    """The plan of the fork defaults. `defaults`: False for --no-defaults (each default that has no
+    mark gets the mark declined, and nothing is written). It settles the pending marks first."""
+    fork = {"settled": bool(manifest) and settle_fork_json(manifest), "notes": [], "json": [], "mods": set()}
+    fork["keys_item"], fork["keys_marks"], notes = plan_fork_keys(home, want, manifest, defaults)
+    fork["notes"].extend(notes)
+    if MACOS and defaults and fork_file(KEYS_FILE) is not None:
+        fork["notes"].append(f"keys.json: {rel_to(ROOT, FORK_SRC / KEYS_FILE)} is for Linux and Windows; macOS keeps the app's keys")
+    fork["json"] = plan_fork_json(home, manifest, defaults)
+    return fork
+
+
+def fork_pending(fork):
+    """True when the fork defaults have a mark to record or settle, or a file of settings.json or shared.json to write."""
+    return bool(fork["settled"] or fork["keys_marks"] or any(plan["add"] or plan["kept"] or plan["declined"] for plan in fork["json"]))
+
+
+def record_key_marks(manifest, fork):
+    """Puts the marks of keys.json into the record (in memory) before the steps of install: a binding
+    that the keys.json step writes stays pending until that step is settled (settle_key_marks)."""
+    for section, keys in fork["keys_marks"].items():
+        manifest.setdefault(FORK_MARKS, {}).setdefault(KEYS_FILE, {}).setdefault(section, {}).update(keys)
+
+
+def print_fork(fork):
+    names = lambda keys: ", ".join(json.dumps(key) for key in keys)
+    for note in fork["notes"]:
+        say(f"default  {note}")
+    for plan in fork["json"]:
+        name = plan["name"]
+        if plan["add"]:
+            pairs = ", ".join(f"{json.dumps(key)}: {json.dumps(value, ensure_ascii=False)}" for key, value in plan["add"])
+            say(f"default  {name}: adds {pairs}" + (" (a new file)" if plan["text"] is None else ""))
+        if plan["kept"]:
+            say(f"keep     {name}: {names(plan['kept'])} (the home has its own value; the fork default is not written)")
+        if plan["declined"]:
+            say(f"decline  {name}: {names(plan['declined'])} (--no-defaults: no later install writes them)")
+        if plan["note"]:
+            say(f"skip     {name}: {plan['note']}")
+
+
+def apply_fork(home, manifest, fork, commit, dirty):
+    """After the steps of install (the keys.json default was one of them; its marks went into the
+    record with the intent of the steps): records the marks of settings.json and shared.json, with
+    a pending mark for each key that it writes, then writes each file (checked_write) and settles
+    the marks: wrote, or no mark. Returns the exit status."""
+    if not fork_pending(fork):
+        return 0
+    writes = [plan for plan in fork["json"] if plan["add"]]
+    runs = app_runs(home) if writes else None
+    if runs:
+        for plan in writes:
+            say(f"skip     {plan['name']}: {runs}: not written; close the app and run install again")
+            plan["add"] = []
+        writes = []
+    marks = manifest.setdefault(FORK_MARKS, {})
+    for plan in fork["json"]:
+        entry = marks.setdefault(plan["name"], {"keys": {}})
+        entry["keys"].update({key: {"kept": True} for key in plan["kept"]})
+        entry["keys"].update({key: {"declined": True} for key in plan["declined"]})
+        entry["keys"].update({key: {"pending": value} for key, value in plan["add"]})
+        if plan["add"] and plan["text"] is None:
+            entry["created"] = "pending"
+        if not entry["keys"]:
+            del marks[plan["name"]]
+    write_manifest(home, manifest, commit, dirty)
+    status = 0
+    for plan in writes:
+        name, path = plan["name"], home / plan["name"]
+        try:
+            expect(path, plan["cur"], name)
+            mode = stat.S_IMODE(os.lstat(path).st_mode) if plan["text"] is not None else 0o644
+            checked_write(path, plan["cur"], plan["new"].encode("utf-8"), mode, name)
+            done = True
+            say(f"written: {name} (" + ", ".join(key for key, _ in plan["add"]) + ")")
+        except (OSError, Refuse) as error:
+            status, done = 1, False
+            say(f"not written: {name}: {reason(error) if isinstance(error, OSError) else error}; the next install tries again")
+        entry = marks[name]
+        for key, value in plan["add"]:
+            if done:
+                entry["keys"][key] = {"wrote": value}
+            else:
+                del entry["keys"][key]
+        if entry.get("created") == "pending":
+            if done:
+                entry["created"] = True
+            else:
+                del entry["created"]
+        if not entry["keys"]:
+            del marks[name]
+    if writes:
+        write_manifest(home, manifest, commit, dirty)
+    say(f"fork defaults: marks in {MANIFEST}")
+    return status
+
+
+def plan_fork_undo(home, manifest):
+    """What rollback does with the keys of settings.json and shared.json that install wrote: a key
+    goes while it holds the value that the tool wrote; a file that the tool made goes when nothing
+    else is left in it. A pending mark (an install that stopped) proves no write: such a key stays.
+    Prints each step; returns the plans."""
+    plans = []
+    for name in FORK_JSON:
+        entry = fork_marks(manifest, name)
+        marks = entry.get("keys", {})
+        for key in sorted(key for key, mark in marks.items() if "pending" in mark):
+            say(f"keep     {name} {json.dumps(key)}: an install stopped before it recorded this write, so rollback leaves it")
+        wrote = {key: mark["wrote"] for key, mark in marks.items() if "wrote" in mark}
+        if not wrote:
+            continue
+        path = home / name
+        plan = {"name": name, "cur": state_of(path), "new": None, "remove": [], "unlink": False}
+        plans.append(plan)
+        if plan["cur"]["state"] != "file":
+            say(f"keep     {name}: now {describe(plan['cur'])}: no fork default to take back")
+            continue
+        try:
+            text = read_text(path, name)
+            value = json.loads(text)
+        except (Refuse, ValueError) as error:
+            say(f"keep     {name}: cannot be read ({error}): its fork defaults stay")
+            continue
+        if not isinstance(value, dict):
+            say(f"keep     {name}: no JSON object: its fork defaults stay")
+            continue
+        new = text
+        for key, was in wrote.items():
+            if key not in value or value[key] != was:
+                say(f"keep     {name} {json.dumps(key)}: changed since the install")
+                continue
+            root = parse_json(new)
+            if root.member_count(key) != 1:
+                say(f"keep     {name} {json.dumps(key)}: the key is there twice: edit it by hand")
+                continue
+            index = next(i for i, member in enumerate(root.members) if member[0] == key)
+            new = apply_edits(new, [remove_member(root, index)])
+            plan["remove"].append(key)
+        if not plan["remove"]:
+            continue
+        expected = {key: val for key, val in value.items() if key not in plan["remove"]}
+        if json.loads(new) != expected:
+            say(f"keep     {name}: the edit does not give the planned JSON (a bug of the tool): its fork defaults stay")
+            plan["remove"] = []
+            continue
+        plan["new"], plan["unlink"] = new, entry.get("created") is True and not expected
+        say(f"remove   {name}: " + ", ".join(json.dumps(key) for key in plan["remove"])
+            + (" (and the file: the tool made it, and nothing else is in it)" if plan["unlink"] else ""))
+    return plans
+
+
+def selected(home, undo, name, key):
+    """The value of `key` in home/name as it is after the undo of the fork defaults (plan_fork_undo):
+    [] when there is none, [value], or None when it is not clear (the file cannot be read, is no
+    JSON object, or has the key twice)."""
+    plan = next((p for p in undo if p["name"] == name and p["new"] is not None), None)
+    if plan is not None and plan["unlink"]:
+        return []
+    if plan is None and not os.path.lexists(home / name):
+        return []
+    try:
+        text = plan["new"] if plan is not None else read_text(home / name, name)
+        value, root = json.loads(text), parse_json(text)
+    except (Refuse, ValueError):
+        return None
+    if not isinstance(value, dict) or root.member_count(key) > 1:
+        return None
+    return [value[key]] if key in value else []
+
+
+def selection_holds(home, undo, plan):
+    """What rollback would remove that a selection which stays after it needs: the layout that
+    shared.json selects, the mods and the theme that this layout names when it stays, and the
+    theme that settings.json selects. Returns one line for each, also for a selection that is
+    not clear while rollback removes a layout, a theme or a mod."""
+    gone = {key for area, key, _, entry, *_ in plan if area == "targets" and entry["before"]["state"] == "absent"}
+    held = []
+    for name, key, folder, tops in (("shared.json", "layout", "layouts", ("layouts", "mods", "themes")),
+                                    (SETTINGS, "theme", "themes", ("themes",))):
+        values = selected(home, undo, name, key)
+        if values is None:
+            if any(rel.split("/")[0] in tops for rel in gone):
+                held.append(f"{name}: its {json.dumps(key)} is not clear (no JSON object, or the key is there twice)")
+            continue
+        for value in values:
+            rel = f"{folder}/{value}.json" if isinstance(value, str) and one_part(value) else None
+            if rel in gone:
+                held.append(f"{name} selects the {key} {value}, and rollback would remove {rel}")
+            elif rel and folder == "layouts" and not any(rel == k for _, k, *_ in plan):
+                root = json_object(home / rel, rel) or {}
+                needs = {f"mods/{m}" for node in py_nodes(root) for m in mods_of(node)}
+                needs.add(f"themes/{root.get('theme')}.json")
+                if needs & gone:
+                    held.append(f"{name} selects the layout {value}, which names what rollback would remove: "
+                                + ", ".join(sorted(needs & gone)))
+    return held
+
+
+def undo_fork(home, manifest, plans, commit, dirty):
+    """Takes back the keys of plan_fork_undo, after the app check of rollback: the removal of a file
+    moves it aside and checks it first (swap), a write is a checked_write. After each file it settles
+    the record and writes it: a key that went back keeps a mark, kept (done one time, no write
+    claimed), and a file that went loses the claim that the tool made it, so a later rollback does
+    not take a later save of a person. It stops at the first file that it cannot change, or when the
+    record cannot be written, and returns the name of that file; else None."""
+    for plan in plans:
+        if plan["new"] is None:
+            continue
+        name, path = plan["name"], home / plan["name"]
+        try:
+            expect(path, plan["cur"], name)
+            if plan["unlink"]:
+                swap(path, None, plan["cur"], name)
+            else:
+                checked_write(path, plan["cur"], plan["new"].encode("utf-8"), stat.S_IMODE(os.lstat(path).st_mode), name)
+        except (OSError, Refuse) as error:
+            say(f"not done {name}: {reason(error) if isinstance(error, OSError) else error}")
+            return name
+        entry = manifest[FORK_MARKS][name]
+        entry["keys"].update({key: {"kept": True} for key in plan["remove"]})
+        if not any("wrote" in mark for mark in entry["keys"].values()):
+            entry.pop("created", None)
+        try:
+            write_manifest(home, manifest, commit, dirty)
+        except OSError as error:
+            say(f"not done {name}: its fork defaults are taken back, but {MANIFEST} cannot be written ({reason(error)})")
+            return name
+    return None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1268,6 +2140,132 @@ def check_with(binary, want):
 
 
 # ---------------------------------------------------------------------------------------------
+# The launcher of the chat bridge (--with-chat-bridge): ~/.local/bin/herdr-chat-bridge, outside the
+# app home. The record keeps it with the entries outside the app home ("claude"), bound to this app
+# home, with no state before the tool: install never writes over a file that it did not write there.
+# The record also keeps the identity of the file that install placed ("placed"): equal bytes are no
+# proof that the tool wrote a file.
+
+
+def launcher_path():
+    """(the launcher path of the HOME of the run, None) or (None, why not). The path is <real path of
+    $HOME/.local/bin>/herdr-chat-bridge; HOME must be set to the absolute path of a folder (no
+    password database, no current folder), and that real path must be inside the real path of HOME.
+    Install, the record and rollback use this one path."""
+    user = os.environ.get("HOME", "")
+    if not os.path.isabs(user) or not os.path.isdir(user):
+        return None, (f"HOME is {repr(user) if 'HOME' in os.environ else 'not set'}, no absolute path of a folder: "
+                      "the launcher of --with-chat-bridge needs one")
+    real, folder = os.path.realpath(user), os.path.realpath(os.path.join(user, ".local", "bin"))
+    if os.path.commonpath([real, folder]) != real:
+        return None, f"{os.path.join(user, '.local', 'bin')} leads to {folder}, outside the real path of HOME ({real})"
+    return Path(folder) / LAUNCHER, None
+
+
+def identity(path):
+    """The identity of the file at `path`, or None: inode, modification and change time in
+    nanoseconds, and mode. A copy has another inode or change time, also with the same bytes, mode
+    and modification time. No device number: the one of a btrfs subvolume is given at mount time,
+    and can differ after a restart."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    return [info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_mode]
+
+
+def owned(path, entry):
+    """True when the file at `path` is the launcher that the record says install placed there: the
+    identity and the content that it recorded."""
+    placed = identity(path)
+    return (placed is not None and placed == entry.get("placed") and "now" in entry
+            and same_content(state_of(path), entry["now"]))
+
+
+def same_folder(path):
+    """Refuses (Changed) when the launcher path of the HOME of the run is not `path`, the path of the
+    plan, now (a link on its path now): directly before the tool makes a folder of the launcher, and
+    again before it writes or removes the launcher. So each folder that install makes is a missing
+    folder on the planned path, inside the real path of HOME."""
+    now, why = launcher_path()
+    if now != path:
+        raise Changed(str(path), f"{why or f'the launcher path of HOME is {now} now'}, not {path} of the plan (a link "
+                                 "on its path): the tool makes, writes and removes nothing there")
+
+
+def launcher_text(home):
+    """The launcher for the app home (its real path). exec: no shell stays between the caller and
+    node, so a caller that stops its child stops the bridge."""
+    bridge = shlex.quote(os.path.join(real_home(home), BRIDGE_FILE))
+    return ("#!/bin/sh\n# The chat bridge of a Herdr app home. scripts/mods-local install --with-chat-bridge wrote this\n"
+            f"# file; its rollback removes it.\nexec node {bridge} \"$@\"\n")
+
+
+def plan_launcher(home, manifest):
+    """(the launcher item in the form of print_plan, or None; notes). The action is add (no file
+    there), keep (in place), replace (the launcher that the record of this app home placed, unchanged,
+    with an older text) or refuse (any other file, also a copy with the same bytes, and one that the
+    record of another app home holds). Refuses the command when HOME gives no launcher path, and when
+    the launcher folder lies inside the app home (a tree that the tool manages)."""
+    source = MODS_SRC / "chat-pane" / "bridge" / "main.mjs"
+    if not source.is_file():
+        return None, [f"missing  {LAUNCHER} (--with-chat-bridge: this checkout has no {rel_to(ROOT, source)}, so no "
+                      "launcher is written)"]
+    path, why = launcher_path()
+    if why:
+        raise Refuse(f"{why}; nothing changed")
+    if os.path.commonpath([real_home(home), str(path.parent)]) == real_home(home):
+        raise Refuse(f"the launcher folder {path.parent} is inside the app home {real_home(home)}: the launcher never "
+                     "lies in a tree that the tool manages; nothing changed")
+    folder, data = path.parent, launcher_text(home).encode("utf-8")
+    to, cur = {"state": "file", "sha256": hashlib.sha256(data).hexdigest(), "exec": True}, state_of(path)
+    entry = (manifest or {}).get("claude", {}).get(str(path))
+    if entry is not None and not bound_here(entry, real_home(home)):
+        action, note = "refuse", f" (the record of the app home {entry.get('home') or '(not named)'} holds it)"
+    elif cur["state"] == "absent":
+        action, note = "add", " (the launcher of the chat bridge; rollback removes it)"
+    elif entry is None or not owned(path, entry):
+        action, note = "refuse", (" (no proof that install placed this file for this app home: another file, a copy, "
+                                  "or a change since)")
+    else:
+        action, note = (("keep", " (the launcher of this app home is in place)") if cur == to
+                        else ("replace", " (the launcher that install wrote for this app home, with an older text)"))
+    notes = []
+    if action != "refuse" and shutil.which("node") is None:
+        notes.append("note: no node on the PATH: the chat bridge needs node (Node 22.15 or later)")
+    # Each entry as written, as the program lookup reads it: a literal ~ is no home there.
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    if action != "refuse" and not any(p and os.path.realpath(p) == str(folder) for p in paths):
+        notes.append(f"note: {folder} is not on the PATH: a program that looks for {LAUNCHER} does not find it")
+    return {"rel": str(path), "action": action, "note": note, "cur": cur, "app_made": False,
+            "spec": {"kind": LAUNCHER_KIND, "state": to, "data": data}}, notes
+
+
+def launcher_act(path, cur, data, entry):
+    """The act of the launcher step. Each folder that it makes gets mode 0755 less the umask (no write
+    access for group and other). Before the first folder that it makes, and again directly before the
+    write, the launcher path must still be the one of the plan (same_folder), and the file as
+    planned: none (a new file, never over one that appeared), or the launcher that the record says
+    install placed (replaced in one rename). The identity of the new file goes into the record entry."""
+    def act():
+        same_folder(path)
+        for folder in reversed([p for p in (path.parent, *path.parent.parents) if not os.path.lexists(p)]):
+            os.mkdir(folder, 0o755)
+        same_folder(path)
+        if cur["state"] == "absent":
+            try:
+                write_new(path, data, 0o755, exact=True)
+            except FileExistsError:
+                raise Changed(str(path))
+        elif owned(path, entry):
+            write_atomic(path, data, 0o755, exact=True)
+        else:
+            raise Changed(str(path))
+        entry["placed"] = identity(path)
+    return act
+
+
+# ---------------------------------------------------------------------------------------------
 # install
 
 
@@ -1290,8 +2288,9 @@ def install_act(home, item, rel, target):
                 raise Refuse(f"the copy of {rel} differs from the checkout (did it change during the install?)")
             swap(target, staged, cur, rel, app_made)
         elif "data" in spec:
+            # keys.json: a new file only while none is there; else a save after the plan goes back.
             expect(target, cur, rel)
-            write_atomic(target, spec["data"], mode=spec["mode"])
+            checked_write(target, cur, spec["data"], spec["mode"], rel)
         else:
             src = spec["source"]
             data = src.read_bytes()
@@ -1314,14 +2313,25 @@ def cmd_install(args):
     commit, dirty = checkout()
     header(home, commit, dirty, args, writes=not args.dry_run)
     require_home(home)
+    if not args.dry_run:
+        lock_home(home)
+    recover_moved(home, not args.dry_run)
     opted = opted_in(args)
-    items, left_out, manifest, unknown = plan_install(home, opted)
+    items, left_out, manifest, unknown, fork = plan_install(home, opted, not args.no_defaults)
+    launcher, notes = plan_launcher(home, manifest) if args.with_chat_bridge else (None, [])
     changes = [item for item in items if item["action"] not in ("keep", "leave")]
-    print_plan(home, items, left_out, detail=False, opted=opted)
+    print_plan(home, items + ([launcher] if launcher else []), left_out, detail=False, opted=opted, more=fork_pending(fork))
+    for note in notes:
+        say(note)
+    print_fork(fork)
     refuse_unknown(unknown, home)
+    if launcher and launcher["action"] == "refuse":
+        raise Refuse(f"{launcher['rel']} is not the launcher that install wrote for this app home (above), and install never "
+                     "writes over it: move it away, or install without --with-chat-bridge; nothing changed")
+    launcher = launcher if launcher and launcher["action"] in ("add", "replace") else None
     if not args.bin:
         say("warning: no --bin: these mods need the fork build of local-dev (an older herdr-app does not load mods/_lib/)")
-    if not changes:
+    if not changes and not fork_pending(fork) and not launcher:
         say("nothing written")
         return 0
     for top in ("mods", "themes", "layouts"):
@@ -1331,7 +2341,7 @@ def cmd_install(args):
         return 0
     if args.bin:
         say(f"checking the mods with {args.bin} check, on a temporary copy:")
-        failed = check_with(args.bin, wanted(opted)[0])
+        failed = check_with(args.bin, wanted(opted, fork["mods"])[0])
         if failed:
             raise Refuse(f"herdr-app check failed for: {' '.join(failed)}; nothing written")
     if manifest is None:
@@ -1342,6 +2352,8 @@ def cmd_install(args):
         # The plan was made before the check of --bin: each target must still be as it saw it.
         for item in changes:
             expect(home / item["rel"], item["cur"], item["rel"], item["app_made"])
+        if launcher:
+            expect(Path(launcher["rel"]), launcher["cur"], launcher["rel"])
         if replace:
             backup = make_backup_dir(home, commit)
             for item in replace:
@@ -1370,13 +2382,25 @@ def cmd_install(args):
             to, kind = item["spec"]["state"], item["spec"]["kind"]
         intend(manifest, "targets", rel, kind, before, item["cur"], to, item.get("backup"))
         steps.append(Step("targets", rel, rel, target, item["app_made"], item["cur"], to, install_act(home, item, rel, target)))
+    if launcher:
+        # The last step: the mods that it runs are in place first.
+        key, cur, spec = launcher["rel"], launcher["cur"], launcher["spec"]
+        entry = intend(manifest, "claude", key, LAUNCHER_KIND, {"state": "absent"}, cur, spec["state"])
+        entry["home"] = real_home(home)
+        act = launcher_act(Path(key), cur, spec["data"], entry)
+        steps.append(Step("claude", key, key, Path(key), False, cur, spec["state"], act))
+    record_key_marks(manifest, fork)
     status = run_steps(home, manifest, steps, "install", commit, dirty)
     clean_staged(home)
     if status:
         if backup:
             say(f"the backup of what this install replaces is in {rel_to(home, backup)}/")
         return status
-    say(f"installed: {len(steps)} changes from {short(commit)}; record: {MANIFEST}")
+    if steps:
+        say(f"installed: {len(steps)} changes from {short(commit)}; record: {MANIFEST}")
+    status = apply_fork(home, manifest, fork, commit, dirty)
+    if status:
+        return status
     if (home / HOOK_FILE).is_file() and any(item["rel"] == "mods/chat-pane" for item in changes):
         say("a Claude Code started by hand needs the chat-pane session hook in its settings: see claude-hook")
     if (home / "mods/flat-tabs").is_dir() and not os.path.lexists(home / KEYS_FILE):
@@ -2106,6 +3130,7 @@ def cmd_layout_plan(args):
         say("nothing to write")
         return 0
     real_dir(home, "layouts")
+    lock_home(home)
     manifest = read_manifest(home)
     refuse_unknown(settle(home, manifest, real_home(home)) if manifest else [], home)
     manifest = manifest or new_manifest(commit, dirty, home)
@@ -2241,11 +3266,17 @@ def cmd_diff(args):
     commit, dirty = checkout()
     header(home, commit, dirty)
     require_home(home)
+    recover_moved(home, False)
     opted = opted_in(args)
-    items, left_out, _, unknown = plan_install(home, opted)
+    items, left_out, manifest, unknown, fork = plan_install(home, opted, not args.no_defaults)
+    launcher, notes = plan_launcher(home, manifest) if args.with_chat_bridge else (None, [])
+    items += [launcher] if launcher else []
     say("")
     say("install would (+ add, ~ change, - remove; the app's gpui-kit.d.ts and jsconfig.json are not listed):")
-    print_plan(home, items, left_out, detail=True, opted=opted)
+    print_plan(home, items, left_out, detail=True, opted=opted, more=fork_pending(fork))
+    for note in notes:
+        say(note)
+    print_fork(fork)
     for area, key in unknown:
         say(f"not known {key}: a step of an earlier run did not finish, and it is in neither the old nor the new state")
     templates = {}
@@ -2296,7 +3327,7 @@ def cmd_diff(args):
     if not audited:
         say("  none")
     changes = [item for item in items if item["action"] not in ("keep", "leave")]
-    return 1 if changes or findings else 0
+    return 1 if changes or findings or fork_pending(fork) else 0
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2427,6 +3458,7 @@ def cmd_claude_hook(args):
     if not installed:
         raise Refuse(f"{HOOK_FILE} is not in the app home: the hook would name a missing file; nothing changed")
     require_home(home)
+    lock_home(home)
     here = real_home(home)
     manifest = read_manifest(home)
     refuse_unknown(settle(home, manifest, here) if manifest else [], home)
@@ -2499,6 +3531,13 @@ def rollback_act(home, area, key, path, entry, cur, app_made):
     before = entry["before"]
 
     def act():
+        if entry["kind"] == LAUNCHER_KIND:
+            # A plain unlink of the file that install placed: no copy moves aside, so none can stay.
+            same_folder(path)
+            if not owned(path, entry):
+                raise Changed(key)
+            os.unlink(path)
+            return
         if area == "targets":
             parent = str(Path(key).parent)
             if parent != ".":
@@ -2534,6 +3573,9 @@ def cmd_rollback(args):
     commit, dirty = checkout()
     header(home, commit, dirty, args, writes=not args.dry_run)
     require_home(home)
+    if not args.dry_run:
+        lock_home(home)
+    recover_moved(home, not args.dry_run)
     manifest = read_manifest(home)
     if manifest is None:
         say(f"no {MANIFEST}: nothing to roll back")
@@ -2542,17 +3584,25 @@ def cmd_rollback(args):
     say(f"record of {short(manifest.get('commit', 'unknown'))}, last written {manifest.get('updated', '?')}")
     unknown = set(settle(home, manifest, here))
     plan, edited, kept, missing, skipped = [], [], [], [], []
+    mine, why = launcher_path()
     for area in ("targets", "claude"):
         for key, entry in sorted(manifest[area].items()):
             if area == "claude" and not bound_here(entry, here):
-                skipped.append((key, entry.get("home")))
+                skipped.append((key, f"the record was made in the app home {entry.get('home') or '(not named)'}, not in "
+                                     f"this one ({here}); a copy of a home does not change files outside it: roll it back "
+                                     "from that home"))
+                continue
+            if entry["kind"] == LAUNCHER_KIND and key != str(mine):
+                skipped.append((key, f"{why or f'the launcher of this HOME is {mine}'}: rollback removes a launcher only "
+                                     "at the path of the HOME of the run: run rollback again with the HOME of the install"))
                 continue
             path = target_path(home, area, key)
             app_made = app_made_kind(entry)
             before = entry["before"]
             if area == "claude":
                 folder = str(path.parent)
-                if not os.path.isdir(folder) or os.path.realpath(folder) != folder:
+                gone = entry["kind"] == LAUNCHER_KIND and not os.path.lexists(folder)  # the launcher went with it
+                if not gone and (not os.path.isdir(folder) or os.path.realpath(folder) != folder):
                     missing.append(f"{key}: its folder is gone or is a link now")
                     continue
             if before["state"] == "saved":
@@ -2565,13 +3615,16 @@ def cmd_rollback(args):
                     missing.append(f"{key}: its backup {before['backup']} is missing or changed")
                     continue
             cur = state_of(path, app_made=app_made)
-            if (area, key) in unknown:
+            if entry["kind"] == LAUNCHER_KIND and not owned(path, entry):
+                kept.append((key, "no proof that install placed what is there (none, another file, a copy, or a run "
+                                  "that stopped): it stays; remove it by hand if it is the launcher of this home"))
+            elif (area, key) in unknown:
                 edited.append(f"{key} (a step of a run that stopped: in neither the old nor the new state)")
                 plan.append((area, key, path, entry, cur, True))
             elif same_content(cur, entry["now"]):
                 plan.append((area, key, path, entry, cur, False))
             elif entry.get("kind") in ("template", "twin") and before["state"] == "absent":
-                kept.append(key)
+                kept.append((key, "the install added it and it was edited since"))
             else:
                 edited.extend(f"{key}/{r}" if r else key for r in differences(cur, entry["now"]))
                 plan.append((area, key, path, entry, cur, True))
@@ -2579,15 +3632,14 @@ def cmd_rollback(args):
         say(f"cannot restore {line}")
     if missing:
         raise Refuse("a backup or a folder is missing or changed: nothing written")
-    for name in kept:
-        say(f"keep     {name}: the install added it and it was edited since")
+    for name, why in kept:
+        say(f"keep     {name}: {why}")
     for area in ("targets", "claude"):
         for key, entry in sorted(manifest[area].items()):
             for saved in entry.get("edits_saved", []):
                 say(f"note     {key}: a version edited between two runs of the tool is kept in {saved}; rollback restores the state from before the first run")
-    for key, made in skipped:
-        say(f"skip     {key}: the record was made in the app home {made or '(not named)'}, not in this one ({here}); "
-            "a copy of a home does not change files outside it: roll it back from that home")
+    for key, reason_skipped in skipped:
+        say(f"skip     {key}: {reason_skipped}")
     if edited and not args.force:
         for name in edited:
             say(f"edited   {name}: changed, added or removed after the install")
@@ -2595,10 +3647,24 @@ def cmd_rollback(args):
     for area, key, path, entry, cur, was_edited in plan:
         what = "remove" if entry["before"]["state"] == "absent" else "restore"
         say(f"{what:<8} {key}" + (" (changed after the install: saved first)" if was_edited and cur["state"] != "absent" else ""))
+    undo = plan_fork_undo(home, manifest)
+    held = selection_holds(home, undo, plan)
+    for line in held:
+        say(f"keep     {line}")
     created = list(manifest.get("created", []))
+    # Before the first change: while an app may run, rollback changes nothing (it could load or
+    # write a file that rollback changes, such as shared.json that names a layout that goes).
+    runs = app_runs(home)
     if args.dry_run:
+        if runs:
+            say(f"note: {runs}: rollback changes nothing until it closes")
         say("dry run: nothing written")
-        return 1 if skipped else 0
+        return 1 if skipped or held else 0
+    if runs:
+        raise Refuse(f"{runs}: close the app, then run rollback again; nothing changed")
+    if held:
+        raise Refuse("a layout or theme that stays selected needs what rollback would remove (above): choose another "
+                     "one in the app, close it, then run rollback again; nothing changed")
     # --force: each edited version is saved and checked before the first change.
     saved_dir = None
     try:
@@ -2618,14 +3684,24 @@ def cmd_rollback(args):
     except (OSError, Refuse) as error:
         say(f"rollback stopped before any change: {reason(error) if isinstance(error, OSError) else error}")
         return 1
-    steps = []
-    for area, key, path, entry, cur, _ in plan:
-        before, app_made, to = entry["before"], app_made_kind(entry), restores(home, area, entry)
+    tos = [restores(home, area, entry) for area, key, path, entry, cur, _ in plan]
+    for (area, key, *_), to in zip(plan, tos):
         if to is None:
             raise Refuse(f"the backup of {key} changed: nothing more written")
+    # The keys of settings.json and shared.json go first: when one of them stays, so do the layout,
+    # the keys and the mods that it names, and the record with every mark.
+    rcommit, rdirty = manifest.get("commit", commit), manifest.get("dirty", False)
+    left = undo_fork(home, manifest, undo, rcommit, rdirty)
+    if left:
+        say(f"rollback stopped at {left} (above): no layout, key file or mod of the install changed, and {MANIFEST} "
+            f"keeps them: look at {left}, then run rollback again")
+        return 1
+    steps = []
+    for (area, key, path, entry, cur, _), to in zip(plan, tos):
+        before, app_made = entry["before"], app_made_kind(entry)
         intend(manifest, area, key, entry["kind"], before, cur, to, op="rollback")
         steps.append(Step(area, key, key, path, app_made, cur, to, rollback_act(home, area, key, path, entry, cur, app_made)))
-    status = run_steps(home, manifest, steps, "rollback", manifest.get("commit", commit), manifest.get("dirty", False))
+    status = run_steps(home, manifest, steps, "rollback", rcommit, rdirty)
     clean_staged(home)
     if status:
         return status
@@ -2637,10 +3713,11 @@ def cmd_rollback(args):
     done = f"rolled back: {len(steps)} restored or removed"
     backups = f"; the backups stay in {BACKUPS}/" if os.path.lexists(home / BACKUPS) else ""
     if skipped:
+        # A rollback that is not whole keeps every mark of the fork defaults: no default comes back.
         manifest["targets"], manifest["created"] = {}, []
         manifest["claude"] = {key: manifest["claude"][key] for key, _ in skipped}
         write_manifest(home, manifest, manifest.get("commit", commit), manifest.get("dirty", False))
-        say(f"{done} inside this home{backups}; {len(skipped)} outside it skipped (above); {MANIFEST} keeps them")
+        say(f"{done} inside this home{backups}; {len(skipped)} outside it skipped (above); {MANIFEST} keeps them and every mark")
         return 1
     if os.path.lexists(home / MANIFEST):
         os.unlink(home / MANIFEST)
@@ -2662,12 +3739,21 @@ def main():
         p.add_argument("--home", metavar="PATH", help="the app home (default: the one that the app uses)")
         return p
 
-    two_runs = ("\nLimit: the tool takes no lock: another run of it, the app, or another program that writes into the\n"
-                "app home while it runs can change a target between its check and its write. Close the app and\n"
-                "run one command at a time.")
-    p = add("install", "install the mods, _lib, themes and missing layout templates of this checkout",
-            "Install the mods, _lib, themes and missing layout templates of this checkout (see scripts/mods-local\n"
-            "--help for what it manages, its backups and its record).\n"
+    two_runs = ("\nA command that writes holds a lock of the app home (a flock on its folder) from its first read of\n"
+                "the record to its last write: a second command that writes into the same home refuses.\n"
+                "Limit: the lock does not stop the app or another program that writes into the app home, so a\n"
+                "target can change between the check and the write. Close the app first.")
+    p = add("install", "install the mods, _lib, themes, missing layout templates and fork defaults of this checkout",
+            "Install the mods, _lib, themes and missing layout templates of this checkout, and the fork\n"
+            "defaults of defaults-local/ that the home does not have (see scripts/mods-local --help for what\n"
+            "it manages, the fork defaults, its backups and its record).\n"
+            "Close the app before install. settings.json and shared.json get no fork default while an app may\n"
+            "run on the home; the plan says so, and the next install with the app closed writes them. The\n"
+            "tool moves each of the two files and keys.json aside before it puts its version in; when the\n"
+            "version that it moved aside is not the one that it planned on (a program saved it meanwhile), or\n"
+            "its own version cannot go in, it gives that version back, or keeps it beside the file as\n"
+            "<name>.kept-by-mods-local-<time>, says so, records no write and exits 1.\n"
+            "Limit: the tool cannot prove that an app which starts in that moment has not read a file yet.\n"
             "Limit: an install while the app runs is not stopped, and the app can load a mod folder in the\n"
             "moment of its swap, so reopen the app after the install.\n"
             "Limit: under a umask that takes away the owner's exec bit, a theme of the checkout with that bit\n"
@@ -2678,6 +3764,13 @@ def main():
     for name in PANELS:
         p.add_argument(f"--with-{name}", action="store_true",
                        help=f"also install the panel mod {name} (layout-plan then adds its block to a layout)")
+    p.add_argument("--with-chat-bridge", action="store_true",
+                   help=f"also write the launcher ~/.local/bin/{LAUNCHER} of the chat bridge, outside the app home, never "
+                        "over a file that install did not write for this app home; rollback removes it")
+    p.add_argument("--no-defaults", action="store_true",
+                   help="write no fork default of defaults-local/ (also not its theme file in this run), and mark each one "
+                        "that is not settled yet as declined; the chat line of flat-tabs in a keys.json that exists, and "
+                        "a missing panel that a layout template needs, are no fork defaults and come as without the flag")
     p.add_argument("--bin", metavar="PATH", help="run `PATH check` on a temporary copy of each mod first, and refuse on a failure")
     p = add("diff", "show what install would add, change and remove, file by file, and audit the personal layouts (writes nothing)",
             "Show what install would add, change and remove, file by file, and audit the personal layouts.\n"
@@ -2687,6 +3780,8 @@ def main():
     p.add_argument("--with-browser", action="store_true", help="count the browser mod in")
     for name in PANELS:
         p.add_argument(f"--with-{name}", action="store_true", help=f"count the panel mod {name} in")
+    p.add_argument("--with-chat-bridge", action="store_true", help=f"count the launcher ~/.local/bin/{LAUNCHER} in")
+    p.add_argument("--no-defaults", action="store_true", help="leave the fork defaults of defaults-local/ out")
     p = add("layout-plan", "print the exact change of one personal layout and its hairline twin",
             "Print the exact unified diff of two changes and write nothing without --apply:\n"
             "1. layouts/NAME.json: the hidden role-set block goes, and its props.helper moves to the\n"
@@ -2750,15 +3845,37 @@ def main():
             "folders do not. A folder that cannot be read is a refusal.\n"
             "Only the app home (its real path) that a settings.json entry names rolls that file back: in a\n"
             "copy of an app home, rollback restores only what is inside the home, names each settings.json\n"
-            "outside it as skipped, keeps them in the record, and exits 1.\n"
+            "outside it as skipped, keeps them in the record, and exits 1. The same holds for the launcher\n"
+            f"~/.local/bin/{LAUNCHER} of install --with-chat-bridge, and for a launcher whose path is not\n"
+            "the launcher path of the HOME of the run. Rollback removes the launcher only while it is the\n"
+            "file that install placed (its identity and content in the record); another file there (also a\n"
+            "copy with the same bytes, or none) stays, and rollback names it.\n"
             "A layout that the tool added and that was edited since stays. The backups stay.\n"
-            "The app's own state is not touched: shared.json (with the chat-pane keys\n"
+            "Close the app first: while an app may run on the home (its herdr-app.sock is there and does not\n"
+            "refuse a connect), rollback changes nothing and exits 1.\n"
+            "The fork defaults: rollback removes the key \"layout\" of shared.json (and \"ui_font\" and \"theme\"\n"
+            "of settings.json) only while it holds the value that install wrote and the record shows that\n"
+            "write; a key that a person changed since stays. It removes the whole file only when install made\n"
+            "it and nothing else is left in it after that; else it writes the file without the key, and the rest\n"
+            "stays (only the white space of an object that is left empty can change). These keys go first:\n"
+            "rollback stops at the first of the two files that it cannot write, and changes no other target.\n"
+            "After each file the record claims its keys and the file no more, so a later rollback leaves a\n"
+            "value that a person saves then. Rollback removes no layout, theme or mod that a selection which\n"
+            "stays after it needs: the layout of shared.json (also a key that rollback leaves, such as one that\n"
+            "a stopped install left pending, or one that is there twice), the mods and the theme that this\n"
+            "layout names, and the theme of settings.json. Then it names them, changes nothing and exits 1.\n"
+            "A rollback that ends with exit 1 keeps every mark of the fork defaults; a whole rollback removes\n"
+            "the record with its marks, so the next install offers the defaults again (also those that\n"
+            "--no-defaults declined: pass --no-defaults again).\n"
+            "Every other part of the app's own state is not touched: the other keys of shared.json (such as\n"
             "chat-pane.draft-claims and chat-pane.draft-tabs), data/ and layouts/.state/ stay as they are.\n"
             "Limit: an edit inside the app-made gpui-kit.d.ts or jsconfig.json of a mod folder is not seen,\n"
             "and rollback removes it with the folder.\n"
             "Limit: after a run that was killed (it printed no stop report), a file that someone then puts at\n"
             "one of its targets with the bytes that the run planned counts as written by the tool, and\n"
-            "rollback removes it; the same holds for an empty mods/, themes/ or layouts/ folder made then." + two_runs)
+            "rollback removes it; the same holds for an empty mods/, themes/ or layouts/ folder made then.\n"
+            "keys.json, settings.json, shared.json and the launcher are no such targets: there a stopped\n"
+            "write counts as not written by the tool, and rollback leaves the file." + two_runs)
     p.add_argument("--dry-run", action="store_true", help="print what rollback does and write nothing")
     p.add_argument("--force", action="store_true", help="also roll back files changed after the install (saved first)")
     args = parser.parse_args()

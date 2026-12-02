@@ -1,6 +1,6 @@
 # timeline-panel
 
-An opt-in right-rail mod that lists one row for each prompt of the focused agent session (Claude Code, Pi, or agy). It reads the session incrementally through the shared modules in `mods-local/_lib/` and keeps no copy of a reader.
+A right-rail mod that lists one row for each prompt of the focused agent session (Claude Code, Pi, or agy). It reads the session incrementally through the shared modules in `mods-local/_lib/` and keeps no copy of a reader.
 
 ## Install and add to a layout
 
@@ -8,6 +8,7 @@ An opt-in right-rail mod that lists one row for each prompt of the focused agent
    ```sh
    scripts/mods-local install --with-timeline-panel
    ```
+   The panel comes without its flag, also with `--no-defaults`, when the home has no `mods/timeline-panel/` and `tenant-hairline.json` names it: install writes `layouts-local/tenant-hairline.json` (the home has no `layouts/tenant-hairline.json`), or the home's file names it. A panel folder that is there is replaced or updated only with the flag.
 2. Add the hidden `timeline-panel` block to the right rail of a personal layout (and its hairline twin, if any):
    ```sh
    scripts/mods-local layout-plan <layout-name>
@@ -15,7 +16,7 @@ An opt-in right-rail mod that lists one row for each prompt of the focused agent
    ```
 3. Reopen Herdr and click the **Timeline** button in the top-right rail buttons of `flat-tabs` to show or hide the panel.
 
-The templates in `layouts-local/` do not include a `timeline-panel` block: the panel stays opt-in. `scripts/mods-local rollback` removes the installed mod and restores the layout.
+`layouts-local/tenant-hairline.json` has the hidden `timeline-panel` block already; `layouts-local/tenant-pill.json` does not. `scripts/mods-local rollback` removes the installed mod and restores the layout.
 
 ## What it shows
 

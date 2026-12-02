@@ -63,7 +63,6 @@ import {
   STOPPED_MID_SEQUENCE_LINE,
   classifyQuestionCard,
   deliverQuestionAnswers,
-  isDraftComplete,
   isSingleClickQuestion,
   probeKeysConditionsSupport,
   setDraftSinglePick,
@@ -102,6 +101,22 @@ import {
   renderQueuedMessageRow,
 } from "./folded-view.js";
 import {
+  DEFAULT_VISIBLE_ROWS,
+  MAX_WINDOW_ROWS,
+  WINDOW_PAGE_STEP,
+  buildChatThreadRows,
+  computeThreadWindow,
+  isTurnInViewport,
+  liveDisplayPendingQuestions,
+  matchPendingQuestionRowIndex,
+  pendingQuestionsInActiveTurn,
+  pickViewportAnchor,
+} from "./thread-format.js";
+import {
+  renderPickedThreadRow,
+  renderThreadHeader,
+} from "./thread-view.js";
+import {
   PendingMessageQueue,
   runGuardedQueuedSend,
 } from "./queued-messages.js";
@@ -119,6 +134,7 @@ import {
   readOpsFooterSettings,
 } from "../_lib/ops-footer-read.js";
 import { harnessColors } from "../_lib/harness-colors.js";
+import { chatTokens, hasChatTokens } from "./chat-theme.js";
 import {
   COMPOSER_KEY_BINDINGS,
   COMPOSER_KEY_CONTEXT,
@@ -129,6 +145,28 @@ import {
   handleComposerSubmit,
   safeComposerText,
 } from "./composer-keys.js";
+import {
+  buildComposerTrayData,
+  buildStopScope,
+  gitTargetKey,
+  observeStopTarget,
+  prepareStopClick,
+  stopScopeRefusal,
+} from "./composer-stop.js";
+import {
+  PICKED_SENT_TIMEOUT_LINE,
+  classifyPickedQuestionCard,
+  classifyQuestionKey,
+  draftPicksEqual,
+  makePickedSentLock,
+  makeQuestionBinding,
+  matchPillJumpTarget,
+  matchQuestionBinding,
+  preparePickedQuestionSend,
+  reconcilePickedSentLocks,
+  sentQuestionLockKey,
+  submitQuestionAction,
+} from "./question-card.js";
 
 const POLL_WORKING_MS = 1000;
 const POLL_IDLE_MS = 3000;
@@ -140,6 +178,11 @@ const QUESTION_STEP_DELAY_MS = 65;
 const COLUMN_MAX_W = 780;
 const TRANSCRIPT_CACHE_MAX = 8;
 const STOPPED_CARD_CACHE_MAX = 32;
+const PRE_DISPATCH_REFUSAL_REASONS = new Set([
+  "usage", "needs_update", "status_mismatch", "draft_held", "invalid_params",
+  "no_address", "unsafe_keys", "no_condition", "no_sender",
+]);
+let sentLockSeq = 0;
 
 // Module-level guarded-keys capability state (probed once via `hc keys --help` on chat-mode mount;
 // fail-closed while pending or when local `hc` lacks `--if-blocked`).
@@ -150,6 +193,9 @@ const unsupportedKeyMachines = new Set();
 // Multi-step question cards whose key sequence stopped partway through (keyed by `${instanceKey}|${itemKey}`),
 // kept across chat-mode flips so a half-sent sequence can never be retried.
 const stoppedQuestionCards = new Map();
+// Picked question cards whose guarded key command started (keyed by `sentQuestionLockKey`),
+// kept across chat-mode remounts and pruned only by live terminals or reconciled on EOF/session change.
+const sentPickedQuestionCards = new Map();
 // Bounded LRU cache of chat-mode parsed transcripts across Terminal <-> Chat flips so repeat flips
 // render immediately (read-only until the fresh incremental poll proves the file and offset).
 const chatModeTranscriptCache = new Map();
@@ -177,6 +223,18 @@ function setStoppedQuestionCard(key, error) {
     const oldest = stoppedQuestionCards.keys().next().value;
     if (oldest === undefined) break;
     stoppedQuestionCards.delete(oldest);
+  }
+}
+
+function setSentPickedQuestionCard(key, entry, terminalList = null) {
+  if (!key || !entry) return;
+  sentPickedQuestionCards.delete(key);
+  sentPickedQuestionCards.set(key, entry);
+  if (!Array.isArray(terminalList) || terminalList.length === 0) return;
+  const byAddr = Object.fromEntries([...sentPickedQuestionCards.values()].filter((e) => e?.address).map((e) => [e.address, true]));
+  const kept = pruneByLiveTerminals(byAddr, terminalList, entry.address ? [entry.address] : []);
+  for (const [k, item] of [...sentPickedQuestionCards.entries()]) {
+    if (item?.address && !kept[item.address]) sentPickedQuestionCards.delete(k);
   }
 }
 
@@ -276,10 +334,23 @@ function statusColor(t, status) {
   return t.idle ?? t.dim;
 }
 
-function renderAgentIcon(t, program, size, dotColor = null) {
+function bandStatusChip(c, status) {
+  if (status === "blocked") {
+    return { bg: c.live, border: c.liveLine, fg: c.liveInk, dot: c.liveInk };
+  }
+  if (status === "working" || status === "starting") {
+    return { bg: c.bandSoft, border: c.bandLine, fg: c.bandWarn, dot: c.live };
+  }
+  if (status === "done" || status === "file") {
+    return { bg: c.bandSoft, border: c.bandLine, fg: c.bandOk, dot: c.bandOk };
+  }
+  return { bg: c.bandSoft, border: c.bandLine, fg: c.bandMuted, dot: c.bandMuted };
+}
+
+function renderAgentIcon(t, program, size, dotColor = null, tintColor = null) {
   if (program?.icon) {
     return program.tint
-      ? svg(program.icon).size(size).flex_none().text_color(t.foreground)
+      ? svg(program.icon).size(size).flex_none().text_color(tintColor ?? t.foreground)
       : image(program.icon).w(size).h(size).flex_none();
   }
   return div().w(7).h(7).flex_none().rounded_full().bg(dotColor ?? t.accent ?? t.foreground);
@@ -314,11 +385,17 @@ export default class ChatPane extends View {
     this.expandedTools = new Set();
     this.openGroups = new Set();
     this.openCalls = new Set();
+    this.closedRunningTools = new Set();
     this.openThinking = new Set();
+    this.openQuestions = new Set();
     this.openNotes = new Set();
     this.openTurns = new Set();
+    this.paneFocus = !this.isCheck ? cx.focus_handle() : null;
     this.collapsedLatest = false;
     this.visibleTurns = DEFAULT_VISIBLE_TURNS;
+    this.foldVersion = 0;
+    this.lastPickedTheme = null;
+    this.resetPickedThreadState();
     this.copiedCodeId = null;
     this.lastMetaJson = "";
     this.lastNewestTurnId = null;
@@ -337,6 +414,7 @@ export default class ChatPane extends View {
     this.quotaBusy = false;
     this.quotaMachine = undefined;
     this.gitInfo = { isRepo: false };
+    this.gitInfoKey = "";
     this.gitBusy = false;
     this.gitKey = "";
     this.lastGitReadAt = 0;
@@ -385,6 +463,7 @@ export default class ChatPane extends View {
     this.transcriptPath = null;
     this.transcriptOffset = 0;
     this.transcriptFileId = null;
+    this.transcriptAtEof = false;
     this.transcriptMissing = false;
     this.transcriptMissingReason = null;
     this.transcriptGuessed = false;
@@ -393,11 +472,19 @@ export default class ChatPane extends View {
     this.sendErrorDetail = null;
     this.sendSeq = 0;
     this.sending = false;
+    this.composerFocused = false;
+    this.activeStop = null;
+    this.stopBindingKey = null;
+    this.stopTurnSeq = 0;
+    this.stopNotice = null;
+    this.lastStopReportedState = null;
+    this.lastStopWorkingTurn = null;
     this.reading = false;
     this.questionSendInFlight = null;
     this.questionAwaiting = new Map();
     this.questionErrors = new Map();
     this.questionDrafts = new Map();
+    this.questionDraftRev = 0;
     this.questionSurfaceCache = new Map();
     this.foldedEntriesCache = null;
     this.pollWake = null;
@@ -409,7 +496,11 @@ export default class ChatPane extends View {
     this.transcriptWatchGen = 0;
 
     this.binding = this.createInitialBinding();
-    this.composer = this.createComposer();
+    const initialTarget = this.draft ? null : this.resolveCurrentTarget();
+    const composerPlaceholder = this.chatMode && this.isPickedChatTheme()
+      ? `Message ${initialTarget?.agentName ?? this.propAgentName ?? "the agent"}`
+      : COMPOSER_PLACEHOLDER;
+    this.composer = this.createComposer(composerPlaceholder);
     // A draft that may have started an agent (a claim of an earlier view): its message goes back into the box, to copy.
     const claim = this.draft?.claimedElsewhere ? this.draft.claim : null;
     if (claim && typeof claim.text === "string") {
@@ -422,7 +513,6 @@ export default class ChatPane extends View {
       });
       return;
     }
-    const initialTarget = this.resolveCurrentTarget();
     this.syncTargetState(initialTarget, Date.now());
     this.lastWakeKey = targetWakeKey(initialTarget);
     if (this.chatMode && !this.isCheck) {
@@ -501,7 +591,7 @@ export default class ChatPane extends View {
         const fastPoll = afterTarget.kind === "file"
           || (afterTarget.kind === "ready" && afterTarget.status === "working")
           || (this.chatMode && afterTarget.kind === "ready" && afterTarget.status === "blocked")
-          || (this.chatMode && (this.pendingQueue.size > 0 || this.questionSendInFlight !== null || this.questionAwaiting.size > 0))
+          || (this.chatMode && (this.pendingQueue.size > 0 || this.questionSendInFlight !== null || this.questionAwaiting.size > 0 || this.hasWaitingSentLock(afterTarget, afterNow)))
           || this.isPreLiveStarting(afterTarget, afterNow)
           || (afterTarget.kind === "ready" && !this.transcriptPath && this.isStartingTarget(afterTarget, isCurrentTarget, afterNow));
         await this.sleepPoll(cx, fastPoll ? POLL_WORKING_MS : POLL_IDLE_MS);
@@ -618,6 +708,7 @@ export default class ChatPane extends View {
     // Keep verifiedInstanceKey null until the fresh incremental pollOnce confirms the file & offset.
     this.verifiedInstanceKey = null;
     this.everVerified = false;
+    this.transcriptAtEof = false;
     this.foldedEntriesCache = null;
     this.questionSurfaceCache.clear();
   }
@@ -676,8 +767,141 @@ export default class ChatPane extends View {
     return key ? (stoppedQuestionCards.get(key)?.error ?? null) : null;
   }
 
-  getFoldedEntries(turns) {
-    if (!Array.isArray(turns) || turns.length === 0) return [];
+  sentLockScope(target = null, { address, sessionId, transcriptPath } = {}) {
+    const t = target ?? (this.closed ? this.displayedTarget : this.resolveCurrentTarget());
+    return {
+      address: address ?? ((this.binding?.mode === "terminal" && this.binding.address) || t?.address || this.displayedTarget?.address || null),
+      sessionId: sessionId !== undefined ? sessionId : (typeof t?.sessionId === "string" && t.sessionId ? t.sessionId : null),
+      transcriptPath: transcriptPath !== undefined ? transcriptPath : (this.transcriptPath ?? t?.claudePath ?? t?.piPath ?? null),
+    };
+  }
+
+  sentPickedLockFor(item, opts = {}) {
+    const itemKey = item?.itemKey ?? null;
+    if (!itemKey || sentPickedQuestionCards.size === 0) return null;
+    const scope = this.sentLockScope(opts.target ?? null, opts);
+    const callId = item?.id ?? null;
+    const key = sentQuestionLockKey({ ...scope, itemKey, callId });
+    if (key && sentPickedQuestionCards.has(key)) return sentPickedQuestionCards.get(key);
+    for (const entry of sentPickedQuestionCards.values()) {
+      if (entry.address !== scope.address || entry.itemKey !== itemKey || (entry.callId ?? null) !== callId) continue;
+      if (entry.sessionId && scope.sessionId ? entry.sessionId === scope.sessionId : Boolean(entry.transcriptPath && entry.transcriptPath === scope.transcriptPath)) return entry;
+    }
+    return null;
+  }
+
+  sentPickedMapForSession(target = null, nowMs = Date.now()) {
+    const map = new Map();
+    if (sentPickedQuestionCards.size === 0) return map;
+    const scope = this.sentLockScope(target);
+    if (!scope.address || (!scope.sessionId && !scope.transcriptPath)) return map;
+    for (const entry of sentPickedQuestionCards.values()) {
+      if (entry.address !== scope.address) continue;
+      if (!(entry.sessionId && scope.sessionId ? entry.sessionId === scope.sessionId : Boolean(entry.transcriptPath && entry.transcriptPath === scope.transcriptPath))) continue;
+      map.set(entry.itemKey, { locked: true, callId: entry.callId ?? null, waiting: !entry.timedOut && nowMs - entry.at < QUESTION_AWAIT_TIMEOUT_MS, error: entry.error ?? null });
+    }
+    return map;
+  }
+
+  hasWaitingSentLock(target = null, nowMs = Date.now()) {
+    for (const entry of this.sentPickedMapForSession(target, nowMs).values()) {
+      if (entry.waiting) return true;
+    }
+    return false;
+  }
+
+  currentQuestionBindingState(target = this.resolveCurrentTarget(), itemKey = null) {
+    const activeItem = newestUnansweredToolCall(this.parser.turns);
+    return {
+      instanceKey: this.activeInstanceKey,
+      targetInstanceKey: target?.kind === "ready" ? (target.instanceKey ?? null) : null,
+      transcriptPath: this.transcriptPath,
+      transcriptFileId: this.transcriptFileId,
+      activeItem: activeItem?.question?.state === "pending" ? activeItem : null,
+      draftRevision: this.questionDraftRev ?? 0,
+      draftPicks: itemKey ? (this.questionDrafts.get(itemKey) ?? null) : null,
+    };
+  }
+
+  buildQuestionCtx({
+    target,
+    boundAddress,
+    turns,
+    sessionVerified,
+    keysSupported,
+    nowMs = Date.now(),
+  }) {
+    const stoppedByKey = new Map();
+    if (this.activeInstanceKey && stoppedQuestionCards.size > 0) {
+      const prefix = `${this.activeInstanceKey}|`;
+      for (const [fullKey, entry] of stoppedQuestionCards.entries()) {
+        if (fullKey.startsWith(prefix)) {
+          stoppedByKey.set(fullKey.slice(prefix.length), entry.error);
+        }
+      }
+    }
+    const sentByKey = this.sentPickedMapForSession(target, nowMs);
+    return {
+      target,
+      boundAddress,
+      expectedInstanceKey: this.activeInstanceKey,
+      transcriptPath: this.transcriptPath,
+      transcriptFileId: this.transcriptFileId,
+      draftRevision: this.questionDraftRev ?? 0,
+      turns,
+      sessionVerified,
+      keysSupported,
+      inFlightKey: this.questionSendInFlight?.itemKey ?? null,
+      awaitingKeys: this.questionAwaiting,
+      errorByKey: this.questionErrors,
+      draftByKey: this.questionDrafts,
+      stoppedByKey,
+      sentByKey,
+      surfaceCache: this.questionSurfaceCache,
+      onAnswerQuestion: (qItem, optIdx, cx) => this.handleAnswerQuestion(qItem, optIdx, cx),
+      onSelectOption: (qItem, qi, optIdx, cx, binding = null) => this.handleSelectQuestionOption(qItem, qi, optIdx, cx, binding),
+      onToggleOption: (qItem, qi, optIdx, checked, cx, binding = null) => this.handleToggleQuestionOption(qItem, qi, optIdx, checked, cx, binding),
+      onSubmitQuestion: (qItem, cx, binding = null) => this.handleSubmitQuestion(qItem, cx, binding),
+      onFocusCard: (binding = null) => this.handleFocusQuestionCard(binding),
+      onTerminal: target?.address ? () => this.openTerminal(target.address) : null,
+    };
+  }
+
+  resetPickedThreadState() {
+    this.windowSize = DEFAULT_VISIBLE_ROWS;
+    this.windowAnchor = null;
+    this.lastVisibleRows = [];
+    this.lastVisibleTopRow = null;
+    this.lastVisibleBottomRow = null;
+    this.lastPickedLatestTurnId = null;
+    this.preservedTurns = new Set();
+    this.lastWindowRange = { start: 0, end: 0, hiddenBefore: 0, hiddenAfter: 0 };
+    this.lastPickedChildCount = 0;
+    this.lastPickedRowCount = 0;
+    this.lastPickedFoldVersion = -1;
+    this.pendingScrollRowKey = null;
+    this.pendingQuestionTarget = null;
+    this.pendingScrollBottom = false;
+    this.pickedRowsCache = null;
+    this.pickedViewportBounds = null;
+    this.pickedContentBounds = null;
+    this.lastObservedContentY = null;
+    this.lastObservedContentH = null;
+    this.programmaticScrollUntilMs = 0;
+  }
+
+  isPickedChatTheme() {
+    try {
+      return hasChatTokens(theme());
+    } catch {
+      return false;
+    }
+  }
+
+  getFoldedMeta(turns) {
+    if (!Array.isArray(turns) || turns.length === 0) {
+      return { entries: [], turnEntries: [], turnCount: 0, latestTurnId: null };
+    }
     if (turns === this.parser.turns) {
       const lines = this.parser.linesSeen;
       const gen = this.parser.generation;
@@ -687,13 +911,93 @@ export default class ChatPane extends View {
         && this.foldedEntriesCache.linesSeen === lines
         && this.foldedEntriesCache.generation === gen
       ) {
-        return this.foldedEntriesCache.entries;
+        return this.foldedEntriesCache;
       }
       const entries = foldedEntries(turns);
-      this.foldedEntriesCache = { turns, linesSeen: lines, generation: gen, entries };
-      return entries;
+      const turnEntries = [];
+      for (const e of entries) {
+        if (e.kind === "turn") turnEntries.push(e);
+      }
+      const latestTurnId = turnEntries.length > 0 ? turnEntries[turnEntries.length - 1].turn.id : null;
+      this.foldedEntriesCache = {
+        turns,
+        linesSeen: lines,
+        generation: gen,
+        entries,
+        turnEntries,
+        turnCount: turnEntries.length,
+        latestTurnId,
+      };
+      return this.foldedEntriesCache;
     }
-    return foldedEntries(turns);
+    const entries = foldedEntries(turns);
+    const turnEntries = entries.filter((e) => e.kind === "turn");
+    return {
+      entries,
+      turnEntries,
+      turnCount: turnEntries.length,
+      latestTurnId: turnEntries.length > 0 ? turnEntries[turnEntries.length - 1].turn.id : null,
+    };
+  }
+
+  getFoldedEntries(turns) {
+    return this.getFoldedMeta(turns).entries;
+  }
+
+  getPickedThreadProjection(turns, foldedMeta, pendingItems, { isWorking, isBlocked, showPendingWorking }) {
+    const pendingSig = pendingItems.length === 0
+      ? ""
+      : pendingItems.map((p) => `${p.id}:${p.status}:${p.showQueuedMark ? 1 : 0}:${p.text}`).join("\u001f");
+    const isParserTurns = turns === this.parser.turns;
+    const linesSeen = isParserTurns ? this.parser.linesSeen : -1;
+    const generation = isParserTurns ? this.parser.generation : -1;
+    const cache = this.pickedRowsCache;
+    if (
+      isParserTurns
+      && cache
+      && cache.turns === turns
+      && cache.linesSeen === linesSeen
+      && cache.generation === generation
+      && cache.foldVersion === this.foldVersion
+      && cache.latestTurnId === foldedMeta.latestTurnId
+      && cache.isWorking === isWorking
+      && cache.isBlocked === isBlocked
+      && cache.showPendingWorking === showPendingWorking
+      && cache.pendingSig === pendingSig
+    ) {
+      return cache;
+    }
+
+    let openOlderCount = 0;
+    for (const e of foldedMeta.turnEntries) {
+      if (e.turn.id !== foldedMeta.latestTurnId && this.openTurns.has(e.turn.id)) {
+        openOlderCount += 1;
+      }
+    }
+    const rows = buildChatThreadRows(foldedMeta.entries, pendingItems, {
+      latestTurnId: foldedMeta.latestTurnId,
+      openTurns: this.openTurns,
+      preservedTurns: this.preservedTurns,
+      collapsedLatest: this.collapsedLatest,
+      isWorking,
+      isBlocked,
+      showPendingWorking,
+    });
+    const next = {
+      turns,
+      linesSeen,
+      generation,
+      foldVersion: this.foldVersion,
+      latestTurnId: foldedMeta.latestTurnId,
+      isWorking,
+      isBlocked,
+      showPendingWorking,
+      pendingSig,
+      openOlderCount,
+      rows,
+    };
+    if (isParserTurns) this.pickedRowsCache = next;
+    return next;
   }
 
   chatModeStateKey(address = null) {
@@ -708,6 +1012,23 @@ export default class ChatPane extends View {
     if (!key) return;
     const saved = asRecord(shared(CHAT_MODE_STATE))[key];
     if (!saved || typeof saved !== "object") return;
+    if (Array.isArray(saved.sentQuestions)) {
+      const termList = typeof terminals === "function" ? terminals() : null;
+      for (const raw of saved.sentQuestions) {
+        if (!raw || typeof raw !== "object") continue;
+        const lock = makePickedSentLock({ ...raw, address: raw.address || key });
+        if (!lock || lock.entry.address !== key) continue;
+        const prev = sentPickedQuestionCards.get(lock.key);
+        setSentPickedQuestionCard(lock.key, {
+          ...lock.entry,
+          at: prev ? Math.min(prev.at, lock.entry.at || prev.at) : lock.entry.at,
+          timedOut: Boolean(lock.entry.timedOut || prev?.timedOut),
+          multiStep: Boolean(lock.entry.multiStep || prev?.multiStep),
+          error: prev?.error || lock.entry.error,
+          ...(prev?.nonce ? { nonce: prev.nonce } : {}),
+        }, termList);
+      }
+    }
     if (
       typeof saved.instanceKey === "string"
       && saved.instanceKey
@@ -743,28 +1064,40 @@ export default class ChatPane extends View {
         if (typeof id === "string") this.openThinking.add(id);
       }
     }
+    if (Array.isArray(saved.openQuestions)) {
+      for (const id of saved.openQuestions) {
+        if (typeof id === "string") this.openQuestions.add(id);
+      }
+    }
     if (Array.isArray(saved.expandedTools)) {
       for (const id of saved.expandedTools) {
         if (typeof id === "string") this.expandedTools.add(id);
       }
     }
     this.collapsedLatest = Boolean(saved.collapsedLatest);
+    this.foldVersion += 1;
   }
 
   saveChatModeState(address = null) {
     if (!this.chatMode || this.isCheck) return;
+    if (typeof terminals !== "function" || typeof shared !== "function" || typeof setShared !== "function") return;
     const key = this.chatModeStateKey(address);
     if (!key) return;
     let draft = "";
     try { draft = this.composer?.value() ?? ""; } catch { draft = ""; }
     const termList = terminals();
     const store = pruneByLiveTerminals(shared(CHAT_MODE_STATE), termList);
+    const sentQuestions = [...sentPickedQuestionCards.values()]
+      .filter((e) => e.address === key)
+      .map(({ nonce: _nonce, ...rest }) => rest);
     const hasState = Boolean(draft)
       || this.openTurns.size > 0
       || this.openGroups.size > 0
       || this.openCalls.size > 0
       || this.openThinking.size > 0
+      || this.openQuestions.size > 0
       || this.expandedTools.size > 0
+      || sentQuestions.length > 0
       || this.collapsedLatest;
     if (!hasState) {
       delete store[key];
@@ -776,7 +1109,9 @@ export default class ChatPane extends View {
         openGroups: [...this.openGroups],
         openCalls: [...this.openCalls],
         openThinking: [...this.openThinking],
+        openQuestions: [...this.openQuestions],
         expandedTools: [...this.expandedTools],
+        ...(sentQuestions.length > 0 ? { sentQuestions } : {}),
         collapsedLatest: this.collapsedLatest,
       };
     }
@@ -839,8 +1174,8 @@ export default class ChatPane extends View {
     });
   }
 
-  createComposer() {
-    const state = TextareaState.new({ placeholder: COMPOSER_PLACEHOLDER, value: "", rows: 2 });
+  createComposer(placeholder = COMPOSER_PLACEHOLDER) {
+    const state = TextareaState.new({ placeholder, value: "", rows: 2 });
     state.set_auto_grow(2, 6);
     state.set_soft_wrap(true);
     state.on("change", (_event, cx) => {
@@ -856,6 +1191,18 @@ export default class ChatPane extends View {
         dirty = true;
       }
       if (dirty) cx.notify();
+    });
+    state.on("focus", (_event, cx) => {
+      if (!this.composerFocused) {
+        this.composerFocused = true;
+        cx.notify();
+      }
+    });
+    state.on("blur", (_event, cx) => {
+      if (this.composerFocused) {
+        this.composerFocused = false;
+        cx.notify();
+      }
     });
     return state;
   }
@@ -936,16 +1283,21 @@ export default class ChatPane extends View {
     this.transcriptPath = null;
     this.transcriptOffset = 0;
     this.transcriptFileId = null;
+    this.transcriptAtEof = false;
     this.transcriptMissing = false;
     this.transcriptMissingReason = null;
     this.transcriptGuessed = false;
     this.readError = null;
     this.visibleBlocks = THREAD_BLOCK_PAGE;
     this.visibleTurns = DEFAULT_VISIBLE_TURNS;
+    this.foldVersion += 1;
+    this.resetPickedThreadState();
     this.expandedTools.clear();
     this.openGroups?.clear();
     this.openCalls?.clear();
+    this.closedRunningTools?.clear();
     this.openThinking?.clear();
+    this.openQuestions?.clear();
     this.openNotes?.clear();
     this.openTurns?.clear();
     this.agySessionMeta = null;
@@ -960,31 +1312,44 @@ export default class ChatPane extends View {
     this.questionAwaiting?.clear();
     this.questionErrors?.clear();
     this.questionDrafts?.clear();
+    this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
     this.questionSurfaceCache?.clear();
     this.foldedEntriesCache = null;
+    this.activeStop = null;
+    this.stopNotice = null;
     this.stopTranscriptWatch();
     this.parser.reset();
   }
 
-  reconcileQuestionState(target, nowMs = Date.now()) {
+  reconcileQuestionState(target, nowMs = Date.now(), { pollCompleted = false } = {}) {
     if (!this.chatMode) return false;
     let changed = false;
-    const latest = newestUnansweredToolCall(this.parser.turns);
-    const activeKey = latest && latest.question && latest.question.state === "pending" ? latest.itemKey : null;
+    const activeDisplay = pendingQuestionsInActiveTurn(this.parser.turns);
+    const activeKeys = new Set(activeDisplay.map((q) => q.itemKey));
     const blockedQuestion = target?.kind === "ready"
       && target.status === "blocked"
       && target.reportedState === "blocked"
       && target.report?.kind === "question";
 
     for (const [itemKey, entry] of [...this.questionAwaiting.entries()]) {
-      if (itemKey !== activeKey) {
+      if (!activeKeys.has(itemKey)) {
         this.questionAwaiting.delete(itemKey);
         this.questionErrors.delete(itemKey);
-        this.questionDrafts.delete(itemKey);
+        if (this.questionDrafts.delete(itemKey)) {
+          this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
+        }
         changed = true;
       } else if (nowMs - entry.at >= QUESTION_AWAIT_TIMEOUT_MS) {
         this.questionAwaiting.delete(itemKey);
-        if (blockedQuestion) {
+        if (entry.picked) {
+          const activeItem = activeDisplay.find((q) => q.itemKey === itemKey)?.item ?? null;
+          const lock = activeItem ? this.sentPickedLockFor(activeItem, { target }) : null;
+          if (lock && !lock.timedOut) {
+            lock.timedOut = true;
+            lock.error = PICKED_SENT_TIMEOUT_LINE;
+            try { this.saveChatModeState(lock.address); } catch { /* ignore */ }
+          }
+        } else if (blockedQuestion) {
           if (entry.multiStep) {
             setStoppedQuestionCard(
               this.stoppedCardKey(itemKey),
@@ -1001,25 +1366,36 @@ export default class ChatPane extends View {
       }
     }
     for (const itemKey of [...this.questionErrors.keys()]) {
-      if (itemKey !== activeKey) {
+      if (!activeKeys.has(itemKey)) {
         this.questionErrors.delete(itemKey);
         changed = true;
       }
     }
     for (const itemKey of [...this.questionDrafts.keys()]) {
-      if (itemKey !== activeKey) {
+      if (!activeKeys.has(itemKey)) {
         this.questionDrafts.delete(itemKey);
+        this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
         changed = true;
       }
     }
     if (this.activeInstanceKey) {
       const prefix = `${this.activeInstanceKey}|`;
-      const keepKey = activeKey ? `${prefix}${activeKey}` : null;
       for (const fullKey of [...stoppedQuestionCards.keys()]) {
-        if (fullKey.startsWith(prefix) && fullKey !== keepKey) {
-          stoppedQuestionCards.delete(fullKey);
-          changed = true;
+        if (fullKey.startsWith(prefix)) {
+          const itemKey = fullKey.slice(prefix.length);
+          if (!activeKeys.has(itemKey)) {
+            stoppedQuestionCards.delete(fullKey);
+            changed = true;
+          }
         }
+      }
+    }
+    const lockScope = this.sentLockScope(target);
+    if (lockScope.address && (lockScope.sessionId || lockScope.transcriptPath)) {
+      const transcriptReady = Boolean((!this.reading || pollCompleted) && this.transcriptAtEof !== false && this.transcriptPath && this.verifiedInstanceKey === this.activeInstanceKey && !this.readError);
+      if (reconcilePickedSentLocks(sentPickedQuestionCards, { ...lockScope, activeKeys, transcriptReady, nowMs, timeoutMs: QUESTION_AWAIT_TIMEOUT_MS })) {
+        changed = true;
+        try { this.saveChatModeState(lockScope.address); } catch { /* ignore */ }
       }
     }
     return changed;
@@ -1038,6 +1414,10 @@ export default class ChatPane extends View {
       this.sendErrorDetail = null;
     }
     return changed;
+  }
+
+  observeStopTurn(target, opts) {
+    return observeStopTarget(this, target, opts);
   }
 
   syncTargetState(target, nowMs = Date.now()) {
@@ -1059,12 +1439,17 @@ export default class ChatPane extends View {
 
     const nextKey = target?.instanceKey ?? null;
     if (nextKey !== this.activeInstanceKey) {
+      this.observeStopTurn(target);
       this.activeInstanceKey = nextKey;
       this.clearTranscriptState();
       this.sendError = null;
       this.sendErrorDetail = null;
       this.workingSince = target?.kind === "ready" && target.status === "working" ? nowMs : null;
       return true;
+    }
+
+    if (this.observeStopTurn(target)) {
+      changed = true;
     }
 
     if (target?.kind === "ready" && target.status === "working") {
@@ -1091,6 +1476,7 @@ export default class ChatPane extends View {
         const res = await readTranscript({ ...target, address: target.bare,
           path: this.transcriptPath, fileId: this.transcriptFileId, offset: this.transcriptOffset });
         const live = this.resolveCurrentTarget();
+        if (!this.closed && live.instanceKey !== bindKey) this.observeStopTurn(live);
         if (this.closed || bindKey !== this.activeInstanceKey || live.instanceKey !== bindKey) return;
         if (!res.ok) {
           this.readError = res.error || "Could not read transcript.";
@@ -1130,7 +1516,9 @@ export default class ChatPane extends View {
           this.expandedTools.clear();
           this.openGroups?.clear();
           this.openCalls?.clear();
+          this.closedRunningTools?.clear();
           this.openThinking?.clear();
+          this.openQuestions?.clear();
           this.openNotes?.clear();
           this.openTurns?.clear();
           this.agySessionMeta = null;
@@ -1139,6 +1527,8 @@ export default class ChatPane extends View {
           this.lastNewestTurnId = null;
           this.visibleBlocks = THREAD_BLOCK_PAGE;
           this.visibleTurns = DEFAULT_VISIBLE_TURNS;
+          this.foldVersion += 1;
+          this.resetPickedThreadState();
           this.pinnedToBottom = true;
           this.scrollUpDistance = 0;
           this.hoveredMessageId = null;
@@ -1146,8 +1536,12 @@ export default class ChatPane extends View {
           this.questionAwaiting?.clear();
           this.questionErrors?.clear();
           this.questionDrafts?.clear();
+          this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
+          this.transcriptAtEof = false;
           this.questionSurfaceCache?.clear();
           this.foldedEntriesCache = null;
+          this.activeStop = null;
+          this.stopNotice = null;
           anyUpdate = true;
         }
         if (this.verifiedInstanceKey !== bindKey || this.transcriptPath !== res.path) {
@@ -1170,6 +1564,7 @@ export default class ChatPane extends View {
           this.parser.pushLines(res.lines);
           anyUpdate = true;
         }
+        this.transcriptAtEof = res.eof === true;
         if (res.eof || !gotLines) break;
       }
       if (this.chatMode && this.transcriptPath) {
@@ -1178,7 +1573,7 @@ export default class ChatPane extends View {
           if (this.reconcilePending(liveNow, Date.now(), { pollCompleted: true })) {
             anyUpdate = true;
           }
-          if (this.reconcileQuestionState(liveNow, Date.now())) {
+          if (this.reconcileQuestionState(liveNow, Date.now(), { pollCompleted: true })) {
             anyUpdate = true;
           }
         }
@@ -1190,9 +1585,15 @@ export default class ChatPane extends View {
           const turnEntries = this.getFoldedEntries(this.parser.turns).filter((e) => e.kind === "turn");
           const latestId = turnEntries.length > 0 ? turnEntries[turnEntries.length - 1].turn.id : null;
           if (this.lastNewestTurnId !== null && latestId !== null && latestId !== this.lastNewestTurnId) {
+            if (this.isPickedChatTheme()) {
+              this.preserveTurnIfInViewport(this.lastNewestTurnId);
+            }
             this.collapsedLatest = false;
           }
-          if (latestId !== null) this.lastNewestTurnId = latestId;
+          if (latestId !== null) {
+            this.lastNewestTurnId = latestId;
+            if (this.isPickedChatTheme()) this.lastPickedLatestTurnId = latestId;
+          }
           this.syncChatModeMeta(target);
           if ((target.agent === "agy" || target.agent === "claude") && this.transcriptPath) {
             this.refreshAgyMeta(target, cx);
@@ -1252,7 +1653,9 @@ export default class ChatPane extends View {
 
   chatModeShowsPendingWorking(target, entries) {
     if (!target || target.kind !== "ready" || target.status !== "working") return false;
-    const turnEntries = entries.filter((e) => e.kind === "turn");
+    const turnEntries = entries === this.foldedEntriesCache?.entries
+      ? this.foldedEntriesCache.turnEntries
+      : entries.filter((e) => e.kind === "turn");
     if (turnEntries.length === 0) return Boolean(this.transcriptPath);
     const latest = turnEntries[turnEntries.length - 1];
     const expanded = isTurnExpanded(latest.turn.id, {
@@ -1266,6 +1669,25 @@ export default class ChatPane extends View {
 
   scrollToBottom(target = this.displayedTarget, mode = this.viewMode(), { toEnd = false } = {}) {
     if (this.chatMode) {
+      if (this.isPickedChatTheme()) {
+        this.scrollUpDistance = 0;
+        this.windowAnchor = null;
+        this.windowSize = DEFAULT_VISIBLE_ROWS;
+        if (this.preservedTurns?.size > 0) {
+          this.preservedTurns.clear();
+          this.foldVersion += 1;
+        }
+        this.pendingScrollRowKey = null;
+        this.pendingQuestionTarget = null;
+        this.pendingScrollBottom = true;
+        this.programmaticScrollUntilMs = Date.now() + 250;
+        if (this.lastPickedChildCount > 0) {
+          try {
+            this.scroll?.scroll_to_item(Math.max(0, this.lastPickedChildCount - 1));
+          } catch { /* ignore */ }
+        }
+        return;
+      }
       const entries = this.getFoldedEntries(this.parser.turns);
       const pendingCount = this.pendingQueue ? this.pendingQueue.size : 0;
       const showPendingWorking = this.chatModeShowsPendingWorking(target, entries);
@@ -1473,6 +1895,7 @@ export default class ChatPane extends View {
     this.sending = true;
     this.sendError = null;
     this.sendErrorDetail = null;
+    this.stopNotice = null;
 
     const deliver = () => deliverChecked({
       target, text: sentText,
@@ -1629,65 +2052,274 @@ export default class ChatPane extends View {
     });
   }
 
-  handleSelectQuestionOption(item, questionIndex, optionIndex, cx) {
+  stopViewState({ target = this.closed ? null : this.resolveCurrentTarget(), pickedTheme = this.isPickedChatTheme() } = {}) {
+    if (!this.closed) {
+      this.observeStopTurn(target, { pickedTheme });
+    }
+    return {
+      closed: this.closed,
+      isCheck: this.isCheck,
+      draft: Boolean(this.draft),
+      chatMode: this.chatMode,
+      pickedTheme,
+      phase: this.phase,
+      target,
+      activeInstanceKey: this.activeInstanceKey,
+      verifiedInstanceKey: this.verifiedInstanceKey,
+      transcriptPath: this.transcriptPath,
+      transcriptFileId: this.transcriptFileId,
+      transcriptGuessed: this.transcriptGuessed,
+      readError: this.readError,
+      turnSeq: this.stopTurnSeq ?? 0,
+    };
+  }
+
+  handleStop(cx, scope = null) {
+    const started = prepareStopClick({
+      lock: this,
+      scope,
+      readViewState: () => this.stopViewState(),
+      hcFn: runHc,
+      verifyFile: (t) => readTranscript({ ...t, address: t.bare, verifyOnly: true }),
+      readOffset: () => this.transcriptOffset ?? 0,
+    });
+    if (!started) return;
+    cx.notify();
+
+    cx.spawn(async (spawnCx) => {
+      const { released, published } = await started.run();
+      if (this.closed) return;
+      if (published) this.wakePoll();
+      if (released) spawnCx.notify();
+    });
+  }
+
+  focusPane() {
+    try { this.paneFocus?.focus(); } catch { /* ignore */ }
+  }
+
+  handleFocusQuestionCard(binding = null) {
+    if (this.isCheck || this.closed || !this.chatMode || !this.isPickedChatTheme()) return;
+    if (binding) {
+      const target = this.resolveCurrentTarget();
+      const boundAddress = this.binding?.mode === "terminal"
+        ? this.binding.address
+        : (target?.kind === "ready" ? target.address : null);
+      const liveList = liveDisplayPendingQuestions({
+        turns: this.parser.turns,
+        target,
+        boundAddress,
+        expectedInstanceKey: this.activeInstanceKey,
+      });
+      const sameSession = binding.instanceKey === this.activeInstanceKey
+        && target?.kind === "ready"
+        && target.instanceKey === binding.instanceKey
+        && (binding.transcriptPath ?? null) === (this.transcriptPath ?? null)
+        && (binding.transcriptFileId ?? null) === (this.transcriptFileId ?? null);
+      if (!sameSession || !liveList.some((q) => q.item === binding.item)) return;
+    }
+    this.focusPane();
+  }
+
+  handleSelectQuestionOption(item, questionIndex, optionIndex, cx, binding = null) {
     if (this.isCheck || this.closed || !this.chatMode) return;
     const cardItemKey = item?.itemKey ?? null;
     if (!cardItemKey || !item?.question) return;
-    if (this.questionSendInFlight !== null || this.questionAwaiting.has(cardItemKey) || this.stoppedErrorFor(cardItemKey)) {
+    const picked = this.isPickedChatTheme();
+    if (picked || binding !== null) {
+      const check = matchQuestionBinding(binding, this.currentQuestionBindingState(this.resolveCurrentTarget(), cardItemKey));
+      if (!check.ok) return;
+    }
+    if (
+      this.questionSendInFlight !== null
+      || this.questionAwaiting.has(cardItemKey)
+      || this.stoppedErrorFor(cardItemKey)
+      || this.sentPickedLockFor(item)
+    ) {
       return;
     }
     const prev = this.questionDrafts.get(cardItemKey) ?? null;
     const next = setDraftSinglePick(item.question, prev, questionIndex, optionIndex);
+    const draftChanged = !draftPicksEqual(prev, next);
     this.questionDrafts.set(cardItemKey, next);
+    if (draftChanged) this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
     this.questionErrors.delete(cardItemKey);
+    if (picked) this.focusPane();
     cx.notify();
   }
 
-  handleToggleQuestionOption(item, questionIndex, optionIndex, checked, cx) {
+  handleToggleQuestionOption(item, questionIndex, optionIndex, checked, cx, binding = null) {
     if (this.isCheck || this.closed || !this.chatMode) return;
     const cardItemKey = item?.itemKey ?? null;
     if (!cardItemKey || !item?.question) return;
-    if (this.questionSendInFlight !== null || this.questionAwaiting.has(cardItemKey) || this.stoppedErrorFor(cardItemKey)) {
+    const picked = this.isPickedChatTheme();
+    if (picked || binding !== null) {
+      const check = matchQuestionBinding(binding, this.currentQuestionBindingState(this.resolveCurrentTarget(), cardItemKey));
+      if (!check.ok) return;
+    }
+    if (
+      this.questionSendInFlight !== null
+      || this.questionAwaiting.has(cardItemKey)
+      || this.stoppedErrorFor(cardItemKey)
+      || this.sentPickedLockFor(item)
+    ) {
       return;
     }
     const prev = this.questionDrafts.get(cardItemKey) ?? null;
     const next = toggleDraftMultiPick(item.question, prev, questionIndex, optionIndex, checked);
+    const draftChanged = !draftPicksEqual(prev, next);
     this.questionDrafts.set(cardItemKey, next);
+    if (draftChanged) this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
     this.questionErrors.delete(cardItemKey);
+    if (picked) this.focusPane();
     cx.notify();
   }
 
   handleAnswerQuestion(item, optionIndex, cx) {
-    this.submitQuestionKeys(item, { optionIndex }, cx);
+    this.submitQuestionKeys(item, { optionIndex, picked: false, binding: null }, cx);
   }
 
-  handleSubmitQuestion(item, cx) {
+  handleSubmitQuestion(item, cx, binding = null) {
     if (this.isCheck || this.closed || !this.chatMode) return;
     const cardItemKey = item?.itemKey ?? null;
     if (!cardItemKey || !item?.question) return;
+    const picked = this.isPickedChatTheme();
+    if (picked || binding !== null) {
+      const target = this.resolveCurrentTarget();
+      const prepared = preparePickedQuestionSend({
+        binding,
+        current: this.currentQuestionBindingState(target, cardItemKey),
+        inFlight: this.questionSendInFlight !== null,
+        awaiting: this.questionAwaiting.has(cardItemKey),
+        stopped: Boolean(this.stoppedErrorFor(cardItemKey)),
+        sentLock: this.sentPickedLockFor(item),
+        keysSupported: this.isQuestionKeysSupported(target),
+      });
+      if (!prepared.ok) return;
+      if (prepared.action.kind === "single") {
+        this.submitQuestionKeys(item, { optionIndex: prepared.action.optionIndex, picked: true, binding }, cx);
+      } else {
+        this.submitQuestionKeys(item, { picks: prepared.action.picks, picked: true, binding }, cx);
+      }
+      return;
+    }
+    if (this.sentPickedLockFor(item)) return;
     const picks = this.questionDrafts.get(cardItemKey) ?? null;
-    if (!isDraftComplete(item.question, picks)) return;
-    this.submitQuestionKeys(item, { picks }, cx);
+    const action = submitQuestionAction({ item, draftPicks: picks });
+    if (!action) return;
+    if (action.kind === "single") {
+      this.submitQuestionKeys(item, { optionIndex: action.optionIndex, picked: false, binding: null }, cx);
+    } else {
+      this.submitQuestionKeys(item, { picks: action.picks, picked: false, binding: null }, cx);
+    }
   }
 
-  submitQuestionKeys(item, { optionIndex = null, picks = null }, cx) {
+  handleQuestionKeyDown(event, cx, binding = null) {
+    if (this.isCheck || this.closed || !this.chatMode || this.composerFocused || !this.isPickedChatTheme()) {
+      return;
+    }
+    const target = this.resolveCurrentTarget();
+    const check = matchQuestionBinding(binding, this.currentQuestionBindingState(target));
+    if (!check.ok) return;
+    const activeItem = binding.item;
+    const sentLock = this.sentPickedLockFor(activeItem);
+    if (sentLock) return;
+    const turns = this.parser.turns;
+    const boundAddress = this.binding?.mode === "terminal"
+      ? this.binding.address
+      : target.address;
+    const sessionVerified = Boolean(
+      this.verifiedInstanceKey === target.instanceKey
+      && this.transcriptPath
+      && this.transcriptFileId
+      && !this.transcriptGuessed
+      && !this.readError,
+    );
+    const waiting = Boolean(this.questionAwaiting.has(activeItem.itemKey));
+    const mode = classifyPickedQuestionCard({
+      item: activeItem,
+      target,
+      boundAddress,
+      expectedInstanceKey: this.activeInstanceKey,
+      turns,
+      sessionVerified,
+      keysSupported: this.isQuestionKeysSupported(target),
+      stopped: Boolean(this.stoppedErrorFor(activeItem.itemKey)),
+      sentLocked: Boolean(sentLock),
+      waiting,
+    });
+    const sending = Boolean(this.questionSendInFlight && this.questionSendInFlight.itemKey === activeItem.itemKey);
+    const action = classifyQuestionKey(event, {
+      composerFocused: this.composerFocused,
+      item: activeItem,
+      mode,
+      sending,
+      waiting,
+    });
+    if (!action) return;
+    cx?.stop_propagation?.();
+    if (action.kind === "toggle") {
+      const prev = this.questionDrafts.get(activeItem.itemKey) ?? null;
+      const curList = Array.isArray(prev?.[action.questionIndex]) ? prev[action.questionIndex] : [];
+      const checked = !curList.includes(action.optionIndex);
+      this.handleToggleQuestionOption(activeItem, action.questionIndex, action.optionIndex, checked, cx, binding);
+    } else if (action.kind === "select") {
+      this.handleSelectQuestionOption(activeItem, action.questionIndex, action.optionIndex, cx, binding);
+    }
+  }
+
+  submitQuestionKeys(item, { optionIndex = null, picks = null, picked = false, binding = null }, cx) {
     if (this.isCheck || this.closed || !this.chatMode) return;
     const cardItemKey = item?.itemKey ?? null;
     if (!cardItemKey) return;
-    // Ignore duplicate clicks while sending, waiting for transcript, or after a mid-sequence stop.
-    if (this.questionSendInFlight !== null || this.questionAwaiting.has(cardItemKey) || this.stoppedErrorFor(cardItemKey)) {
-      return;
+    const initialTarget = this.resolveCurrentTarget();
+    let expectedInstanceKey = this.activeInstanceKey;
+    let expectedSession = { path: this.transcriptPath, fileId: this.transcriptFileId };
+    if (picked) {
+      const prepared = preparePickedQuestionSend({
+        binding,
+        current: this.currentQuestionBindingState(initialTarget, cardItemKey),
+        inFlight: this.questionSendInFlight !== null,
+        awaiting: this.questionAwaiting.has(cardItemKey),
+        stopped: Boolean(this.stoppedErrorFor(cardItemKey)),
+        sentLock: this.sentPickedLockFor(item),
+        keysSupported: this.isQuestionKeysSupported(initialTarget),
+      });
+      if (!prepared.ok) return;
+      expectedInstanceKey = prepared.expectedInstanceKey;
+      expectedSession = prepared.expectedSession;
+    } else {
+      // Ignore duplicate clicks while sending, waiting for transcript, or after a mid-sequence stop.
+      if (
+        this.questionSendInFlight !== null
+        || this.questionAwaiting.has(cardItemKey)
+        || this.stoppedErrorFor(cardItemKey)
+        || this.sentPickedLockFor(item)
+      ) {
+        return;
+      }
+      if (!this.isQuestionKeysSupported(initialTarget)) return;
     }
 
-    const initialTarget = this.resolveCurrentTarget();
-    if (!this.isQuestionKeysSupported(initialTarget)) return;
     const boundAddress = this.binding?.mode === "terminal"
       ? this.binding.address
       : (initialTarget.kind === "ready" ? initialTarget.address : null);
-    const expectedInstanceKey = this.activeInstanceKey;
-    const expectedSession = { path: this.transcriptPath, fileId: this.transcriptFileId };
     const cardCallId = item?.id ?? null;
     const multiStep = picks !== null || !isSingleClickQuestion(item?.question);
+    const lockScope = this.sentLockScope(initialTarget, { address: boundAddress, transcriptPath: expectedSession.path });
+    const preLock = picked
+      ? makePickedSentLock({ ...lockScope, itemKey: cardItemKey, callId: cardCallId, multiStep, nonce: String(++sentLockSeq) })
+      : null;
+    let lockWritten = false;
+    const keepLock = (timedOut, at = null) => {
+      if (!lockWritten || !preLock) return false;
+      const entry = sentPickedQuestionCards.get(preLock.key) ?? preLock.entry;
+      if (at !== null) entry.at = at;
+      if (timedOut) { entry.timedOut = true; entry.error = PICKED_SENT_TIMEOUT_LINE; }
+      setSentPickedQuestionCard(preLock.key, entry, typeof terminals === "function" ? terminals() : null);
+      try { this.saveChatModeState(boundAddress); } catch { /* ignore */ }
+      return true;
+    };
 
     this.questionSendInFlight = { itemKey: cardItemKey, optionIndex, picks, startedAt: Date.now() };
     this.questionErrors.delete(cardItemKey);
@@ -1740,6 +2372,7 @@ export default class ChatPane extends View {
                   if (typeof res.offset === "number") this.transcriptOffset = res.offset;
                   const gotLines = Array.isArray(res.lines) && res.lines.length > 0;
                   if (gotLines) this.parser.pushLines(res.lines);
+                  this.transcriptAtEof = res.eof === true;
                   if (res.eof || !gotLines) break;
                 }
               } finally {
@@ -1770,7 +2403,13 @@ export default class ChatPane extends View {
           },
           sleepFn: (ms) => spawnCx.sleep(ms),
           stepDelayMs: QUESTION_STEP_DELAY_MS,
-          hcFn: runHc,
+          hcFn: (args) => {
+            if (preLock && !lockWritten && Array.isArray(args) && args[0] === "keys") {
+              lockWritten = true;
+              keepLock(false, Date.now());
+            }
+            return runHc(args);
+          },
         });
 
         // The stop and the "core does not check" facts live at module level: record them also when
@@ -1789,11 +2428,29 @@ export default class ChatPane extends View {
             outcome.error || STOPPED_MID_SEQUENCE_LINE,
           );
         }
+        const sentAt = outcome.sent ? Date.now() : 0;
+        const refusedBeforeDispatch = Boolean(
+          !outcome.sent && !outcome.stoppedMidSequence && (outcome.sentCount ?? 0) === 0
+          && PRE_DISPATCH_REFUSAL_REASONS.has(outcome.reason),
+        );
+        let keptUnknownLock = false;
+        if (lockWritten && preLock) {
+          if (outcome.sent) {
+            keepLock(false, sentAt);
+          } else if (refusedBeforeDispatch) {
+            if (sentPickedQuestionCards.get(preLock.key)?.nonce === preLock.entry.nonce) {
+              sentPickedQuestionCards.delete(preLock.key);
+              try { this.saveChatModeState(boundAddress); } catch { /* ignore */ }
+            }
+          } else {
+            keptUnknownLock = keepLock(true);
+          }
+        }
         if (this.closed) return;
         this.questionSendInFlight = null;
         if (outcome.sent) {
           this.questionErrors.delete(cardItemKey);
-          this.questionAwaiting.set(cardItemKey, { at: Date.now(), optionIndex, multiStep });
+          this.questionAwaiting.set(cardItemKey, { at: sentAt, optionIndex, multiStep, picked: Boolean(picked) });
           this.wakePoll();
           spawnCx.notify();
           // Promptly check the transcript for the recorded answer.
@@ -1811,9 +2468,9 @@ export default class ChatPane extends View {
         }
 
         const nowTarget = this.resolveCurrentTarget();
-        if (outcome.stoppedMidSequence) this.questionErrors.delete(cardItemKey);
+        if (outcome.stoppedMidSequence || keptUnknownLock) this.questionErrors.delete(cardItemKey);
         this.reconcileQuestionState(nowTarget, Date.now());
-        if (!outcome.skipped && !outcome.stoppedMidSequence && !outcome.unsupportedCore && outcome.error) {
+        if (!outcome.skipped && !outcome.stoppedMidSequence && !keptUnknownLock && !outcome.unsupportedCore && outcome.error) {
           const latest = newestUnansweredToolCall(this.parser.turns);
           if (latest && latest.itemKey === cardItemKey && latest.question?.state === "pending") {
             this.questionErrors.set(cardItemKey, outcome.error);
@@ -1821,10 +2478,15 @@ export default class ChatPane extends View {
         }
         spawnCx.notify();
       } catch (err) {
+        const locked = keepLock(true);
         if (this.closed) return;
         this.questionSendInFlight = null;
-        const msg = String(err?.message ?? err ?? "").split(/\r?\n/)[0].trim() || "Could not send answer.";
-        this.questionErrors.set(cardItemKey, msg);
+        if (locked) {
+          this.questionErrors.delete(cardItemKey);
+        } else {
+          const msg = String(err?.message ?? err ?? "").split(/\r?\n/)[0].trim() || "Could not send answer.";
+          this.questionErrors.set(cardItemKey, msg);
+        }
         spawnCx.notify();
       }
     });
@@ -1862,10 +2524,11 @@ export default class ChatPane extends View {
     if (!this.chatMode || this.isCheck || this.closed || this.gitBusy) return;
     const cwd = target?.fgCwd ?? target?.cwd ?? null;
     const machine = target?.machine ?? null;
-    const key = `${machine ?? ""}|${cwd ?? ""}`;
+    const key = gitTargetKey(target);
     if (!cwd) {
-      if (this.gitKey !== key || this.gitInfo?.isRepo) {
+      if (this.gitKey !== key || this.gitInfoKey !== key || this.gitInfo?.isRepo) {
         this.gitKey = key;
+        this.gitInfoKey = key;
         this.gitInfo = { isRepo: false };
         cx.notify();
       }
@@ -1883,7 +2546,9 @@ export default class ChatPane extends View {
         if (this.closed || this.gitKey !== key) return;
         const prev = JSON.stringify(this.gitInfo);
         const next = JSON.stringify(info);
-        if (prev !== next) {
+        const keyChanged = this.gitInfoKey !== key;
+        this.gitInfoKey = key;
+        if (prev !== next || keyChanged) {
           this.gitInfo = info;
           spawnCx.notify();
         }
@@ -1926,6 +2591,13 @@ export default class ChatPane extends View {
     cx.notify();
   }
 
+  toggleQuestion(itemKey, cx) {
+    if (this.openQuestions.has(itemKey)) this.openQuestions.delete(itemKey);
+    else this.openQuestions.add(itemKey);
+    if (this.chatMode) this.saveChatModeState();
+    cx.notify();
+  }
+
   toggleTool(itemKey, cx) {
     if (this.expandedTools.has(itemKey)) this.expandedTools.delete(itemKey);
     else this.expandedTools.add(itemKey);
@@ -1940,10 +2612,68 @@ export default class ChatPane extends View {
     cx.notify();
   }
 
-  toggleCall(itemKey, cx) {
-    if (this.openCalls.has(itemKey)) this.openCalls.delete(itemKey);
-    else this.openCalls.add(itemKey);
+  toggleCall(itemKey, cx, { runningHasOutput = false } = {}) {
+    if (runningHasOutput) {
+      if (this.closedRunningTools.has(itemKey)) this.closedRunningTools.delete(itemKey);
+      else this.closedRunningTools.add(itemKey);
+    } else if (this.openCalls.has(itemKey)) {
+      this.openCalls.delete(itemKey);
+    } else {
+      this.openCalls.add(itemKey);
+    }
     if (this.chatMode) this.saveChatModeState();
+    cx.notify();
+  }
+
+  jumpToPendingQuestion(cx, capturedTarget = null) {
+    if (this.isCheck || this.closed || !this.chatMode || !capturedTarget) return;
+    const liveTarget = this.resolveCurrentTarget();
+    const boundAddress = this.binding?.mode === "terminal"
+      ? this.binding.address
+      : (liveTarget?.kind === "ready" ? liveTarget.address : null);
+    const liveQuestions = liveDisplayPendingQuestions({
+      turns: this.parser.turns,
+      target: liveTarget,
+      boundAddress,
+      expectedInstanceKey: this.activeInstanceKey,
+    });
+    const ok = matchPillJumpTarget(capturedTarget, {
+      instanceKey: this.activeInstanceKey,
+      targetInstanceKey: liveTarget?.kind === "ready" ? (liveTarget.instanceKey ?? null) : null,
+      transcriptPath: this.transcriptPath,
+      transcriptFileId: this.transcriptFileId,
+      liveQuestions,
+    });
+    if (!ok) {
+      this.pendingQuestionTarget = null;
+      return;
+    }
+    const meta = this.getFoldedMeta(this.parser.turns);
+    const isLatest = capturedTarget.turnId === meta.latestTurnId;
+    let foldChanged = false;
+    if (isLatest) {
+      if (this.collapsedLatest) {
+        this.collapsedLatest = false;
+        foldChanged = true;
+      }
+    } else if (!this.openTurns.has(capturedTarget.turnId)) {
+      this.preservedTurns?.delete(capturedTarget.turnId);
+      this.openTurns.add(capturedTarget.turnId);
+      foldChanged = true;
+    }
+    if (foldChanged) {
+      this.foldVersion += 1;
+      if (this.chatMode) {
+        this.saveChatModeState();
+        this.syncChatModeMeta(this.displayedTarget);
+      }
+    }
+    this.pinnedToBottom = false;
+    this.pendingScrollBottom = false;
+    this.pendingScrollRowKey = null;
+    this.pendingQuestionTarget = capturedTarget;
+    this.programmaticScrollUntilMs = Date.now() + 250;
+    if (this.isPickedChatTheme()) this.focusPane();
     cx.notify();
   }
 
@@ -1954,12 +2684,32 @@ export default class ChatPane extends View {
   }
 
   toggleTurn(turnId, isLatest, cx) {
+    let opening = false;
     if (isLatest) {
       this.collapsedLatest = !this.collapsedLatest;
+      opening = !this.collapsedLatest;
     } else if (this.openTurns.has(turnId)) {
       this.openTurns.delete(turnId);
+      this.preservedTurns?.delete(turnId);
+      opening = false;
     } else {
+      this.preservedTurns?.delete(turnId);
       this.openTurns.add(turnId);
+      opening = true;
+    }
+    this.foldVersion += 1;
+    if (this.chatMode && !this.pinnedToBottom && this.isPickedChatTheme()) {
+      if (!this.windowAnchor && this.lastVisibleTopRow) {
+        this.windowAnchor = { ...this.lastVisibleTopRow };
+      }
+      if (!isLatest && this.windowAnchor && this.windowAnchor.turnId === turnId) {
+        const nextId = opening ? `older-head:${turnId}` : `folded:${turnId}`;
+        this.windowAnchor = { id: nextId, turnId, index: this.windowAnchor.index };
+        this.pendingScrollRowKey = nextId;
+        this.programmaticScrollUntilMs = Date.now() + 250;
+      } else if (isLatest && this.windowAnchor && this.windowAnchor.turnId === turnId) {
+        this.windowAnchor = { id: opening ? null : `folded:${turnId}`, turnId, index: this.windowAnchor.index };
+      }
     }
     if (this.chatMode) {
       this.saveChatModeState();
@@ -1970,11 +2720,169 @@ export default class ChatPane extends View {
 
   foldAllOlder(cx) {
     this.openTurns.clear();
+    this.preservedTurns?.clear();
+    this.foldVersion += 1;
+    if (this.chatMode && !this.pinnedToBottom && this.isPickedChatTheme() && this.windowAnchor) {
+      const tid = this.windowAnchor.turnId;
+      if (tid !== null && tid !== undefined) {
+        this.windowAnchor = { id: `folded:${tid}`, turnId: tid, index: this.windowAnchor.index };
+      }
+    }
     if (this.chatMode) {
       this.saveChatModeState();
       this.syncChatModeMeta(this.displayedTarget);
     }
     cx.notify();
+  }
+
+  rowAnchorOf(row, index, offset = 0) {
+    if (!row) return null;
+    const turnId = row.turn?.id ?? row.entry?.turn?.id ?? null;
+    return { id: row.id ?? null, turnId, index, offset };
+  }
+
+  preserveTurnIfInViewport(turnId) {
+    if (
+      !this.pinnedToBottom
+      && !this.collapsedLatest
+      && turnId !== null
+      && turnId !== undefined
+      && isTurnInViewport(turnId, {
+        anchor: this.windowAnchor,
+        visibleRows: this.lastVisibleRows,
+        contentBounds: this.pickedContentBounds,
+        viewportBounds: this.pickedViewportBounds,
+      })
+      && !this.openTurns.has(turnId)
+      && !this.preservedTurns?.has(turnId)
+    ) {
+      this.preservedTurns.add(turnId);
+      this.foldVersion += 1;
+      return true;
+    }
+    return false;
+  }
+
+  setPickedPinned(pinned, cx) {
+    const next = Boolean(pinned);
+    if (next === this.pinnedToBottom) return;
+    this.pinnedToBottom = next;
+    if (next) {
+      this.scrollUpDistance = 0;
+      this.windowAnchor = null;
+      this.windowSize = DEFAULT_VISIBLE_ROWS;
+      if (this.preservedTurns?.size > 0) {
+        this.preservedTurns.clear();
+        this.foldVersion += 1;
+      }
+    } else {
+      if (!this.windowAnchor) {
+        this.windowAnchor = pickViewportAnchor(
+          this.lastVisibleRows,
+          this.lastWindowRange.start,
+          this.pickedContentBounds,
+          this.pickedViewportBounds,
+          { fallbackBottom: true },
+        ) ?? (this.lastVisibleTopRow ? { ...this.lastVisibleTopRow } : null);
+      }
+      this.pendingScrollBottom = false;
+    }
+    cx?.notify();
+  }
+
+  recordPickedContentBounds(bounds) {
+    if (bounds && typeof bounds.y === "number" && typeof bounds.height === "number") {
+      this.pickedContentBounds = bounds;
+    }
+  }
+
+  recordPickedViewportBounds(bounds) {
+    if (bounds && typeof bounds.y === "number" && typeof bounds.height === "number") {
+      this.pickedViewportBounds = bounds;
+    }
+  }
+
+  computePickedDistFromBottom(contentBounds, viewportBounds) {
+    if (!contentBounds || !viewportBounds) return null;
+    const maxScroll = Math.max(0, contentBounds.height - viewportBounds.height);
+    if (maxScroll <= 1) return { distFromBottom: 0, maxScroll: 0 };
+    const contentBottom = contentBounds.y + contentBounds.height;
+    const viewportBottom = viewportBounds.y + viewportBounds.height;
+    const distFromBottom = Math.max(0, Math.min(maxScroll, contentBottom - viewportBottom));
+    return { distFromBottom, maxScroll };
+  }
+
+  handlePickedWheel(event, cx) {
+    const dy = event?.delta?.y ?? 0;
+    if (dy === 0) return;
+    const canRepin = this.lastWindowRange.hiddenAfter === 0;
+    const geom = this.computePickedDistFromBottom(this.pickedContentBounds, this.pickedViewportBounds);
+    if (geom) {
+      if (geom.maxScroll <= 1) {
+        if (canRepin) this.setPickedPinned(true, cx);
+        return;
+      }
+      const projected = Math.max(0, Math.min(geom.maxScroll, geom.distFromBottom + dy));
+      if (projected > 16) {
+        const projectedScrollTop = Math.max(0, geom.maxScroll - projected);
+        const vpAnchor = pickViewportAnchor(
+          this.lastVisibleRows,
+          this.lastWindowRange.start,
+          this.pickedContentBounds,
+          this.pickedViewportBounds,
+          { scrollTop: projectedScrollTop },
+        );
+        if (vpAnchor) this.windowAnchor = vpAnchor;
+        this.setPickedPinned(false, cx);
+      } else if (canRepin) {
+        this.setPickedPinned(true, cx);
+      }
+      return;
+    }
+    if (dy > 0) {
+      this.setPickedPinned(false, cx);
+    } else if (dy < 0 && canRepin) {
+      this.setPickedPinned(true, cx);
+    }
+  }
+
+  syncPickedFollowFromBounds(cx, { force = false } = {}) {
+    const cb = this.pickedContentBounds;
+    const vb = this.pickedViewportBounds;
+    if (!cb || !vb) return;
+    if (!force && Date.now() < this.programmaticScrollUntilMs) {
+      this.lastObservedContentY = cb.y;
+      this.lastObservedContentH = cb.height;
+      return;
+    }
+    const moved = this.lastObservedContentY === null
+      || Math.abs(cb.y - this.lastObservedContentY) >= 1
+      || (this.lastObservedContentH !== null && Math.abs(cb.height - this.lastObservedContentH) >= 1);
+    this.lastObservedContentY = cb.y;
+    this.lastObservedContentH = cb.height;
+    if (!moved && !force) return;
+    const geom = this.computePickedDistFromBottom(cb, vb);
+    if (!geom) return;
+    const canRepin = this.lastWindowRange.hiddenAfter === 0;
+    if (geom.maxScroll <= 1) {
+      if (canRepin) this.setPickedPinned(true, cx);
+    } else if (geom.distFromBottom > 16) {
+      const vpAnchor = pickViewportAnchor(
+        this.lastVisibleRows,
+        this.lastWindowRange.start,
+        cb,
+        vb,
+      );
+      if (vpAnchor) this.windowAnchor = vpAnchor;
+      this.setPickedPinned(false, cx);
+    } else if (canRepin) {
+      this.setPickedPinned(true, cx);
+    }
+  }
+
+  handlePickedViewportMouseUp(event, cx) {
+    this.recordPickedViewportBounds(event?.bounds);
+    this.syncPickedFollowFromBounds(cx, { force: true });
   }
 
   copyCode(id, text, cx) {
@@ -2033,6 +2941,7 @@ export default class ChatPane extends View {
   }
 
   renderViewSwitch(t, m, viewMode) {
+    const c = chatTokens(t);
     const options = [
       { id: CHAT_VIEW_BOXES, label: "Boxes", tip: "Boxes view: grouped tool chips, folded notes, framed tables and 760 px column (all chat panes)" },
       { id: CHAT_VIEW_CLASSIC, label: "Classic", tip: "Classic view: full-width blocks for each tool call (all chat panes)" },
@@ -2048,41 +2957,59 @@ export default class ChatPane extends View {
         .child(opt.label);
       if (m.hairline) {
         return chip.px(7).text_size(m.metaSize)
-          .when(i > 0, (el) => el.border_l(1).border_color(t.border))
-          .when(active, (el) => el.bg(t.raised ?? t.surface).font_medium().text_color(t.foreground))
-          .when(!active, (el) => el.text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover ?? t.raised).text_color(t.foreground)));
+          .when(i > 0, (el) => el.border_l(1).border_color(c.hasChat ? c.bandLine : t.border))
+          .when(active, (el) => el.bg(c.hasChat ? c.bandOn : (t.raised ?? t.surface)).font_medium().text_color(c.hasChat ? c.strong : t.foreground))
+          .when(!active, (el) => el.text_color(c.hasChat ? c.bandMuted : t.muted).cursor_pointer()
+            .hover((s) => s.bg(c.hasChat ? c.bandSoft : (t.hover ?? t.raised)).text_color(c.hasChat ? c.bandForeground : t.foreground)));
       }
       return chip.px(8).rounded_full().text_size(11).font_semibold()
-        .when(active, (el) => el.bg(t.raised ?? t.surface).text_color(t.foreground))
-        .when(!active, (el) => el.text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover ?? t.raised).text_color(t.foreground)));
+        .when(active, (el) => el.bg(c.hasChat ? c.bandOn : (t.raised ?? t.surface)).text_color(c.hasChat ? c.strong : t.foreground))
+        .when(!active, (el) => el.text_color(c.hasChat ? c.bandMuted : t.muted).cursor_pointer()
+          .hover((s) => s.bg(c.hasChat ? c.bandSoft : (t.hover ?? t.raised)).text_color(c.hasChat ? c.bandForeground : t.foreground)));
     });
     if (m.hairline) {
       return h_flex().id("chat-view-switch").h(m.controlHeight).flex_none().items_center().overflow_hidden()
-        .rounded(m.controlRadius).border_1().border_color(t.border).bg(t.canvas ?? t.background)
+        .rounded(m.controlRadius).border_1().border_color(c.hasChat ? c.bandLine : t.border).bg(c.hasChat ? c.bandSoft : (t.canvas ?? t.background))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .children(items);
     }
     return h_flex().id("chat-view-switch").h(24).flex_none().items_center().gap(1).p(2)
-      .rounded_full().border_1().border_color(t.border).bg(t.canvas ?? t.background)
+      .rounded_full().border_1().border_color(c.hasChat ? c.bandLine : t.border).bg(c.hasChat ? c.bandSoft : (t.canvas ?? t.background))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .children(items);
   }
 
-  renderTerminalButton(t, id, address, { emphasis = false } = {}) {
+  renderTerminalButton(t, id, address, { emphasis = false, inBand = false } = {}) {
+    const c = chatTokens(t);
+    const borderColor = c.hasChat
+      ? (emphasis ? c.liveLine : (inBand ? c.bandLine : c.borderStrong))
+      : (emphasis ? t.blocked : t.border);
+    const bgColor = c.hasChat
+      ? (emphasis ? c.live : (inBand ? c.bandSoft : c.surface))
+      : (emphasis ? t.background : (t.surface ?? t.raised));
+    const fgColor = c.hasChat
+      ? (emphasis ? c.liveInk : (inBand ? c.bandForeground : c.accentForeground))
+      : t.foreground;
+    const hoverBg = emphasis ? c.liveHover : (inBand ? c.bandOn : c.accent);
+    const hoverFg = emphasis ? c.liveInk : (inBand ? c.strong : c.accentForeground);
     return h_flex().id(id).flex_none().h(24).px(11).items_center().justify_center()
       .rounded_full().border_1()
-      .border_color(emphasis ? t.blocked : t.border)
-      .bg(emphasis ? t.background : (t.surface ?? t.raised))
-      .text_size(11.5).font_semibold().text_color(t.foreground)
-      .cursor_pointer().hover((s) => s.bg(t.hover ?? t.raised))
+      .border_color(borderColor)
+      .bg(bgColor)
+      .text_size(11.5).font_semibold().text_color(fgColor)
+      .cursor_pointer().hover(c.hasChat
+        ? (s) => s.bg(hoverBg).text_color(hoverFg)
+        : (s) => s.bg(t.hover ?? t.raised))
       .tooltip("Show the bound terminal")
       .on_click(() => this.openTerminal(address))
       .child("Terminal");
   }
 
   renderHeader(t, target, turns, nowMs, { statusOverride = null, m = chatLook(), viewMode = this.viewMode() } = {}) {
+    const c = chatTokens(t);
     const status = statusOverride ?? STATUS_LABEL[target.status] ?? target.status ?? "idle";
     const chipColor = statusColor(t, status);
+    const bandChip = c.hasChat ? bandStatusChip(c, status) : null;
     const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
     let elapsedText = "";
     if (status === "working") {
@@ -2104,15 +3031,17 @@ export default class ChatPane extends View {
       : (statusOverride === "starting" ? (target.address ?? null) : null);
 
     return h_flex().id("chat-header").h(44).flex_none().px(16).gap(10).items_center()
-      .border_b(1).border_color(t.border).bg(t.chrome ?? t.surface ?? t.background)
+      .border_b(1).border_color(c.hasChat ? c.bandLine : t.border)
+      .bg(c.hasChat ? c.band : (t.chrome ?? t.surface ?? t.background))
       .child(
         h_flex().flex_1().min_w(0).gap(8).items_center()
-          .child(renderAgentIcon(t, target.program, 16, chipColor))
-          .child(div().flex_none().text_size(13.5).font_semibold().text_color(t.foreground).child(title))
+          .child(renderAgentIcon(t, target.program, 16, c.hasChat ? bandChip.dot : chipColor, c.hasChat ? c.bandForeground : null))
+          .child(div().flex_none().text_size(13.5).font_semibold().text_color(c.hasChat ? c.bandForeground : t.foreground).child(title))
           .when(Boolean(subtitle), (el) => el.child(
             div().min_w(0).max_w(260).px(9).py(2).rounded_full()
-              .border_1().border_color(t.border).bg(t.surface ?? t.raised)
-              .truncate().text_size(11.5).text_color(t.muted).child(subtitle),
+              .border_1().border_color(c.hasChat ? c.bandLine : t.border)
+              .bg(c.hasChat ? c.bandSoft : (t.surface ?? t.raised))
+              .truncate().text_size(11.5).text_color(c.hasChat ? c.bandMuted : t.muted).child(subtitle),
           )),
       )
       .child(
@@ -2120,20 +3049,21 @@ export default class ChatPane extends View {
           .child(this.renderViewSwitch(t, m, viewMode))
           .child(
             h_flex().flex_none().h(24).px(10).gap(6).items_center().rounded_full()
-              .bg(t.raised ?? t.surface).border_1().border_color(t.border)
+              .bg(c.hasChat ? bandChip.bg : (t.raised ?? t.surface))
+              .border_1().border_color(c.hasChat ? bandChip.border : t.border)
               .when(status === "working" || status === "starting", (el) => el.child(
-                svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(chipColor).spin(900),
+                svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(c.hasChat ? bandChip.fg : chipColor).spin(900),
               ))
               .when(status === "blocked" || status === "done", (el) => el.child(
-                div().w(6).h(6).flex_none().rounded_full().bg(chipColor),
+                div().w(6).h(6).flex_none().rounded_full().bg(c.hasChat ? bandChip.dot : chipColor),
               ))
-              .child(div().text_size(11.5).font_semibold().text_color(chipColor).child(status)),
+              .child(div().text_size(11.5).font_semibold().text_color(c.hasChat ? bandChip.fg : chipColor).child(status)),
           )
           .when(Boolean(elapsedText), (el) => el.child(
-            div().flex_none().text_size(12).text_color(t.muted).child(elapsedText),
+            div().flex_none().text_size(12).text_color(c.hasChat ? c.bandMuted : t.muted).child(elapsedText),
           ))
           .when(Boolean(target.address), (el) => el.child(
-            this.renderTerminalButton(t, "chat-header-terminal", target.address),
+            this.renderTerminalButton(t, "chat-header-terminal", target.address, { inBand: true }),
           )),
       );
   }
@@ -2193,29 +3123,33 @@ export default class ChatPane extends View {
   }
 
   renderEmptyCard(t, target, { title, detail, isError = false, starting = false, actions = null }) {
+    const c = chatTokens(t);
+    const errColor = c.hasChat ? c.destructive : t.blocked;
     return v_flex().id("chat-thread-empty").flex_1().min_h(0).w_full().overflow_y_scrollbar()
       .items_center().justify_center().px(24).py(12)
       .child(
         v_flex().flex_none().w_full().max_w(380).items_center().gap(10).p(20)
-          .rounded(16).border_1().border_color(t.border).bg(t.surface ?? t.raised)
+          .rounded(16).border_1().border_color(c.hasChat ? c.borderStrong : t.border)
+          .bg(c.hasChat ? c.surface : (t.surface ?? t.raised))
           .child(
             h_flex().w(36).h(36).items_center().justify_center().rounded_full()
-              .border_1().border_color(t.border).bg(t.raised ?? t.background)
+              .border_1().border_color(c.hasChat ? c.border : t.border)
+              .bg(c.hasChat ? c.secondary : (t.raised ?? t.background))
               .child(
                 starting
-                  ? svg("mods/workspace-chrome/spinner.svg").size(16).flex_none().text_color(t.working ?? t.accent).spin(900)
-                  : renderAgentIcon(t, target.program, 18, isError ? t.blocked : (t.accent ?? t.foreground)),
+                  ? svg("mods/workspace-chrome/spinner.svg").size(16).flex_none().text_color(c.hasChat ? c.liveLine : (t.working ?? t.accent)).spin(900)
+                  : renderAgentIcon(t, target.program, 18, isError ? errColor : (c.hasChat ? c.select : (t.accent ?? t.foreground)), c.hasChat ? c.strong : null),
               ),
           )
           .child(
             div().text_size(14).font_semibold().text_center()
-              .text_color(isError ? t.blocked : t.foreground)
+              .text_color(isError ? errColor : (c.hasChat ? c.strong : t.foreground))
               .child(title),
           )
           .child(
             div().w_full().min_w(0).whitespace_normal().text_center()
               .text_size(12.5).line_height("18px")
-              .text_color(isError ? t.blocked : t.muted)
+              .text_color(isError ? errColor : (c.hasChat ? c.mutedForeground : t.muted))
               .child(detail),
           )
           .when(Boolean(actions), (el) => el.child(actions)),
@@ -2224,6 +3158,7 @@ export default class ChatPane extends View {
 
   // A draft from the menu: no terminal yet. The first Send starts the agent with the message.
   renderDraft(t, nowMs) {
+    const c = chatTokens(t);
     const agentName = this.propAgentName ?? "the agent";
     const state = this.draft.state;
     const claim = this.draft.claimedElsewhere ? this.draft.claim : null;
@@ -2254,7 +3189,7 @@ export default class ChatPane extends View {
                 : { title: `New ${agentName} chat`, detail: `Write your first message below. Send starts ${agentName} with it in this space.` };
     const status = claim ? "started" : state === "draft" ? "new" : state === "launching" ? "starting" : this.draft.error ? "stopped" : "started";
     return v_flex().id("chat-pane").size_full().min_h(0).overflow_hidden()
-      .bg(t.background).text_color(t.foreground).text_size(13.5)
+      .bg(c.hasChat ? c.background : t.background).text_color(c.hasChat ? c.foreground : t.foreground).text_size(13.5)
       .child(this.renderHeader(t, shown, [], nowMs, { statusOverride: status }))
       .child(this.renderEmptyCard(t, shown, card))
       .child(this.renderComposer(t, shown, null, false, nowMs));
@@ -2262,6 +3197,7 @@ export default class ChatPane extends View {
 
   // A menu chat before the reader verified its session (startup.js decides the phase).
   renderStartup(t, target, phase, nowMs) {
+    const c = chatTokens(t);
     const agentName = target.agentName ?? this.propAgentName ?? "The agent";
     const shown = { ...target, agentName };
     const text = startupText(phase, { agentName, folder: target.fgCwd ?? target.cwd ?? null });
@@ -2269,13 +3205,14 @@ export default class ChatPane extends View {
     // A start that could not be verified shows the live status of the terminal.
     const status = phase === "starting" ? "starting" : phase === "failed" ? "stopped" : phase === "unverified" ? null : "blocked";
     return v_flex().id("chat-pane").size_full().min_h(0).overflow_hidden()
-      .bg(t.background).text_color(t.foreground).text_size(13.5)
+      .bg(c.hasChat ? c.background : t.background).text_color(c.hasChat ? c.foreground : t.foreground).text_size(13.5)
       .child(this.renderHeader(t, shown, [], nowMs, { statusOverride: status }))
       .child(this.renderEmptyCard(t, shown, { ...text, starting: phase === "starting", isError: phase === "failed", actions }))
       .when(target.kind === "ready", (el) => el.child(this.renderComposer(t, shown, null, false, nowMs)));
   }
 
   renderThread(t, mono, m, target, turns, isCurrentTarget, nowMs) {
+    const c = chatTokens(t);
     const isWorking = target.kind === "ready" && target.status === "working";
     const allowEmptyPending = turns.length === 0 && this.hasPendingWorkingBlock(target, turns);
     if (turns.length === 0 && !allowEmptyPending) {
@@ -2295,9 +3232,10 @@ export default class ChatPane extends View {
         h_flex().id("chat-show-earlier-row").w_full().min_w(0).justify_center().py(4)
           .child(
             h_flex().id("chat-show-earlier").h(m.hairline ? 24 : 28).px(14).items_center().justify_center()
-              .rounded(m.controlRadius).border_1().border_color(t.border).bg(t.surface ?? t.raised)
-              .text_size(m.metaSize).text_color(t.muted).cursor_pointer()
-              .hover((s) => s.bg(t.hover ?? t.raised).text_color(t.foreground))
+              .rounded(m.controlRadius).border_1().border_color(c.hasChat ? c.borderStrong : t.border)
+              .bg(c.hasChat ? c.surface : (t.surface ?? t.raised))
+              .text_size(m.metaSize).text_color(c.hasChat ? c.accentForeground : t.muted).cursor_pointer()
+              .hover((s) => s.bg(c.hasChat ? c.accent : (t.hover ?? t.raised)).text_color(c.hasChat ? c.strong : t.foreground))
               .on_click((_e, cx) => {
                 this.visibleBlocks += THREAD_BLOCK_PAGE;
                 cx.notify();
@@ -2348,6 +3286,7 @@ export default class ChatPane extends View {
   }
 
   renderBoxesThread(t, mono, m, target, turns, isCurrentTarget, nowMs) {
+    const c = chatTokens(t);
     const isWorking = target.kind === "ready" && target.status === "working";
     const allowEmptyPending = turns.length === 0 && this.hasPendingWorkingBlock(target, turns);
     if (turns.length === 0 && !allowEmptyPending) {
@@ -2370,9 +3309,10 @@ export default class ChatPane extends View {
         h_flex().id("chat-show-earlier-row").w_full().min_w(0).justify_center().py(4)
           .child(
             h_flex().id("chat-show-earlier").h(m.hairline ? 24 : 28).px(14).items_center().justify_center()
-              .rounded(m.controlRadius).border_1().border_color(t.border).bg(t.surface ?? t.raised)
-              .text_size(m.metaSize).text_color(t.muted).cursor_pointer()
-              .hover((s) => s.bg(t.hover ?? t.raised).text_color(t.foreground))
+              .rounded(m.controlRadius).border_1().border_color(c.hasChat ? c.borderStrong : t.border)
+              .bg(c.hasChat ? c.surface : (t.surface ?? t.raised))
+              .text_size(m.metaSize).text_color(c.hasChat ? c.accentForeground : t.muted).cursor_pointer()
+              .hover((s) => s.bg(c.hasChat ? c.accent : (t.hover ?? t.raised)).text_color(c.hasChat ? c.strong : t.foreground))
               .on_click((_e, cx) => {
                 this.visibleBlocks += THREAD_BLOCK_PAGE;
                 cx.notify();
@@ -2433,15 +3373,18 @@ export default class ChatPane extends View {
   }
 
   renderComposer(t, target, model, isCurrentTarget, nowMs) {
+    const c = chatTokens(t);
     if (this.claudeRecordMissing(target)) {
       const card = noClaudeRecord(this.binding?.mode === "pane");
       return h_flex().id("chat-composer-wrap").flex_none().w_full().justify_center().px(18).pb(14).pt(8)
         .child(
           v_flex().id("chat-no-record").w_full().max_w(COLUMN_MAX_W).min_w(0).px(14).py(12).gap(4)
-            .rounded(16).border_1().border_color(t.border).bg(t.surface ?? t.raised)
-            .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(card.title))
+            .rounded(16).border_1().border_color(c.hasChat ? c.borderStrong : t.border)
+            .bg(c.hasChat ? c.surface : (t.surface ?? t.raised))
+            .child(div().text_size(12.5).font_semibold().text_color(c.hasChat ? c.strong : t.foreground).child(card.title))
             .child(
-              div().w_full().min_w(0).whitespace_normal().text_size(12).line_height("17px").text_color(t.muted)
+              div().w_full().min_w(0).whitespace_normal().text_size(12).line_height("17px")
+                .text_color(c.hasChat ? c.mutedForeground : t.muted)
                 .child(card.detail),
             ),
         );
@@ -2461,10 +3404,11 @@ export default class ChatPane extends View {
         v_flex().w_full().max_w(COLUMN_MAX_W).min_w(0).gap(7)
           .when(target.status === "blocked", (el) => el.child(
             h_flex().id("chat-blocked-notice").w_full().min_w(0).px(12).py(8).gap(10).items_center()
-              .rounded(12).border_1().border_color(t.blocked).bg(t.raised ?? t.surface)
-              .child(div().w(7).h(7).flex_none().rounded_full().bg(t.blocked))
+              .rounded(12).border_1().border_color(c.hasChat ? c.liveLine : t.blocked)
+              .bg(c.hasChat ? c.warnSoft : (t.raised ?? t.surface))
+              .child(div().w(7).h(7).flex_none().rounded_full().bg(c.hasChat ? c.live : t.blocked))
               .child(
-                div().flex_1().min_w(0).whitespace_normal().text_size(12.5).text_color(t.blocked)
+                div().flex_1().min_w(0).whitespace_normal().text_size(12.5).text_color(c.hasChat ? c.warnInk : t.blocked)
                   .child("The agent asks a question in its terminal."),
               )
               .when(Boolean(target.address), (el2) => el2.child(
@@ -2472,22 +3416,23 @@ export default class ChatPane extends View {
               )),
           ))
           .when(Boolean(disabledReason), (el) => el.child(
-            div().id("chat-send-disabled").px(4).text_size(12).text_color(t.muted).truncate().child(disabledReason),
+            div().id("chat-send-disabled").px(4).text_size(12).text_color(c.hasChat ? c.mutedForeground : t.muted).truncate().child(disabledReason),
           ))
           .when(Boolean(this.sendError), (el) => el.child(
             v_flex().id("chat-send-error").px(4).gap(2)
-              .child(div().text_size(12).text_color(t.blocked).truncate().child(this.sendError))
+              .child(div().text_size(12).text_color(c.hasChat ? c.destructive : t.blocked).truncate().child(this.sendError))
               .when(Boolean(this.sendErrorDetail) && this.sendErrorDetail !== this.sendError, (el2) => el2.child(
-                div().id("chat-send-error-detail").text_size(11.5).text_color(t.dim).truncate().child(this.sendErrorDetail),
+                div().id("chat-send-error-detail").text_size(11.5).text_color(c.hasChat ? c.faint : t.dim).truncate().child(this.sendErrorDetail),
               )),
           ))
           .child(
             h_flex().id("chat-composer-box").w_full().min_w(0).px(14).py(10).gap(10).items_end()
-              .rounded(16).border_1().border_color(t.input ?? t.border).bg(t.surface ?? t.background)
+              .rounded(16).border_1().border_color(c.hasChat ? c.input : (t.input ?? t.border))
+              .bg(c.hasChat ? c.surface : (t.surface ?? t.background))
               .child(
                 // While a draft starts its agent the text shows, but cannot change (startup.js).
                 this.draft?.state === "launching"
-                  ? div().id("chat-draft-sent").flex_1().min_w(0).whitespace_normal().text_size(13.5).text_color(t.muted)
+                  ? div().id("chat-draft-sent").flex_1().min_w(0).whitespace_normal().text_size(13.5).text_color(c.hasChat ? c.mutedForeground : t.muted)
                     .child(this.draftSentText ?? "")
                   : div().flex_1().min_w(0)
                     .key_context(COMPOSER_KEY_CONTEXT)
@@ -2507,14 +3452,17 @@ export default class ChatPane extends View {
                         onSend: (sendCx) => this.handleSend(sendCx),
                       });
                     })
-                    .child(Textarea.new(this.composer).w_full().text_size(13.5).text_color(t.foreground)),
+                    .child(Textarea.new(this.composer).w_full().text_size(13.5).text_color(c.hasChat ? c.foreground : t.foreground)),
               )
               .child(
                 h_flex().id("chat-send-btn").flex_none().h(32).px(16).items_center().justify_center()
-                  .rounded_full().bg(t.solid ?? t.accent).text_color(t.solid_foreground ?? t.accent_foreground)
+                  .rounded_full()
+                  .bg(c.hasChat ? (canSend ? c.primary : c.secondary) : (t.solid ?? t.accent))
+                  .text_color(c.hasChat ? (canSend ? c.primaryForeground : c.mutedForeground) : (t.solid_foreground ?? t.accent_foreground))
                   .text_size(12.5).font_semibold()
-                  .when(!canSend, (el) => el.opacity(0.45).tooltip(disabledReason || "Send is off"))
-                  .when(canSend, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85))
+                  .when(!canSend, (el) => el.when(!c.hasChat, (x) => x.opacity(0.45)).tooltip(disabledReason || "Send is off"))
+                  .when(canSend, (el) => el.cursor_pointer()
+                    .hover((s) => (c.hasChat ? s.bg(c.primaryHover) : s.opacity(0.85)))
                     .tooltip(sendTip)
                     .on_click((_e, cx) => this.handleSend(cx)))
                   .child(this.sending ? "Sending…" : "Send"),
@@ -2522,13 +3470,14 @@ export default class ChatPane extends View {
           )
           .child(
             h_flex().w_full().min_w(0).px(6).gap(10).justify_between().items_center()
-              .child(div().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(meta))
-              .child(div().flex_none().text_size(11).text_color(t.dim).child(sendHint)),
+              .child(div().min_w(0).truncate().text_size(11.5).text_color(c.hasChat ? c.faint : t.dim).child(meta))
+              .child(div().flex_none().text_size(11).text_color(c.hasChat ? c.faint : t.dim).child(sendHint)),
           ),
       );
   }
 
   renderFoldedHistoryThread(t, mono, fm, target, turns, entries, pendingItems, isCurrentTarget, nowMs, colors = null, questionCtx = null) {
+    const c = chatTokens(t);
     const isWorking = target.kind === "ready" && target.status === "working";
     const reduceMotion = !this.isCheck && Boolean(settings?.()?.reduce_motion);
     const showPendingWorking = this.chatModeShowsPendingWorking(target, entries);
@@ -2550,9 +3499,10 @@ export default class ChatPane extends View {
         h_flex().id("fh-show-earlier-row").w_full().min_w(0).justify_center().pb(8)
           .child(
             h_flex().id("fh-show-earlier").h(fm.controlHeight).px(12).items_center().justify_center()
-              .rounded(fm.controlRadius).border_1().border_color(t.border).bg(t.surface ?? t.raised)
-              .text_size(fm.metaSize).text_color(t.muted).cursor_pointer()
-              .hover((s) => s.bg(t.hover ?? t.raised).text_color(t.foreground))
+              .rounded(fm.controlRadius).border_1().border_color(c.hasChat ? c.borderStrong : t.border)
+              .bg(c.hasChat ? c.surface : (t.surface ?? t.raised))
+              .text_size(fm.metaSize).text_color(c.hasChat ? c.accentForeground : t.muted).cursor_pointer()
+              .hover((s) => s.bg(c.hasChat ? c.accent : (t.hover ?? t.raised)).text_color(c.hasChat ? c.strong : t.foreground))
               .on_click((_e, cx) => {
                 this.visibleTurns += DEFAULT_VISIBLE_TURNS;
                 cx.notify();
@@ -2565,12 +3515,13 @@ export default class ChatPane extends View {
     if (openOlderCount > 0) {
       children.push(wrapBlock(
         h_flex().id("fh-history-bar").w_full().min_w(0).pb(6).items_center().justify_between()
-          .child(div().text_size(fm.labelSize).text_color(t.dim).child("Earlier turns"))
+          .child(div().text_size(fm.labelSize).text_color(c.hasChat ? c.faint : t.dim).child("Earlier turns"))
           .child(
             h_flex().id("fh-fold-older").h(22).px(8).items_center().justify_center()
-              .rounded(fm.chipRadius).border_1().border_color(t.border).bg(t.surface ?? t.chrome)
-              .text_size(fm.labelSize).text_color(t.muted).cursor_pointer()
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .rounded(fm.chipRadius).border_1().border_color(c.hasChat ? c.borderStrong : t.border)
+              .bg(c.hasChat ? c.surface : (t.surface ?? t.chrome))
+              .text_size(fm.labelSize).text_color(c.hasChat ? c.accentForeground : t.muted).cursor_pointer()
+              .hover((s) => s.bg(c.hasChat ? c.accent : t.hover).text_color(c.hasChat ? c.strong : t.foreground))
               .tooltip("Collapse opened older turns back to one line each")
               .on_click((_e, cx) => this.foldAllOlder(cx))
               .child(openOlderCount === 1 ? "Fold older turn" : `Fold ${openOlderCount} older turns`),
@@ -2690,34 +3641,326 @@ export default class ChatPane extends View {
       .children(children);
   }
 
+  renderPickedChatThread(t, mono, fm, target, turns, foldedMeta, pendingItems, isCurrentTarget, nowMs, questionCtx = null) {
+    const c = chatTokens(t);
+    const isWorking = target.kind === "ready" && target.status === "working";
+    const isBlocked = target.kind === "ready" && (target.status === "blocked" || target.reportedState === "blocked");
+    const reduceMotion = !this.isCheck && Boolean(settings?.()?.reduce_motion);
+    const entries = foldedMeta.entries;
+    const latestTurnId = foldedMeta.latestTurnId;
+    if (
+      this.lastPickedLatestTurnId !== null
+      && latestTurnId !== null
+      && latestTurnId !== this.lastPickedLatestTurnId
+    ) {
+      this.preserveTurnIfInViewport(this.lastPickedLatestTurnId);
+    }
+    if (latestTurnId !== null) this.lastPickedLatestTurnId = latestTurnId;
+    const latestExpanded = latestTurnId !== null && isTurnExpanded(latestTurnId, {
+      isLatest: true,
+      openTurns: this.openTurns,
+      collapsedLatest: this.collapsedLatest,
+    });
+    const showPendingWorking = isWorking && (foldedMeta.turnCount === 0 ? Boolean(this.transcriptPath) : !latestExpanded);
+    if (entries.length === 0 && !showPendingWorking && pendingItems.length === 0) {
+      this.lastPickedChildCount = 0;
+      this.lastPickedRowCount = 0;
+      this.lastVisibleRows = [];
+      this.lastVisibleTopRow = null;
+      this.lastVisibleBottomRow = null;
+      this.lastWindowRange = { start: 0, end: 0, hiddenBefore: 0, hiddenAfter: 0 };
+      return this.renderEmptyCard(t, target, this.emptyThreadState(target, isCurrentTarget, nowMs));
+    }
+
+    const projection = this.getPickedThreadProjection(turns, foldedMeta, pendingItems, {
+      isWorking,
+      isBlocked,
+      showPendingWorking,
+    });
+    const allRows = projection.rows;
+    const openOlderCount = projection.openOlderCount;
+
+    let targetRowId = null;
+    let revealIndex = -1;
+    if (this.pendingQuestionTarget) {
+      const sameSession = !this.pendingQuestionTarget.instanceKey
+        || (
+          this.pendingQuestionTarget.instanceKey === this.activeInstanceKey
+          && (this.pendingQuestionTarget.transcriptPath ?? null) === (this.transcriptPath ?? null)
+          && (this.pendingQuestionTarget.transcriptFileId ?? null) === (this.transcriptFileId ?? null)
+        );
+      const qIdx = sameSession ? matchPendingQuestionRowIndex(allRows, this.pendingQuestionTarget) : -1;
+      if (qIdx >= 0) {
+        revealIndex = qIdx;
+        targetRowId = allRows[qIdx].id;
+      } else {
+        this.pendingQuestionTarget = null;
+      }
+    } else if (this.pendingScrollRowKey) {
+      const rIdx = allRows.findIndex((r) => r.id === this.pendingScrollRowKey);
+      if (rIdx >= 0) {
+        revealIndex = rIdx;
+        targetRowId = this.pendingScrollRowKey;
+      } else {
+        this.pendingScrollRowKey = null;
+      }
+    }
+
+    const win = computeThreadWindow(allRows, {
+      pinnedToBottom: this.pinnedToBottom,
+      anchor: this.windowAnchor,
+      windowSize: this.windowSize,
+      maxWindow: MAX_WINDOW_ROWS,
+      revealIndex,
+    });
+    const visible = win.visible;
+    if (!this.pinnedToBottom && visible.length > 0) {
+      const targetIdx = targetRowId
+        ? visible.findIndex((r) => r && r.id === targetRowId)
+        : -1;
+      const keptIdx = targetIdx >= 0
+        ? targetIdx
+        : (this.windowAnchor?.id ? visible.findIndex((r) => r && r.id === this.windowAnchor.id) : -1);
+      if (keptIdx >= 0) {
+        this.windowAnchor = this.rowAnchorOf(visible[keptIdx], win.start + keptIdx, keptIdx);
+      } else {
+        this.windowAnchor = pickViewportAnchor(
+          visible,
+          win.start,
+          this.pickedContentBounds,
+          this.pickedViewportBounds,
+        ) ?? this.rowAnchorOf(visible[0], win.start, 0);
+      }
+    }
+
+    const colW = this.readingColWidth();
+    const agentName = target.agentName ?? this.propAgentName ?? target.name ?? "Agent";
+    const wrapBlock = (el) => div().w_full().max_w(READ_MAX_W).min_w(0).child(el);
+
+    const children = [];
+    if (win.hiddenBefore > 0) {
+      const curStart = win.start;
+      const curTopId = visible[0]?.id ?? null;
+      children.push(wrapBlock(
+        h_flex().id("fh-show-earlier-row").w_full().min_w(0).justify_center().pb(12)
+          .child(
+            h_flex().id("fh-show-earlier").h(28).px(14).items_center().justify_center()
+              .rounded_full().border_1().border_color(c.borderStrong)
+              .bg(c.surface)
+              .text_size(12).font_medium().text_color(c.accentForeground).cursor_pointer()
+              .hover((s) => s.bg(c.accent).text_color(c.strong))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                const nextStart = Math.max(0, curStart - WINDOW_PAGE_STEP);
+                this.pinnedToBottom = false;
+                this.windowSize = MAX_WINDOW_ROWS;
+                this.windowAnchor = this.rowAnchorOf(allRows[nextStart], nextStart);
+                this.pendingScrollRowKey = curTopId;
+                this.pendingQuestionTarget = null;
+                this.pendingScrollBottom = false;
+                this.programmaticScrollUntilMs = Date.now() + 250;
+                cx.notify();
+              })
+              .child(`Show earlier (${win.hiddenBefore} more)`),
+          ),
+      ));
+    }
+
+    if (openOlderCount > 0) {
+      children.push(wrapBlock(
+        h_flex().id("fh-history-bar").w_full().min_w(0).pb(8).items_center().justify_between()
+          .child(div().text_size(12).text_color(c.faint).child("Earlier turns"))
+          .child(
+            h_flex().id("fh-fold-older").h(24).px(10).items_center().justify_center()
+              .rounded_full().border_1().border_color(c.borderStrong)
+              .bg(c.surface)
+              .text_size(12).text_color(c.accentForeground).cursor_pointer()
+              .hover((s) => s.bg(c.accent).text_color(c.strong))
+              .tooltip("Collapse opened older turns back to one line each")
+              .on_click((_e, cx) => this.foldAllOlder(cx))
+              .child(openOlderCount === 1 ? "Fold older turn" : `Fold ${openOlderCount} older turns`),
+          ),
+      ));
+    }
+
+    let resolvedScrollChildIdx = null;
+    for (const row of visible) {
+      const el = renderPickedThreadRow(t, mono, fm, row, {
+        agentName,
+        colWidth: colW,
+        generation: this.parser.generation,
+        nowMs,
+        working: isWorking,
+        workingSince: this.workingSince,
+        openCalls: this.openCalls,
+        closedRunningTools: this.closedRunningTools,
+        openThinking: this.openThinking,
+        openQuestions: this.openQuestions,
+        expandedTools: this.expandedTools,
+        hoveredId: this.hoveredMessageId,
+        copiedId: this.copiedCodeId,
+        pulseOn: this.workingPulse,
+        reduceMotion,
+        questionCtx,
+        onToggleTurn: (id, latest, cx) => this.toggleTurn(id, latest, cx),
+        onToggleCall: (key, cx, opts) => this.toggleCall(key, cx, opts),
+        onToggleThinking: (key, cx) => this.toggleThinking(key, cx),
+        onToggleQuestion: (key, cx) => this.toggleQuestion(key, cx),
+        onToggleToolOutput: (key, cx) => this.toggleTool(key, cx),
+        onHoverMessage: (id, hovered, cx) => this.setHoveredMessage(id, hovered, cx),
+        onCopy: (id, text, cx) => this.copyCode(id, text, cx),
+        onOpenMenu: (items) => this.openCopyMenu(items, fm),
+      });
+      if (!el) continue;
+      if (targetRowId && row.id === targetRowId) {
+        resolvedScrollChildIdx = children.length;
+      }
+      children.push(wrapBlock(el));
+    }
+
+    if (win.hiddenAfter > 0) {
+      const curEnd = win.end;
+      const curBotId = visible[visible.length - 1]?.id ?? null;
+      children.push(wrapBlock(
+        h_flex().id("fh-show-newer-row").w_full().min_w(0).justify_center().pt(10)
+          .child(
+            h_flex().id("fh-show-newer").h(28).px(14).items_center().justify_center()
+              .rounded_full().border_1().border_color(c.borderStrong)
+              .bg(c.surface)
+              .text_size(12).font_medium().text_color(c.accentForeground).cursor_pointer()
+              .hover((s) => s.bg(c.accent).text_color(c.strong))
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                const nextEnd = Math.min(allRows.length, curEnd + WINDOW_PAGE_STEP);
+                const nextStart = Math.max(0, nextEnd - MAX_WINDOW_ROWS);
+                this.pinnedToBottom = false;
+                this.windowSize = MAX_WINDOW_ROWS;
+                this.windowAnchor = this.rowAnchorOf(allRows[nextStart], nextStart);
+                this.pendingScrollRowKey = curBotId;
+                this.pendingQuestionTarget = null;
+                this.pendingScrollBottom = false;
+                this.programmaticScrollUntilMs = Date.now() + 250;
+                cx.notify();
+              })
+              .child(`Show newer (${win.hiddenAfter} more)`),
+          ),
+      ));
+    }
+
+    children.push(div().id("fh-bottom-sentinel").flex_none().w_full().h(14));
+    this.lastPickedChildCount = children.length;
+    this.lastWindowRange = {
+      start: win.start,
+      end: win.end,
+      hiddenBefore: win.hiddenBefore,
+      hiddenAfter: win.hiddenAfter,
+    };
+    this.lastVisibleRows = visible;
+    this.lastVisibleTopRow = visible.length > 0 ? this.rowAnchorOf(visible[0], win.start, 0) : null;
+    this.lastVisibleBottomRow = visible.length > 0
+      ? this.rowAnchorOf(visible[visible.length - 1], win.end - 1, visible.length - 1)
+      : null;
+
+    if (resolvedScrollChildIdx !== null) {
+      this.pendingQuestionTarget = null;
+      this.pendingScrollRowKey = null;
+      this.pendingScrollBottom = false;
+      this.programmaticScrollUntilMs = Date.now() + 250;
+      try {
+        this.scroll?.scroll_to_item(resolvedScrollChildIdx);
+      } catch { /* ignore */ }
+    } else if (
+      this.pinnedToBottom
+      && (this.pendingScrollBottom
+        || (allRows.length !== this.lastPickedRowCount && this.lastPickedFoldVersion === this.foldVersion))
+    ) {
+      this.pendingScrollBottom = false;
+      this.programmaticScrollUntilMs = Date.now() + 250;
+      try {
+        this.scroll?.scroll_to_item(Math.max(0, children.length - 1));
+      } catch { /* ignore */ }
+    } else if (!this.pinnedToBottom) {
+      this.pendingScrollBottom = false;
+    }
+    this.lastPickedRowCount = allRows.length;
+    this.lastPickedFoldVersion = this.foldVersion;
+
+    const thread = v_flex().id("chat-thread").flex_1().min_h(0).w_full().min_w(0)
+      .px(24).pt(24).pb(14).gap(0)
+      .items_center()
+      .overflow_y_scrollbar().track_scroll(this.scroll)
+      .on_size_change((size, cx) => {
+        if (Math.abs((size?.width ?? 0) - this.paneWidth) >= 2) {
+          this.paneWidth = size.width;
+          cx.notify();
+        }
+      })
+      .on_scroll_wheel((event) => {
+        this.recordPickedContentBounds(event?.bounds);
+      })
+      .on_mouse_move((event) => {
+        this.recordPickedContentBounds(event?.bounds);
+      })
+      .on_mouse_down("left", (event) => {
+        this.recordPickedContentBounds(event?.bounds);
+      })
+      .on_mouse_up("left", (event) => {
+        this.recordPickedContentBounds(event?.bounds);
+      })
+      .children(children);
+
+    return v_flex().id("fh-picked-viewport").flex_1().min_h(0).w_full().min_w(0)
+      .on_scroll_wheel((event, cx) => {
+        this.recordPickedViewportBounds(event?.bounds);
+        this.handlePickedWheel(event, cx);
+      })
+      .on_mouse_move((event, cx) => {
+        this.recordPickedViewportBounds(event?.bounds);
+        this.syncPickedFollowFromBounds(cx);
+      })
+      .on_mouse_up("left", (event, cx) => {
+        this.handlePickedViewportMouseUp(event, cx);
+      })
+      .child(thread);
+  }
+
   renderChatModeFallbackHeader(t, fm, target, turnCount) {
+    const c = chatTokens(t);
+    const bandChip = c.hasChat ? bandStatusChip(c, target.status) : null;
     const title = target.agentName ?? this.propAgentName ?? "Chat";
     const subtitle = target.terminalLabel ?? target.address ?? target.fileName ?? null;
     return h_flex().id("fh-fallback-header").h(34).flex_none().px(14).gap(8).items_center()
-      .border_b(1).border_color(t.border).bg(fm.hairline ? t.chrome : (t.chrome ?? t.surface))
-      .child(renderAgentIcon(t, target.program, 14, statusColor(t, target.status)))
-      .child(div().flex_none().text_size(12.5).font_semibold().text_color(t.foreground).child(title))
+      .border_b(1).border_color(c.hasChat ? c.bandLine : t.border)
+      .bg(c.hasChat ? c.band : (fm.hairline ? t.chrome : (t.chrome ?? t.surface)))
+      .child(renderAgentIcon(t, target.program, 14, c.hasChat ? bandChip.dot : statusColor(t, target.status), c.hasChat ? c.bandForeground : null))
+      .child(div().flex_none().text_size(12.5).font_semibold().text_color(c.hasChat ? c.bandForeground : t.foreground).child(title))
       .when(Boolean(subtitle) && subtitle !== title, (el) => el.child(
-        div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(subtitle),
+        div().flex_1().min_w(0).truncate().text_size(11.5).text_color(c.hasChat ? c.bandMuted : t.dim).child(subtitle),
       ))
       .when(!subtitle || subtitle === title, (el) => el.child(div().flex_1().min_w(0)))
       .when(turnCount > 0, (el) => el.child(
         div().flex_none().px(6).h(18).flex().items_center().rounded(fm.badgeRadius)
-          .border_1().border_color(t.border).text_size(10.5).text_color(t.muted)
+          .border_1().border_color(c.hasChat ? c.bandLine : t.border)
+          .when(c.hasChat, (x) => x.bg(c.bandSoft))
+          .text_size(10.5).text_color(c.hasChat ? c.bandMuted : t.muted)
           .child(`${turnCount} ${turnCount === 1 ? "turn" : "turns"}`),
       ))
       .when(Boolean(target.address), (el) => el.child(
         h_flex().id("fh-header-terminal").flex_none().h(fm.controlHeight).px(9).gap(5).items_center()
-          .rounded(fm.controlRadius).border_1().border_color(t.border).bg(t.surface ?? t.raised)
-          .text_size(fm.metaSize).font_medium().text_color(t.foreground)
-          .cursor_pointer().hover((s) => s.bg(t.hover))
+          .rounded(fm.controlRadius).border_1().border_color(c.hasChat ? c.bandLine : t.border)
+          .bg(c.hasChat ? c.bandSoft : (t.surface ?? t.raised))
+          .text_size(fm.metaSize).font_medium().text_color(c.hasChat ? c.bandForeground : t.foreground)
+          .cursor_pointer().hover((s) => (c.hasChat ? s.bg(c.bandOn).text_color(c.strong) : s.bg(t.hover)))
           .on_click(() => this.openTerminal(target.address))
-          .child(svg("mods/workspace-chrome/terminal.svg").size(11.5).flex_none().text_color(t.muted))
+          .child(svg("mods/workspace-chrome/terminal.svg").size(11.5).flex_none().text_color(c.hasChat ? c.bandMuted : t.muted))
           .child("Terminal"),
       ));
   }
 
   renderChatModeFallbackState(t, target) {
+    const c = chatTokens(t);
     const fm = foldedLook();
     const hasPaneHeader = !this.isCheck && layoutUsesPaneLocal(layout());
     const { cmds } = this.isCheck ? { cmds: [] } : this.chatModeExitPlan(target.address ?? null);
@@ -2729,34 +3972,44 @@ export default class ChatPane extends View {
       : null;
 
     return v_flex().id(`chat-pane-${target.kind}`).size_full().min_h(0).overflow_hidden()
-      .bg(t.background).text_color(t.muted).text_size(fm.bodySize)
+      .bg(c.hasChat ? c.background : t.background).text_color(c.hasChat ? c.mutedForeground : t.muted).text_size(fm.bodySize)
       .when(!hasPaneHeader, (el) => el.child(this.renderChatModeFallbackHeader(t, fm, target, 0)))
       .child(
         v_flex().flex_1().min_h(0).w_full().items_center().justify_center().px(20).gap(10)
-          .child(div().text_center().text_color(t.foreground).child(target.message))
+          .child(div().text_center().text_color(c.hasChat ? c.strong : t.foreground).child(target.message))
           .when(Boolean(detail), (el) => el.child(
-            div().text_center().text_size(fm.metaSize).text_color(t.dim).child(detail),
+            div().text_center().text_size(fm.metaSize).text_color(c.hasChat ? c.faint : t.dim).child(detail),
           ))
           .when(Boolean(actionLabel), (el) => el.child(
             h_flex().id(`chat-${target.kind}-action`).flex_none().h(fm.controlHeight).px(11).gap(6).items_center()
-              .rounded(fm.controlRadius).border_1().border_color(t.border).bg(t.surface ?? t.raised)
-              .text_size(fm.metaSize).font_semibold().text_color(t.foreground)
-              .cursor_pointer().hover((s) => s.bg(t.hover ?? t.raised))
+              .rounded(fm.controlRadius).border_1().border_color(c.hasChat ? c.borderStrong : t.border)
+              .bg(c.hasChat ? c.surface : (t.surface ?? t.raised))
+              .text_size(fm.metaSize).font_semibold().text_color(c.hasChat ? c.accentForeground : t.foreground)
+              .cursor_pointer().hover((s) => s.bg(c.hasChat ? c.accent : (t.hover ?? t.raised)))
               .on_click(() => this.openTerminal(target.address ?? null))
-              .when(showsTerminal, (b) => b.child(svg("mods/workspace-chrome/terminal.svg").size(11.5).flex_none().text_color(t.muted)))
+              .when(showsTerminal, (b) => b.child(svg("mods/workspace-chrome/terminal.svg").size(11.5).flex_none().text_color(c.hasChat ? c.accentForeground : t.muted)))
               .child(actionLabel),
           )),
       );
   }
 
   renderChatMode(t, mono, target, turns, isCurrentTarget, nowMs) {
+    const c = chatTokens(t);
     const fm = foldedLook();
+    if (this.lastPickedTheme !== null && this.lastPickedTheme !== c.hasChat) {
+      if (this.lastPickedTheme && !c.hasChat && this.preservedTurns?.size > 0) {
+        for (const id of this.preservedTurns) this.openTurns.add(id);
+        this.foldVersion += 1;
+      }
+      this.resetPickedThreadState();
+    }
+    this.lastPickedTheme = c.hasChat;
     if (this.lastHairline !== null && this.lastHairline !== fm.hairline && this.pinnedToBottom) {
       this.scrollToBottom(target);
     }
     this.lastHairline = fm.hairline;
 
-    const colors = harnessColors(target?.agent, t);
+    const colors = c.hasChat ? null : harnessColors(target?.agent, t);
     const agyMeta = isCurrentTarget && (target?.agent === "agy" || target?.agent === "claude") ? this.agySessionMeta : null;
     const model = isCurrentTarget ? (this.parser.model || agyMeta?.model || null) : null;
     const modelProvider = isCurrentTarget ? this.parser.modelProvider : null;
@@ -2772,7 +4025,8 @@ export default class ChatPane extends View {
       }
       : rawUsage;
     const hasPaneHeader = !this.isCheck && layoutUsesPaneLocal(layout());
-    const entries = this.getFoldedEntries(turns);
+    const foldedMeta = this.getFoldedMeta(turns);
+    const entries = foldedMeta.entries;
     const isWorking = target.kind === "ready" && target.status === "working";
     const workingTail = isCurrentTarget && this.chatModeShowsPendingWorking(target, entries);
     if (workingTail && !this.lastWorkingTail && this.pinnedToBottom) {
@@ -2782,7 +4036,7 @@ export default class ChatPane extends View {
     const pendingItems = isCurrentTarget && this.pendingQueue
       ? this.pendingQueue.visibleItems({ working: isWorking })
       : [];
-    const turnCount = entries.filter((e) => e.kind === "turn").length;
+    const turnCount = foldedMeta.turnCount;
     const canSend = this.canSend(target);
     const mac = !this.isCheck && herdrWindow()?.platform === "macos";
     const footerW = this.footerWidth > 0 ? Math.round(this.footerWidth / this.appZoom()) : this.readingColWidth();
@@ -2800,83 +4054,167 @@ export default class ChatPane extends View {
     const boundAddress = this.binding?.mode === "terminal"
       ? this.binding.address
       : (target.kind === "ready" ? target.address : null);
-    const stoppedByKey = new Map();
-    if (this.activeInstanceKey && stoppedQuestionCards.size > 0) {
-      const prefix = `${this.activeInstanceKey}|`;
-      for (const [fullKey, entry] of stoppedQuestionCards.entries()) {
-        if (fullKey.startsWith(prefix)) {
-          stoppedByKey.set(fullKey.slice(prefix.length), entry.error);
-        }
-      }
-    }
-    const questionCtx = {
+    const questionCtx = this.buildQuestionCtx({
       target,
       boundAddress,
-      expectedInstanceKey: this.activeInstanceKey,
       turns,
       sessionVerified,
       keysSupported,
-      inFlightKey: this.questionSendInFlight?.itemKey ?? null,
-      awaitingKeys: this.questionAwaiting,
-      errorByKey: this.questionErrors,
-      draftByKey: this.questionDrafts,
-      stoppedByKey,
-      surfaceCache: this.questionSurfaceCache,
-      onAnswerQuestion: (qItem, optIdx, cx) => this.handleAnswerQuestion(qItem, optIdx, cx),
-      onSelectOption: (qItem, qi, optIdx, cx) => this.handleSelectQuestionOption(qItem, qi, optIdx, cx),
-      onToggleOption: (qItem, qi, optIdx, checked, cx) => this.handleToggleQuestionOption(qItem, qi, optIdx, checked, cx),
-      onSubmitQuestion: (qItem, cx) => this.handleSubmitQuestion(qItem, cx),
-      onTerminal: target.address ? () => this.openTerminal(target.address) : null,
-    };
-    const newestPending = isCurrentTarget ? newestUnansweredToolCall(turns) : null;
-    const newestPendingMode = newestPending?.question
-      ? classifyQuestionCard({
-        item: newestPending,
+      nowMs,
+    });
+    const liveQuestions = c.hasChat && isCurrentTarget
+      ? liveDisplayPendingQuestions({
+        turns,
         target,
         boundAddress,
         expectedInstanceKey: this.activeInstanceKey,
-        turns,
-        sessionVerified,
-        keysSupported,
-        stopped: stoppedByKey.has(newestPending.itemKey),
       })
+      : [];
+    const pendingQuestions = liveQuestions.length;
+    const pillQuestionTarget = pendingQuestions > 0
+      ? {
+        ...liveQuestions[liveQuestions.length - 1],
+        instanceKey: this.activeInstanceKey,
+        transcriptPath: this.transcriptPath,
+        transcriptFileId: this.transcriptFileId,
+      }
+      : null;
+    const newestPending = isCurrentTarget ? newestUnansweredToolCall(turns) : null;
+    const newestSent = newestPending ? questionCtx.sentByKey.get(newestPending.itemKey) : null;
+    const newestSentMatches = Boolean(newestSent && (newestSent.callId ?? null) === (newestPending?.id ?? null));
+    const newestWaiting = Boolean(
+      newestPending && (this.questionAwaiting.has(newestPending.itemKey) || (newestSentMatches && newestSent.waiting)),
+    );
+    const newestPendingMode = newestPending?.question
+      ? (c.hasChat
+        ? classifyPickedQuestionCard({
+          item: newestPending,
+          target,
+          boundAddress,
+          expectedInstanceKey: this.activeInstanceKey,
+          turns,
+          sessionVerified,
+          keysSupported,
+          stopped: questionCtx.stoppedByKey.has(newestPending.itemKey),
+          sentLocked: newestSentMatches && newestSent.locked,
+          waiting: newestWaiting,
+        })
+        : classifyQuestionCard({
+          item: newestPending,
+          target,
+          boundAddress,
+          expectedInstanceKey: this.activeInstanceKey,
+          turns,
+          sessionVerified,
+          keysSupported,
+          stopped: questionCtx.stoppedByKey.has(newestPending.itemKey),
+        }))
       : null;
     const hasLiveInteractiveQuestion = newestPendingMode === "live_interactive";
-    const hasStoppedQuestion = newestPendingMode === "live_stopped";
+    const hasStoppedQuestion = newestPendingMode === "live_stopped"
+      || (c.hasChat && liveQuestions.some((q) => questionCtx.stoppedByKey.has(q.itemKey)));
     const disabledReason = canSend
       ? null
       : this.sendDisabledReason(target, isCurrentTarget, nowMs, { hasLiveInteractiveQuestion, hasStoppedQuestion });
 
+    const renderedKeyBinding = (
+      c.hasChat
+      && hasLiveInteractiveQuestion
+      && sessionVerified
+      && newestPending
+      && !newestWaiting
+      && !(newestSentMatches && newestSent.locked)
+      && this.questionSendInFlight === null
+    )
+      ? makeQuestionBinding({
+        instanceKey: this.activeInstanceKey,
+        transcriptPath: this.transcriptPath,
+        transcriptFileId: this.transcriptFileId,
+        item: newestPending,
+      })
+      : null;
+    const trayGit = this.gitInfoKey === gitTargetKey(target) ? this.gitInfo : null;
+    const tray = c.hasChat
+      ? buildComposerTrayData({
+        target,
+        model,
+        modelProvider,
+        modelId,
+        thinkingLevel,
+        git: trayGit,
+        homeDir: target?.machine ? null : this.localHomeDir,
+      })
+      : null;
+    const stopView = this.stopViewState({ target, pickedTheme: c.hasChat });
+    const stopping = Boolean(
+      this.activeStop && stopScopeRefusal(this.activeStop.scope, stopView, { requireWorking: false }) === null,
+    );
+    const stopScope = stopping ? null : buildStopScope(stopView);
+    const showStop = stopping || Boolean(stopScope);
+    const stopNotice = c.hasChat
+      && this.stopNotice
+      && stopScopeRefusal(this.stopNotice.scope, stopView, { requireWorking: false, noticeKind: this.stopNotice.kind }) === null
+      ? this.stopNotice
+      : null;
+
     return v_flex().id("chat-pane").size_full().min_h(0).overflow_hidden()
-      .bg(t.background).text_color(t.foreground).text_size(fm.bodySize)
-      .when(!hasPaneHeader, (el) => el.child(this.renderChatModeFallbackHeader(t, fm, target, turnCount)))
+      .when(c.hasChat && Boolean(this.paneFocus), (el) => el
+        .track_focus(this.paneFocus)
+        .on_key_down((event, keyCx) => this.handleQuestionKeyDown(event, keyCx, renderedKeyBinding)))
+      .bg(c.hasChat ? c.background : t.background).text_color(c.hasChat ? c.foreground : t.foreground).text_size(fm.bodySize)
+      .when(c.hasChat, (el) => el.child(renderThreadHeader(t, mono, {
+        target,
+        model,
+        modelProvider,
+        modelId,
+        thinkingLevel,
+        git: this.gitInfo,
+        homeDir: target?.machine ? null : this.localHomeDir,
+        turns,
+        nowMs,
+        workingSince: this.workingSince,
+        sessionStartedAt: isCurrentTarget ? this.parser.sessionStartedAt : null,
+        pendingQuestions,
+        pendingQuestionTarget: pillQuestionTarget,
+        paneWidth: this.logicalPaneWidth(),
+        onJumpQuestion: pillQuestionTarget
+          ? (cx, captured = pillQuestionTarget) => this.jumpToPendingQuestion(cx, captured)
+          : null,
+        onTerminal: target.address ? () => this.openTerminal(target.address) : null,
+      })))
+      .when(!c.hasChat && !hasPaneHeader, (el) => el.child(this.renderChatModeFallbackHeader(t, fm, target, turnCount)))
       .when(target.kind === "ready" && target.agent === "pi" && !target.sessionId && isCurrentTarget && Boolean(this.transcriptPath), (el) => el.child(
         div().id("chat-pi-notice").flex_none().w_full().px(16).py(5)
-          .border_b(1).border_color(t.border).bg(t.surface ?? t.background)
-          .text_size(11.5).text_color(t.dim)
+          .border_b(1).border_color(c.hasChat ? c.border : t.border).bg(c.hasChat ? c.muted : (t.surface ?? t.background))
+          .text_size(11.5).text_color(c.hasChat ? c.mutedForeground : t.dim)
           .child(PI_BEST_MATCH_LINE),
       ))
       .when(target.kind === "ready" && target.agent === "claude" && isCurrentTarget && Boolean(this.transcriptPath) && this.transcriptGuessed, (el) => el.child(
         h_flex().id("chat-claude-readonly-notice").flex_none().w_full().min_w(0).px(16).py(5).gap(10).items_center().justify_between()
-          .border_b(1).border_color(t.border).bg(t.surface ?? t.background)
+          .border_b(1).border_color(c.hasChat ? c.border : t.border).bg(c.hasChat ? c.muted : (t.surface ?? t.background))
           .child(
-            div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted)
+            div().flex_1().min_w(0).truncate().text_size(11.5).text_color(c.hasChat ? c.mutedForeground : t.muted)
               .child(CLAUDE_READONLY_LINE),
           )
           .when(Boolean(target.address), (el2) => el2.child(
             h_flex().id("chat-claude-readonly-terminal").flex_none().h(fm.controlHeight).px(9).gap(5).items_center()
-              .rounded(fm.controlRadius).border_1().border_color(t.border).bg(t.background)
-              .text_size(fm.labelSize).font_semibold().text_color(t.foreground)
-              .cursor_pointer().hover((s) => s.bg(t.hover ?? t.raised))
+              .rounded(fm.controlRadius).border_1().border_color(c.hasChat ? c.borderStrong : t.border)
+              .bg(c.hasChat ? c.surface : t.background)
+              .text_size(fm.labelSize).font_semibold().text_color(c.hasChat ? c.accentForeground : t.foreground)
+              .cursor_pointer().hover((s) => s.bg(c.hasChat ? c.accent : (t.hover ?? t.raised)))
               .tooltip("Open the terminal to send or run /compact")
               .on_click(() => this.openTerminal(target.address))
-              .child(svg("mods/workspace-chrome/terminal.svg").size(11).flex_none().text_color(t.muted))
+              .child(svg("mods/workspace-chrome/terminal.svg").size(11).flex_none().text_color(c.hasChat ? c.accentForeground : t.muted))
               .child("Terminal"),
           )),
       ))
       .child(
         v_flex().id("fh-thread-shell").relative().flex_1().min_h(0).w_full().min_w(0)
-          .child(this.renderFoldedHistoryThread(t, mono, fm, target, turns, entries, pendingItems, isCurrentTarget, nowMs, colors, questionCtx))
+          .child(
+            c.hasChat
+              ? this.renderPickedChatThread(t, mono, fm, target, turns, foldedMeta, pendingItems, isCurrentTarget, nowMs, questionCtx)
+              : this.renderFoldedHistoryThread(t, mono, fm, target, turns, entries, pendingItems, isCurrentTarget, nowMs, colors, questionCtx),
+          )
           .when(showJump, (el) => el.child(
             h_flex().id("fh-jump-float").absolute().bottom(12).left(0).right(0).justify_center()
               .child(renderChatModeJumpToBottom(t, fm, (_e, cx) => {
@@ -2889,7 +4227,7 @@ export default class ChatPane extends View {
       )
       .when(isCurrentTarget && Boolean(this.readError) && turns.length > 0, (el) => el.child(
         div().id("chat-read-error").flex_none().w_full().px(16).py(4)
-          .text_size(12).text_color(t.blocked).truncate().child(`The thread may be old: ${this.readError}`),
+          .text_size(12).text_color(c.hasChat ? c.destructive : t.blocked).truncate().child(`The thread may be old: ${this.readError}`),
       ))
       .child(renderChatModeComposer(t, mono, fm, {
         composer: this.composer,
@@ -2903,7 +4241,14 @@ export default class ChatPane extends View {
         hasLiveInteractiveQuestion,
         hasStoppedQuestion,
         mac,
+        tray,
+        paneWidth: this.logicalPaneWidth(),
+        composerFocused: this.composerFocused,
+        showStop,
+        stopping,
+        stopNotice,
         onSend: (cx) => this.handleSend(cx),
+        onStop: stopScope ? (cx) => this.handleStop(cx, stopScope) : null,
         onTerminal: target.address ? () => this.openTerminal(target.address) : null,
       }))
       .child(renderOpsFooter(t, mono, fm, {
@@ -2956,12 +4301,14 @@ export default class ChatPane extends View {
     }
 
     this.phase = this.startupPhaseNow(target, nowMs);
+    this.observeStopTurn(target);
     if (this.phase) return this.renderStartup(t, target, this.phase, nowMs);
 
+    const c = chatTokens(t);
     if (target.kind === "unsupported") {
       if (this.chatMode) return this.renderChatModeFallbackState(t, target);
       return v_flex().id("chat-pane-unsupported").size_full().items_center().justify_center()
-        .bg(t.background).text_color(t.muted).text_size(13).px(20).gap(12)
+        .bg(c.hasChat ? c.background : t.background).text_color(c.hasChat ? c.mutedForeground : t.muted).text_size(13).px(20).gap(12)
         .child(div().text_center().child(target.message))
         .when(Boolean(target.address), (el) => el.child(
           this.renderTerminalButton(t, "chat-unsupported-terminal", target.address),
@@ -2971,7 +4318,7 @@ export default class ChatPane extends View {
     if (target.kind === "none") {
       if (this.chatMode) return this.renderChatModeFallbackState(t, target);
       return v_flex().id("chat-pane-none").size_full().items_center().justify_center()
-        .bg(t.background).text_color(t.dim).text_size(13).px(20)
+        .bg(c.hasChat ? c.background : t.background).text_color(c.hasChat ? c.faint : t.dim).text_size(13).px(20)
         .child(div().text_center().child(target.message));
     }
 
@@ -3000,19 +4347,19 @@ export default class ChatPane extends View {
     const footer = renderFooter(t, mono, m, { model, thinkingLevel, usage });
 
     return v_flex().id("chat-pane").size_full().min_h(0).overflow_hidden()
-      .bg(t.background).text_color(t.foreground).text_size(13.5)
+      .bg(c.hasChat ? c.background : t.background).text_color(c.hasChat ? c.foreground : t.foreground).text_size(13.5)
       .child(this.renderHeader(t, target, turns, nowMs, { m, viewMode }))
       .when(target.kind === "ready" && target.agent === "pi" && !target.sessionId && isCurrentTarget && Boolean(this.transcriptPath), (el) => el.child(
         div().id("chat-pi-notice").flex_none().w_full().px(16).py(5)
-          .border_b(1).border_color(t.border).bg(t.surface ?? t.background)
-          .text_size(11.5).text_color(t.dim)
+          .border_b(1).border_color(c.hasChat ? c.border : t.border).bg(c.hasChat ? c.muted : (t.surface ?? t.background))
+          .text_size(11.5).text_color(c.hasChat ? c.mutedForeground : t.dim)
           .child(PI_BEST_MATCH_LINE),
       ))
       .when(target.kind === "ready" && target.agent === "claude" && isCurrentTarget && Boolean(this.transcriptPath) && this.transcriptGuessed, (el) => el.child(
         h_flex().id("chat-claude-readonly-notice").flex_none().w_full().min_w(0).px(16).py(5).gap(10).items_center().justify_between()
-          .border_b(1).border_color(t.border).bg(t.surface ?? t.background)
+          .border_b(1).border_color(c.hasChat ? c.border : t.border).bg(c.hasChat ? c.muted : (t.surface ?? t.background))
           .child(
-            div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted)
+            div().flex_1().min_w(0).truncate().text_size(11.5).text_color(c.hasChat ? c.mutedForeground : t.muted)
               .child(CLAUDE_READONLY_LINE),
           )
           .when(Boolean(target.address), (el2) => el2.child(
@@ -3033,7 +4380,7 @@ export default class ChatPane extends View {
       ))
       .when(isCurrentTarget && Boolean(this.readError) && turns.length > 0, (el) => el.child(
         div().id("chat-read-error").flex_none().w_full().px(16).py(4)
-          .text_size(12).text_color(t.blocked).truncate().child(`The thread may be old: ${this.readError}`),
+          .text_size(12).text_color(c.hasChat ? c.destructive : t.blocked).truncate().child(`The thread may be old: ${this.readError}`),
       ))
       .when(target.kind === "ready", (el) => el.child(this.renderComposer(t, target, model, isCurrentTarget, nowMs)))
       .when(Boolean(footer), (el) => el.child(footer));

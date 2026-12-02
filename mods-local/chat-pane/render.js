@@ -12,6 +12,7 @@ import {
   formatToolDuration,
   withAlpha,
 } from "../_lib/transcript.js";
+import { chatTokens } from "./chat-theme.js";
 
 export { imagesAsLinks, isOpenableUrl, openExternalUrl };
 
@@ -103,6 +104,35 @@ function getCachedToolData(item, expanded) {
 }
 
 export function markdownStyle(t, m) {
+  const c = chatTokens(t);
+  if (c.hasChat) {
+    return {
+      foreground: hex(c.foreground),
+      muted_foreground: hex(c.mutedForeground),
+      link: hex(c.select),
+      selection: hex(c.selection),
+      code_background: hex(c.code),
+      border: hex(c.codeEdge),
+      heading_color: hex(c.strong),
+      heading_sizes: [
+        m.bodySize + 3,
+        m.bodySize + 1.5,
+        m.bodySize + 0.5,
+        m.bodySize + 0.5,
+        m.bodySize + 0.5,
+        m.bodySize + 0.5,
+      ],
+      heading_weight: 700,
+      inline_code_color: hex(c.strong),
+      inline_code_background: hex(c.accent),
+      paragraph_gap: 8,
+      code_block_radius: m.blockRadius,
+      code_block_border: 1,
+      code_block_padding_x: m.blockPadX,
+      code_text_size: m.monoSize,
+      code_line_height: 1.4,
+    };
+  }
   const fg = hex(t.foreground);
   return {
     foreground: fg,
@@ -142,26 +172,31 @@ export function renderMarkdown(t, _mono, m, text, idPrefix) {
 }
 
 export function renderOwnerBand(t, m, text, id) {
+  const c = chatTokens(t);
   const lines = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  const fill = withAlpha(t.accent, OWNER_TINT_ALPHA);
+  const fill = c.hasChat ? c.secondary : withAlpha(t.accent, OWNER_TINT_ALPHA);
+  const fg = c.hasChat ? c.strong : t.foreground;
+  const borderColor = c.hasChat ? c.border : t.border;
   return v_flex().id(id).w_full().min_w(0).overflow_hidden()
     .px(m.blockPadX).py(m.blockPadY).gap(2)
     .rounded(m.blockRadius).bg(fill)
-    .when(m.hairline, (el) => el.border_1().border_color(t.border))
+    .when(m.hairline, (el) => el.border_1().border_color(borderColor))
     .children(lines.map((line) => (
       div().w_full().min_w(0).whitespace_normal()
-        .text_size(m.bodySize).line_height(1.45).text_color(t.foreground)
+        .text_size(m.bodySize).line_height(1.45).text_color(fg)
         .child(line || " ")
     )));
 }
 
 export function renderNoticeRow(t, m, text, id) {
+  const c = chatTokens(t);
   return h_flex().id(id).w_full().min_w(0).justify_center().py(2)
     .child(
       div().min_w(0).max_w_full().overflow_hidden().whitespace_normal().text_center()
         .px(10).py(3).rounded(m.hairline ? m.chipRadius : 12)
-        .border_1().border_color(t.border).bg(t.surface ?? t.raised)
-        .text_size(m.metaSize).text_color(t.dim)
+        .border_1().border_color(c.hasChat ? c.border : t.border)
+        .bg(c.hasChat ? c.muted : (t.surface ?? t.raised))
+        .text_size(m.metaSize).text_color(c.hasChat ? c.faint : t.dim)
         .child(text),
     );
 }
@@ -211,16 +246,24 @@ export function formatToolToggleLabel(folded) {
 }
 
 export function renderToolBlock(t, mono, m, item, { expanded = false, onToggle = null, colors = null } = {}) {
+  const c = chatTokens(t);
   const isOk = item.status === "ok";
   const isError = item.status === "error";
   const isRunning = !isOk && !isError;
 
-  const fill = isOk
-    ? withAlpha(t.done, TOOL_TINT_ALPHA)
-    : (isError ? withAlpha(t.ansi1 ?? t.blocked, TOOL_TINT_ALPHA) : null);
+  const fill = c.hasChat
+    ? (isOk ? c.code : (isError ? c.destructiveSoft : c.muted))
+    : (isOk
+      ? withAlpha(t.done, TOOL_TINT_ALPHA)
+      : (isError ? withAlpha(t.ansi1 ?? t.blocked, TOOL_TINT_ALPHA) : null));
 
-  const titleColor = colors?.toolTitle ?? t.foreground;
-  const outputColor = colors?.toolOutput ?? t.muted;
+  const borderColor = c.hasChat
+    ? (isError ? c.destructive : (isRunning ? c.liveLine : c.codeEdge))
+    : t.border;
+  const spinnerColor = c.hasChat ? c.liveLine : (t.working ?? t.accent);
+  const titleColor = colors?.toolTitle ?? (c.hasChat ? c.strong : t.foreground);
+  const outputColor = colors?.toolOutput ?? (c.hasChat ? c.mutedForeground : t.muted);
+  const tookColor = c.hasChat ? c.faint : withAlpha(titleColor, 0.52);
 
   const { headerLines, folded } = getCachedToolData(item, expanded);
   const took = formatToolDuration(item.durationMs);
@@ -230,7 +273,7 @@ export function renderToolBlock(t, mono, m, item, { expanded = false, onToggle =
     .px(m.blockPadX).py(m.blockPadY).gap(5)
     .rounded(m.blockRadius)
     .when(Boolean(fill), (el) => el.bg(fill))
-    .when(m.hairline || isRunning, (el) => el.border_1().border_color(t.border))
+    .when(m.hairline || isRunning, (el) => el.border_1().border_color(borderColor))
     .when(folded.canToggle && Boolean(onToggle), (el) => el
       .cursor_pointer()
       .on_click((_e, cx) => onToggle(item.itemKey, cx)))
@@ -239,7 +282,7 @@ export function renderToolBlock(t, mono, m, item, { expanded = false, onToggle =
         .when(isRunning, (el) => el.child(
           div().pt(3).flex_none().child(
             svg("mods/workspace-chrome/spinner.svg").size(11).flex_none()
-              .text_color(t.working ?? t.accent).spin(900),
+              .text_color(spinnerColor).spin(900),
           ),
         ))
         .child(
@@ -269,21 +312,23 @@ export function renderToolBlock(t, mono, m, item, { expanded = false, onToggle =
     ))
     .when(Boolean(took), (el) => el.child(
       div().w_full().min_w(0).font_family(mono).text_size(m.metaSize)
-        .text_color(withAlpha(titleColor, 0.52)).child(took),
+        .text_color(tookColor).child(took),
     ));
 }
 
 export function renderWorkingRow(t, mono, m, turn, { nowMs, fallbackStartMs, id }) {
+  const c = chatTokens(t);
   const summary = activitySummary(turn, { working: true, nowMs, fallbackStartMs });
   return h_flex().id(id).w_full().min_w(0).px(m.blockPadX).py(6).gap(7).items_center()
-    .rounded(m.blockRadius).border_1().border_color(t.border)
+    .rounded(m.blockRadius).border_1().border_color(c.hasChat ? c.liveLine : t.border)
+    .when(c.hasChat, (el) => el.bg(c.surface))
     .child(
       svg("mods/workspace-chrome/spinner.svg").size(11).flex_none()
-        .text_color(t.working ?? t.accent).spin(900),
+        .text_color(c.hasChat ? c.liveLine : (t.working ?? t.accent)).spin(900),
     )
-    .child(div().flex_none().font_family(mono).text_size(m.metaSize).text_color(t.muted).child(summary.title))
+    .child(div().flex_none().font_family(mono).text_size(m.metaSize).text_color(c.hasChat ? c.strong : t.muted).child(summary.title))
     .when(Boolean(summary.lastStep), (el) => el.child(
-      div().flex_1().min_w(0).truncate().font_family(mono).text_size(m.metaSize).text_color(t.dim)
+      div().flex_1().min_w(0).truncate().font_family(mono).text_size(m.metaSize).text_color(c.hasChat ? c.mutedForeground : t.dim)
         .child(summary.lastStep),
     ));
 }
@@ -506,40 +551,44 @@ export function buildTurnBlocks(t, mono, m, turn, {
 }
 
 export function renderJumpToLatest(t, m, onJump) {
+  const c = chatTokens(t);
   return h_flex().id("chat-jump-row").flex_none().w_full().justify_center().py(5).px(12)
     .child(
       h_flex().id("chat-jump-bottom").h(m.hairline ? 22 : 26).px(12).gap(6).items_center().justify_center()
         .rounded(m.hairline ? m.chipRadius : 999)
-        .border_1().border_color(t.border).bg(t.raised ?? t.surface)
-        .cursor_pointer().hover((s) => s.bg(t.hover ?? t.raised))
+        .border_1().border_color(c.hasChat ? c.borderStrong : t.border)
+        .bg(c.hasChat ? c.surface : (t.raised ?? t.surface))
+        .cursor_pointer().hover((s) => s.bg(c.hasChat ? c.accent : (t.hover ?? t.raised)))
         .on_click(onJump)
-        .child(div().text_size(m.metaSize).font_semibold().text_color(t.accent ?? t.foreground).child("↓"))
-        .child(div().text_size(m.metaSize).text_color(t.foreground).child("Jump to latest message")),
+        .child(div().text_size(m.metaSize).font_semibold().text_color(c.hasChat ? c.accentForeground : (t.accent ?? t.foreground)).child("↓"))
+        .child(div().text_size(m.metaSize).text_color(c.hasChat ? c.strong : t.foreground).child("Jump to latest message")),
     );
 }
 
 export function renderFooter(t, mono, m, { model = null, thinkingLevel = null, usage = null } = {}) {
   const stats = buildFooterStats({ model, thinkingLevel, usage });
   if (!stats.hasContent) return null;
+  const c = chatTokens(t);
 
   return h_flex().id("chat-footer").flex_none().w_full().min_w(0)
     .px(m.threadPadX).py(5).gap(12).items_center().justify_between()
-    .border_t(1).border_color(t.border).bg(t.chrome ?? t.surface ?? t.background)
+    .border_t(1).border_color(c.hasChat ? c.border : t.border)
+    .bg(c.hasChat ? c.muted : (t.chrome ?? t.surface ?? t.background))
     .font_family(mono).text_size(m.metaSize)
     .child(
       h_flex().flex_1().min_w(0).gap(6).items_center().overflow_hidden()
         .when(Boolean(stats.model), (el) => el.child(
-          div().min_w(0).truncate().text_color(t.muted).child(stats.model),
+          div().min_w(0).truncate().text_color(c.hasChat ? c.accentForeground : t.muted).child(stats.model),
         ))
         .when(Boolean(stats.model && stats.thinkingLevel), (el) => el.child(
-          div().flex_none().text_color(t.dim).child("·"),
+          div().flex_none().text_color(c.hasChat ? c.faint : t.dim).child("·"),
         ))
         .when(Boolean(stats.thinkingLevel), (el) => el.child(
-          div().flex_none().font_semibold().text_color(t.accent ?? t.ansi5 ?? t.foreground)
+          div().flex_none().font_semibold().text_color(c.hasChat ? c.strong : (t.accent ?? t.ansi5 ?? t.foreground))
             .child(stats.thinkingLevel),
         )),
     )
     .when(Boolean(stats.rightText), (el) => el.child(
-      div().flex_none().text_color(t.muted).child(stats.rightText),
+      div().flex_none().text_color(c.hasChat ? c.mutedForeground : t.muted).child(stats.rightText),
     ));
 }

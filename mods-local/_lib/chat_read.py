@@ -15,6 +15,7 @@ Standard library only. Prints one JSON object to stdout:
     "reset": false,
     "offset": 12345,
     "size": 12345,
+    "head": {"bytes": 312, "sha256": "<hex>"}   (--verify-only with a session ID only),
     "eof": true,
     "lines": ["{...}", ...]
   }
@@ -45,6 +46,7 @@ On another system it gives "agy_unsupported_system" and no session.
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -120,11 +122,13 @@ def claude_file_session(path):
         return None
 
 
-def first_session_id(f):
-    """From the start of the open binary file `f`."""
+def first_session_id(f, taken=None):
+    """From the start of the open binary file `f`. `taken` (a list) gets each line that it read."""
     seen = 0
     while seen < HEADER_MAX_BYTES:
         line = f.readline(HEADER_MAX_BYTES)
+        if taken is not None:
+            taken.append(line)
         if not line:
             return None
         seen += len(line)
@@ -757,8 +761,13 @@ def find_agy_transcript(pid, shell_pid):
     return path, None, found_by
 
 
-def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, verify_only=False, claude_id=None):
-    """Open once, fstat the open file, verify identity, and return only complete records."""
+def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, verify_only=False, claude_id=None, head=None):
+    """Open once, fstat the open file, verify identity, and return only complete records.
+
+    With verify_only and a session ID, `head` (a dict) gets the marker of the bytes that the identity
+    check read, from the start of this open file up to the line that names the session: "bytes" (the
+    count) and "sha256" (lowercase hex). A later check of the same file can compare them: an append
+    keeps them, a session header that changed in place does not."""
     try:
         f = open(path, "rb")
     except OSError as exc:
@@ -768,10 +777,13 @@ def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, veri
             st = os.fstat(f.fileno())
         except OSError as exc:
             fail(f"cannot stat transcript: {exc}")
+        taken = []
         if pi_id is not None:
             # Check the same open file we read, including for a pre-send identity check.
             try:
-                header = json.loads(f.readline(HEADER_MAX_BYTES))
+                first = f.readline(HEADER_MAX_BYTES)
+                taken.append(first)
+                header = json.loads(first)
             except (ValueError, OSError):
                 header = None
             if not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != pi_id:
@@ -779,7 +791,7 @@ def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, veri
         if claude_id is not None:
             # The file of the read names the session too, not only the file that the search found.
             try:
-                named = first_session_id(f)
+                named = first_session_id(f, taken)
             except OSError:
                 named = None
             if named != claude_id:
@@ -787,6 +799,9 @@ def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, veri
         file_id = f"{st.st_dev}:{st.st_ino}"
         size = st.st_size
         if verify_only:
+            if head is not None and taken:
+                marked = b"".join(taken)
+                head.update(bytes=len(marked), sha256=hashlib.sha256(marked).hexdigest())
             return [], offset, size, True, False, file_id
         reset = False
         if expected_file_id and expected_file_id != file_id:
@@ -930,9 +945,10 @@ def main(argv=None):
         expected_file_id = None
         reset_from_switch = True
 
+    head = {}
     lines, next_offset, size, eof, reset_from_file, file_id = read_from_offset(
         target_path, offset, expected_file_id, max_bytes, args.pi_id, args.verify_only,
-        verify_claude_id if args.agent == "claude" and not args.file else None,
+        verify_claude_id if args.agent == "claude" and not args.file else None, head,
     )
     out = {
         "ok": True,
@@ -948,6 +964,8 @@ def main(argv=None):
     }
     if found_by:
         out["found_by"] = found_by
+    if head:
+        out["head"] = head
     emit(out)
 
 

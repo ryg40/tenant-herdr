@@ -5,7 +5,9 @@ Neutral layout templates for the local mod suite in `mods-local/`, one per look:
 - `tenant-pill.json`: `theme: "tokyo-pill"` with standard card spacing (`padding: 8`, `gap: 8`, rounded `sidebar` and `pane` frames).
 - `tenant-hairline.json`: `theme: "obsidian-hairline"` with zero inner spacing (`padding: 0`, `gap: 0`, `radius: 0`, `pane.gap: 0`, `pane.radius: 0`) and `1 px` hairline dividers between panels.
 
-Both layouts carry the same block set: `workspace-chrome-local` (`brand` and `sidebar-footer`), `overview` (sidebar `entry`, `panel` between the entry and `sidebar-lists`, and the `hosts` component in `sidebar-lists`), `sidebar-switches`, `spaces-status` (with the placeholder `"helper": "herdr-role-set"` and no retired `role-set` block), `quota-meters`, `agents-local`, `flat-tabs`, the active tab block (pane header `pane-local`) with the always-loaded `owner-rail` host block under it in `work-main` (`"min": 360`, `"place": "right"`, `"size": { "px": 0 }`), the hidden `Files`/`Changes` slide-out (`files`, `changes`), the right rail (`right` stack with `"min": 44` and no `"max"`, bottom `header` running `rail-resize`, `right-panels` holding `rail-files`, `artifacts`, `walkr` and the `owner-rail-right` display block at the end with `"role": "display"` and `"size": { "px": 0 }`, and `right-strip` holding the collapsed icon strip of `rail-resize`), and `workspace-status-local`.
+Both layouts carry the same block set, except the two panel blocks that only `tenant-hairline.json` has (below): `workspace-chrome-local` (`brand` and `sidebar-footer`), `overview` (sidebar `entry`, `panel` between the entry and `sidebar-lists`, and the `hosts` component in `sidebar-lists`), `sidebar-switches`, `spaces-status` (with the placeholder `"helper": "herdr-role-set"` and no retired `role-set` block), `quota-meters`, `agents-local`, `flat-tabs`, the active tab block (pane header `pane-local`) with the always-loaded `owner-rail` host block under it in `work-main` (`"min": 360`, `"place": "right"`, `"size": { "px": 0 }`), the hidden `Files`/`Changes` slide-out (`files`, `changes`), the right rail (`right` stack with `"min": 44` and no `"max"`, bottom `header` running `rail-resize`, `right-panels` holding `rail-files`, `artifacts`, `walkr` and the `owner-rail-right` display block at the end with `"role": "display"` and `"size": { "px": 0 }`, and `right-strip` holding the collapsed icon strip of `rail-resize`), and `workspace-status-local`.
+
+`tenant-hairline.json` is the start layout of the fork defaults (`defaults-local/`) and has the owner's form: in `right-panels`, after `walkr`, the hidden blocks of the panels `todo-panel` (To-do) and `timeline-panel` (Timeline), and the `quota` block at `"weight": 0.3` (`0.42` in `tenant-pill.json`). `tenant-pill.json` has no block of the two panels.
 
 In both templates, `rail-resize` sits as the bottom `header` of the `right` stack (`28 px` in `tenant-hairline.json`, `34 px` in `tenant-pill.json`) and cycles the split between `work-main` and `right` through 1/2 (`weight` 1:1), 1/3 (`weight` 2:1), 1/4 (`weight` 3:1) and collapsed (`right-strip` at `44 px`, showing the panel icons vertically and the resize button at the bottom). Because open splits use layout weights, window resizes keep the split ratio automatically, while `"min": 360` on `work-main` keeps the terminal usable and `"min": 44` with no `"max"` on `right` lets every state fit without clamping. `right-strip` is a `column` child after `right-panels`, so `scripts/mods-local layout-plan` still appends opt-in panels (`todo-panel`, `timeline-panel`) into `right-panels` above the bottom button. See `mods-local/rail-resize/README.md`.
 
@@ -49,17 +51,23 @@ No mod edits a layout file. The app still saves click state (see below), and mod
 
 Install with `scripts/mods-local install` from this checkout: it copies each mod of
 `mods-local/` (the opt-in mods only with their flag: `browser` with `--with-browser`, the panels
-`todo-panel` with `--with-todo-panel` and `timeline-panel` with `--with-timeline-panel`), the
-shared modules of `mods-local/_lib/`, the local themes and the missing layout templates into the
-app home (`~/.config/herdr-app` by default), adds `"ctrl-shift-m": "flat-tabs.toggle-chat"` to
-`keys.json` when that file exists and neither the key nor the command is bound there, and saves
+`todo-panel` with `--with-todo-panel` and `timeline-panel` with `--with-timeline-panel`; a panel
+whose folder is missing comes without its flag, also with `--no-defaults`, when install writes
+`tenant-hairline.json`, which names both, or when the home's `tenant-hairline.json` names it: the
+app does not offer a layout whose mod is missing; a panel folder that is there changes only with
+its flag), the shared modules of `mods-local/_lib/`, the local themes and the missing layout
+templates into the app home (`~/.config/herdr-app` by default), adds
+`"ctrl-shift-m": "flat-tabs.toggle-chat"` to `keys.json` one time when that file exists, neither
+the key nor the command is bound there and no chord starts with the key, writes the
+fork defaults of `defaults-local/` that the home does not have (with the start layout
+`tenant-hairline`; see `defaults-local/README.md`), and saves
 what it replaces for `scripts/mods-local rollback`. Close the app first,
 and read `scripts/mods-local diff` before (it writes nothing).
 `scripts/mods-local --help` names the limits.
 
-Templates are neutral (no host names, personal paths, or account names). The install adds a template only when `layouts/` of the app home does not have it, so it never overwrites a personal layout. For a personal layout, `scripts/mods-local layout-plan NAME` prints the change that takes a retired `role-set` block out of `layouts/NAME.json` and makes its hairline twin `NAME-hairline.json`; it writes them only with `--apply`.
+Templates are neutral (no host names, personal paths, or account names). The install adds a template only when `layouts/` of the app home does not have it, so it never overwrites a personal layout. A home that has an older `tenant-hairline.json` keeps it. To get the new form, close the app, move that file out of `layouts/`, and run `scripts/mods-local install`: it writes the template, because the file is missing (the clicks of the layout stay in `layouts/.state/`). Or keep the file: first install the two panels with `scripts/mods-local install --with-todo-panel --with-timeline-panel` (`layout-plan` adds a block only for an installed panel, and the older file does not name them), then run `scripts/mods-local layout-plan tenant-hairline`, then the same with `--apply`: it adds the two panel blocks at the end of `right-panels`, after `owner-rail-right` (the template has them before it), and the `quota` weight stays. For a personal layout, `scripts/mods-local layout-plan NAME` prints the change that takes a retired `role-set` block out of `layouts/NAME.json` and makes its hairline twin `NAME-hairline.json`; it writes them only with `--apply`.
 
-The templates have no block of an opt-in panel (`todo-panel`, `timeline-panel`): `flat-tabs` shows a rail button for each block that it finds, so a block of a panel that is not installed would give a button for an empty block. After `install --with-todo-panel` or `--with-timeline-panel`, `layout-plan NAME --apply` adds a hidden block of each installed panel after the blocks of the right rail of `layouts/NAME.json`, for example in `right-panels` of these templates:
+`flat-tabs` shows a rail button for each block of a panel that it finds, so a block of a panel that is not installed would give a button for an empty block. `tenant-pill.json` has no block of the two panels. With the panels installed, `layout-plan NAME --apply` adds a hidden block of each installed panel after the blocks of the right rail of `layouts/NAME.json`, for example in `right-panels` of these templates:
 
 ```json
 { "id": "todo-panel", "type": "block", "hidden": true, "content": { "mod": "todo-panel" }, "size": { "weight": 1 }, "min": 42, "title": "To-do" }

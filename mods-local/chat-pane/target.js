@@ -2,7 +2,9 @@
 // No import from "gpui-kit", "gpui-base", or "herdr", so Node tests run it directly.
 
 import {
+  APP_OF,
   SESSION_ID_RE,
+  foregroundAgentKind,
   isAbsolutePath,
   isLiveTerminal,
   liveTerminalKind,
@@ -11,8 +13,19 @@ import {
   terminalInstanceKey,
   terminalSessionMeta,
 } from "../_lib/chat-target.js";
+import { deliverChecked } from "../_lib/deliver.js";
+import {
+  OTHER_SESSION_REASON,
+  TERMINAL_ENDED_REASON,
+  TERMINAL_UNREAD_REASON,
+  readTerminal,
+} from "../_lib/stop.js";
 
 export { splitAddress, terminalInstanceKey };
+
+export const FILE_UNREAD_REASON = "the session file cannot be read";
+export const FILE_CHANGED_REASON = "the session file changed";
+export const OTHER_PROCESS_REASON = "another process runs in the terminal";
 
 export const UNSUPPORTED_AGENT_LINE = "This agent has no chat view yet. Use its terminal.";
 export const NO_CLAUDE_SESSION_LINE = "No Claude Code session file found for this terminal.";
@@ -56,6 +69,13 @@ function statusReport(terminal) {
   const raw = terminal?.status;
   if (raw && typeof raw === "object") return raw;
   return terminal?.report && typeof terminal.report === "object" ? terminal.report : null;
+}
+
+/** Core's non-negative integer turn counter on `terminal`, or null when absent. */
+export function terminalTurn(terminal) {
+  return typeof terminal?.turn === "number" && Number.isSafeInteger(terminal.turn) && terminal.turn >= 0
+    ? terminal.turn
+    : null;
 }
 
 function boundPane(binding, panes) {
@@ -465,8 +485,116 @@ export function resolveBoundTarget(binding, {
     cwd,
     fgCwd,
     sessionId, piPath, claudePath,
+    foregroundIdentity: foregroundIdentity(terminal),
+    foregroundAgent: foregroundAgentKind(terminal),
+    turn: terminalTurn(terminal),
     instanceKey: JSON.stringify([terminalInstanceKey(terminal, kind), pid, sessionId, piPath, claudePath]),
   };
+}
+
+/** A terminal of `hc`, as the app's terminals() gives it: `status` is a word, `report` the report. */
+export function appTerminal(terminal) {
+  const report = terminal.status ?? null;
+  return { ...terminal, report, status: report?.state ?? null };
+}
+
+/** The chat target of one terminal in the app's shape (resolveBoundTarget). */
+export function chatTarget(terminal) {
+  return resolveBoundTarget({ mode: "terminal", address: terminal.address }, { terminals: [terminal] });
+}
+
+/**
+ * The process in front of a terminal as one text: the terminal instance, and the PID, name and
+ * command line of that process (not its folder). Null when no process is in front.
+ */
+export function foregroundIdentity(terminal) {
+  const fg = terminal?.foreground;
+  if (!fg || typeof fg !== "object" || !Number.isSafeInteger(fg.pid)) return null;
+  return JSON.stringify([terminalInstanceKey(terminal, null), fg.pid, fg.name ?? null, fg.argv ?? null]);
+}
+
+/**
+ * Refusal reason for a verify-only session file check against expected `{ path, fileId }`, read
+ * offset, and optional initial header digest, or null when the file still matches.
+ */
+export function verifiedFileRefusal(check, file, read = 0, expectedHead = null) {
+  // No file yet: a record can name a session before its agent writes the file.
+  if (!file?.fileId || !check?.ok) return FILE_UNREAD_REASON;
+  if (check.guessed !== false || check.path !== file.path || check.file_id !== file.fileId || !(check.size >= read)) {
+    return FILE_CHANGED_REASON;
+  }
+  if (
+    expectedHead
+    && (!check.head || check.head.bytes !== expectedHead.bytes || check.head.sha256 !== expectedHead.sha256)
+  ) {
+    return FILE_CHANGED_REASON;
+  }
+  return null;
+}
+
+/**
+ * Shared pre-action check for both the chat bridge and the chat view: verifies the session file
+ * with the verify-only reader and reads a fresh terminal snapshot (`hc get`), matching terminal
+ * identity, foreground process, record path, optional core turn, and file ID before invoking `act`.
+ */
+export function checkedTerminal({
+  target,
+  file,
+  text = null,
+  readOffset = 0,
+  expectedForeground = target?.foregroundIdentity ?? null,
+  requireForegroundAgent = false,
+  expectedTurn = null,
+  hcFn,
+  verifyFile,
+  checkLive,
+  seen = {},
+  act,
+}) {
+  return deliverChecked({
+    target,
+    text,
+    expect: file,
+    verify: async () => {
+      seen.read = typeof readOffset === "function" ? readOffset() : readOffset;
+      try {
+        seen.checked = await verifyFile(target);
+      } catch {
+        seen.checked = null;
+      }
+      seen.fresh = await readTerminal(hcFn, target.address);
+      // A file shorter than the part read before started again in place: not the file of the reads.
+      return seen.checked?.ok && seen.checked.size >= seen.read ? seen.checked : null;
+    },
+    current: () => {
+      seen.moved = checkLive();
+      const { fresh } = seen;
+      if (seen.moved !== null || !fresh) return null;
+      if (foregroundIdentity(fresh) !== expectedForeground) return null;
+      if (requireForegroundAgent && foregroundAgentKind(fresh) !== target.agent) return null;
+      const freshTarget = chatTarget(appTerminal(fresh));
+      if (expectedTurn !== null && freshTarget.turn !== expectedTurn) return null;
+      return freshTarget;
+    },
+    send: act,
+  });
+}
+
+/**
+ * Refusal reason for a failed `checkedTerminal` check from the session file and fresh terminal
+ * read, or null when those passed (so the caller falls through to `stopRefusal` or `seen.moved`).
+ */
+export function checkTerminalRefusal({ checked: check, read = 0, fresh }, { target, file }) {
+  const fileErr = verifiedFileRefusal(check, file, read);
+  if (fileErr) return fileErr;
+  if (!fresh) return TERMINAL_UNREAD_REASON;
+  if (fresh.state && fresh.state !== "live") return TERMINAL_ENDED_REASON;
+  const named = fresh.records?.["desktop-chat"];
+  if (!named || named.app !== APP_OF[target.agent] || named.title !== target.recordTitle) return OTHER_SESSION_REASON;
+  const expectedPath = target.agent === "pi" ? target.piPath : target.claudePath;
+  const freshPath = isAbsolutePath(named.msg) ? named.msg : null;
+  if (freshPath !== expectedPath) return OTHER_SESSION_REASON;
+  return null;
 }
 
 /**

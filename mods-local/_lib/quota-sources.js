@@ -165,11 +165,17 @@ export function claudeSession(file, now) {
   return { at, windows, account: accountOf(v) };
 }
 
+// Both readings name one live window: the resets are known, still ahead, and within a minute of each other.
+const sameWindow = (a, b, now) => a.resetsAt > now && b.resetsAt > now && Math.abs(a.resetsAt - b.resetsAt) <= MINUTE;
+
 /**
  * One Claude account from its two readings. The usage reading has every window; the session reading has `5h`
  * and `7d` and is newer while Claude Code runs. Each window comes from the newest reading that has it (the usage
- * reading on a tie). `checkedAt` is the time of the oldest reading that gives a window, and `sources` names only
- * the readings that give one. When both readings hold an account hash and the hashes differ, the slot changed its
+ * reading on a tie). One exception: when both readings give a window with the same reset (still ahead, within a
+ * minute) and their percents differ, the reading with less left wins, because the use of one window never
+ * falls. Each Claude Code session writes its own last percent with the time of now, so an idle session can write
+ * an old percent as the newest reading. `checkedAt` is the time of the oldest reading that gives a window, and
+ * `sources` names only the readings that give one. When both readings hold an account hash and the hashes differ, the slot changed its
  * login between them. A newer time does not prove which account the slot holds now (a late usage poll of the old
  * account can end after a session reading of the new one), and no permitted file names that account: no row, so
  * a row never shows the windows of another account. The hashes of every valid reading count, also of a reading older
@@ -185,7 +191,10 @@ export function claudeAccount(usage, session, now, names) {
   for (const x of readings) {
     for (const w of x.reading.windows) {
       const held = winners.get(w.label);
-      if (!held || x.reading.at > held.x.reading.at) winners.set(w.label, { w, x });
+      const lower = held && w.remaining !== held.w.remaining && sameWindow(w, held.w, now);
+      if (!held || (lower ? w.remaining < held.w.remaining : x.reading.at > held.x.reading.at)) {
+        winners.set(w.label, { w, x });
+      }
     }
   }
   const windows = CLAUDE_WINDOWS.filter((label) => winners.has(label)).map((label) => winners.get(label).w);
