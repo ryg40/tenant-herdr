@@ -12,6 +12,7 @@ Standard library only. Prints one JSON object to stdout:
     "guessed": false | true,
     "found_by": "open_files" | "log" | "claude_sessions" | "claude_open_files"   (optional),
     "file_id": "dev:ino" | null,
+    "pi_missing_path": "/abs/path/to/session.jsonl"   (only when --pi-id/--pi-path is under Pi roots and missing),
     "reset": false,
     "offset": 12345,
     "size": 12345,
@@ -444,21 +445,64 @@ def pi_agent_dirs():
     return out
 
 
-def is_under_pi_roots(path, agent_dirs):
+def is_under_pi_roots(path, agent_dirs, require_file=True):
     try:
         resolved = pathlib.Path(path).resolve()
     except OSError:
         return False
-    if not resolved.is_file():
+    if require_file and not resolved.is_file():
         return False
     for agent_dir in agent_dirs:
         root = (agent_dir / "sessions").resolve()
         try:
-            resolved.relative_to(root)
-            return True
+            rel = resolved.relative_to(root)
+            if rel.parts:
+                return True
         except ValueError:
             continue
     return False
+
+
+def _pi_path_segments(raw_path):
+    if os.name == "nt":
+        return re.split(r"[/\\]+", raw_path)
+    return raw_path.split("/")
+
+
+def has_valid_missing_pi_ancestors(raw_path):
+    """True when `raw_path` is an absent leaf under valid existing or creatable directories.
+
+    Rejects any `..` traversal component, trailing `.` directory leaf, any existing non-directory
+    ancestor, any dangling or non-directory symlink ancestor, and any existing leaf (including a
+    direct dangling symlink).
+    """
+    raw_parts = _pi_path_segments(raw_path)
+    if "\x00" in raw_path or ".." in raw_parts or not raw_parts or raw_parts[-1] in ("", "."):
+        return False
+    p = pathlib.Path(raw_path)
+    for anc in reversed(p.parents):
+        try:
+            st = os.lstat(anc)
+        except FileNotFoundError:
+            break
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            try:
+                target_st = os.stat(anc)
+            except OSError:
+                return False
+            if not stat.S_ISDIR(target_st.st_mode):
+                return False
+        elif not stat.S_ISDIR(st.st_mode):
+            return False
+    try:
+        os.lstat(raw_path)
+        return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 def pi_header(path):
@@ -887,6 +931,7 @@ def main(argv=None):
     guessed = False
     found_by = None
     verify_claude_id = None
+    pi_missing_path = None
 
     if args.file:
         target_path = os.path.expanduser(args.file)
@@ -909,20 +954,38 @@ def main(argv=None):
         elif args.agent == "agy":
             target_path, missing_reason, found_by = find_agy_transcript(args.pid, args.shell_pid)
         elif args.pi_id is not None or args.pi_path is not None:
-            if not args.pi_id or not args.pi_path or not os.path.isabs(args.pi_path):
+            raw_parts = _pi_path_segments(args.pi_path) if args.pi_path else []
+            trailing_sep = ("/", "\\") if os.name == "nt" else "/"
+            if (
+                not args.pi_id
+                or not args.pi_path
+                or not os.path.isabs(args.pi_path)
+                or args.pi_path.endswith(trailing_sep)
+                or "\x00" in args.pi_path
+                or ".." in raw_parts
+                or (raw_parts and raw_parts[-1] == ".")
+                or not SESSION_ID_RE.fullmatch(args.pi_id)
+            ):
                 fail("Incomplete Pi session binding.")
             target_path = os.path.realpath(args.pi_path)
             missing_reason = "no_pi_session"
-            if not os.path.exists(target_path):
+            agent_dirs = pi_agent_dirs()
+            if not os.path.exists(args.pi_path):
+                if (
+                    not has_valid_missing_pi_ancestors(args.pi_path)
+                    or not is_under_pi_roots(target_path, agent_dirs, require_file=False)
+                ):
+                    fail("Pi session is outside the supported session folders.")
+                pi_missing_path = target_path
                 target_path = None
-            elif not is_under_pi_roots(target_path, pi_agent_dirs()):
+            elif not is_under_pi_roots(target_path, agent_dirs):
                 fail("Pi session is outside the supported session folders.")
         else:
             target_path, missing_reason, guessed = find_pi_transcript(
                 args.address, args.name, args.created_ms, cwds
             )
         if not target_path:
-            emit({
+            out = {
                 "ok": True,
                 "path": None,
                 "reason": missing_reason,
@@ -933,7 +996,10 @@ def main(argv=None):
                 "size": 0,
                 "eof": True,
                 "lines": [],
-            })
+            }
+            if pi_missing_path is not None:
+                out["pi_missing_path"] = pi_missing_path
+            emit(out)
             return
 
     known_path = args.path or ""

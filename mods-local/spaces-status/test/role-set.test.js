@@ -36,6 +36,7 @@ import {
   setRoleThinking,
   helperCommandFromLayout,
   parsePendingHandoffResult,
+  roleModelsTextOf,
 } from "../../_lib/role-set-runner.js";
 import { createCoordinatorClickBridge, dispatchCoordinatorRequest } from "../../flat-tabs/coordinator-click.js";
 
@@ -2767,4 +2768,163 @@ test("a refused handoff command or an older helper without the field copies noth
   assert.equal(older.ready, false);
   assert.equal(older.starts, 1);
   assert.deepEqual(older.outcome, { ok: true, done: 0 });
+});
+
+const EXAMPLE_ROLE_MODELS_TEXT = "[Herdr app Role models] The owner chose these role models in the window \"Role models\": researcher (also scout): --harness claude --model claude-sonnet-5-5 --thinking high; worker: --harness claude --model claude-opus-5-5 --thinking medium; reviewer: --harness pi --model openai-codex/gpt-6.2-astra --thinking low. Start each pane of these roles with these inputs. They come before the local models file and before your memory of earlier defaults. A later word of the owner for one task or one role comes before them. A role that this line does not name uses the request or the local models file. No reply is needed; continue your work.";
+
+test("roleModelsTextOf accepts valid lines up to 2000 chars and refuses bad prefixes, separators, control or invisible chars, or trailing space", () => {
+  assert.equal(roleModelsTextOf({ role_models_text: EXAMPLE_ROLE_MODELS_TEXT }), EXAMPLE_ROLE_MODELS_TEXT);
+  const atLimit = `[Herdr app Role models] ${"a".repeat(2000 - "[Herdr app Role models] ".length)}`;
+  assert.equal(atLimit.length, 2000);
+  assert.equal(roleModelsTextOf({ role_models_text: atLimit }), atLimit);
+  const overLimit = `${atLimit}a`;
+  assert.equal(overLimit.length, 2001);
+  const refused = [
+    null,
+    [EXAMPLE_ROLE_MODELS_TEXT],
+    "[Herdr app Start] researcher: --harness claude",
+    "[Herdr app Role models] ",
+    `${EXAMPLE_ROLE_MODELS_TEXT} `,
+    `${EXAMPLE_ROLE_MODELS_TEXT}\nsecond line`,
+    `${EXAMPLE_ROLE_MODELS_TEXT}\rsecond line`,
+    `${EXAMPLE_ROLE_MODELS_TEXT}\u2028second line`,
+    `${EXAMPLE_ROLE_MODELS_TEXT}\u2029second line`,
+    `${EXAMPLE_ROLE_MODELS_TEXT}\u0085second line`,
+    `${EXAMPLE_ROLE_MODELS_TEXT}\u001b[31m`,
+    "[Herdr app Role models] \u034f",
+    overLimit,
+  ];
+  for (const value of refused) {
+    assert.equal(roleModelsTextOf({ role_models_text: value }), null, JSON.stringify(value));
+  }
+});
+
+test("Copy All and Copy Subagents write dry-run text with no helper run, stay off during Start, and write nothing without a value", async () => {
+  const handoffCommand = "/tenantext:handoff_coordinator claude claude-fable-5-2 medium roles=researcher:claude:claude-sonnet-5-5:high,worker:claude:claude-opus-5-5:medium,reviewer:pi:openai-codex/gpt-6.2-astra:low";
+  const startAnswerCommand = "/tenantext:handoff_coordinator claude claude-opus-5-5 high";
+  const space = { id: "sp-copy-buttons", machine: null };
+  const roles = {
+    coordinator: { model: "claude/fable", thinking: "medium" },
+    researcher: { model: "claude/sonnet", thinking: "high" },
+    worker: { model: "claude/opus", thinking: "medium" },
+    reviewer: { model: "codex/astra", thinking: "low" },
+  };
+  const runPreview = async (reply, { sync = true } = {}) => {
+    const store = new Map();
+    const calls = [];
+    const runner = new RoleSetRunner({
+      exec: async (_command, args) => {
+        calls.push(args);
+        return { code: 0, stdout: `${JSON.stringify(reply)}\n`, stderr: "" };
+      },
+      shared: (k) => store.get(k),
+      setShared: (k, v) => store.set(k, v),
+    });
+    if (sync) {
+      await runner.syncPanel({ open: true, space, roles, helper: DEFAULT_HELPER, reachable: true });
+    }
+    return { runner, calls };
+  };
+
+  // Valid preview: both buttons copy their expected text and run no helper call.
+  const okRun = await runPreview({
+    version: 1,
+    ok: true,
+    space: space.id,
+    preview: "Start: nothing to launch",
+    handoff: false,
+    handoff_command: handoffCommand,
+    role_models: true,
+    role_models_text: EXAMPLE_ROLE_MODELS_TEXT,
+    launch: [],
+    skip: [],
+  });
+  const callsBefore = okRun.calls.slice();
+  const copied = [];
+  okRun.runner.copyAll({ space, roles, reachable: true, copy: (text) => copied.push(text) });
+  assert.deepEqual(copied, [`${handoffCommand} `]);
+  const afterAll = okRun.runner.stateFor(space, roles);
+  assert.equal(Boolean(afterAll.handoffCopied) && !afterAll.roleModelsCopied && Boolean(afterAll.copiedFromButton), true);
+
+  okRun.runner.copySubagents({ space, roles, reachable: true, copy: (text) => copied.push(text) });
+  assert.deepEqual(copied, [`${handoffCommand} `, EXAMPLE_ROLE_MODELS_TEXT]);
+  const afterSub = okRun.runner.stateFor(space, roles);
+  assert.equal(Boolean(afterSub.roleModelsCopied) && !afterSub.handoffCopied && Boolean(afterSub.copiedFromButton), true);
+  assert.deepEqual(okRun.calls, callsBefore);
+
+  // Unreachable machine: writes nothing even when a preview exists.
+  const unreachableCopied = [];
+  okRun.runner.copyAll({ space, roles, reachable: false, copy: (text) => unreachableCopied.push(text) });
+  okRun.runner.copySubagents({ space, roles, reachable: false, copy: (text) => unreachableCopied.push(text) });
+  assert.deepEqual(unreachableCopied, []);
+
+  // During a running Start both buttons stay off and write nothing; after Start with another command, Copy All still writes the dry-run command.
+  let resolveStart = null;
+  const startStore = new Map();
+  const startRunner = new RoleSetRunner({
+    exec: (_command, args) => {
+      if (args.includes("--dry-run")) {
+        return Promise.resolve({
+          code: 0,
+          stdout: `${JSON.stringify({
+            version: 1,
+            ok: true,
+            space: space.id,
+            preview: "Start: handoff",
+            handoff: true,
+            handoff_command: handoffCommand,
+            role_models: true,
+            role_models_text: EXAMPLE_ROLE_MODELS_TEXT,
+            launch: [],
+            skip: [],
+          })}\n`,
+          stderr: "",
+        });
+      }
+      return new Promise((resolve) => {
+        resolveStart = () => resolve({
+          code: 0,
+          stdout: `${JSON.stringify({ version: 1, ok: true, done: 1, handoff_command: startAnswerCommand })}\n`,
+          stderr: "",
+        });
+      });
+    },
+    shared: (k) => startStore.get(k),
+    setShared: (k, v) => startStore.set(k, v),
+  });
+  await startRunner.syncPanel({ open: true, space, roles, helper: DEFAULT_HELPER, reachable: true });
+  const startWrites = [];
+  const startPromise = startRunner.start({ space, roles, helper: DEFAULT_HELPER, reachable: true, copy: (text) => startWrites.push(text) });
+  assert.equal(startRunner.canCopyAll(space, roles), false);
+  assert.equal(startRunner.canCopySubagents(space, roles), false);
+  const duringStartWrites = [];
+  startRunner.copyAll({ space, roles, reachable: true, copy: (text) => duringStartWrites.push(text) });
+  startRunner.copySubagents({ space, roles, reachable: true, copy: (text) => duringStartWrites.push(text) });
+  assert.deepEqual(duringStartWrites, []);
+  resolveStart();
+  await startPromise;
+  assert.deepEqual(startWrites, [`${handoffCommand} `, `${startAnswerCommand} `]);
+  assert.equal(Boolean(startRunner.stateFor(space, roles).copiedFromButton), false);
+  const afterStartWrites = [];
+  startRunner.copyAll({ space, roles, reachable: true, copy: (text) => afterStartWrites.push(text) });
+  assert.deepEqual(afterStartWrites, [`${handoffCommand} `]);
+
+  // Missing or refused values: no preview yet, missing and null fields, refused text, other space.
+  const emptyCases = [
+    { label: "no preview yet", sync: false, reply: {} },
+    { label: "missing and null fields", reply: { version: 1, ok: true, space: space.id, preview: "Start: nothing to launch", handoff: false, role_models_text: null, launch: [], skip: [] } },
+    { label: "refused values", reply: { version: 1, ok: true, space: space.id, preview: "Start: nothing to launch", handoff: false, handoff_command: `${handoffCommand}\nextra`, role_models_text: `${EXAMPLE_ROLE_MODELS_TEXT}\nextra`, launch: [], skip: [] } },
+    { label: "other space", reply: { version: 1, ok: true, space: "sp-other", preview: "Start: nothing to launch", handoff: false, handoff_command: handoffCommand, role_models_text: EXAMPLE_ROLE_MODELS_TEXT, launch: [], skip: [] } },
+  ];
+  for (const { label, sync = true, reply } of emptyCases) {
+    const run = await runPreview(reply, { sync });
+    const before = run.calls.slice();
+    const writes = [];
+    assert.equal(run.runner.canCopyAll(space, roles), false, label);
+    assert.equal(run.runner.canCopySubagents(space, roles), false, label);
+    run.runner.copyAll({ space, roles, reachable: true, copy: (text) => writes.push(text) });
+    run.runner.copySubagents({ space, roles, reachable: true, copy: (text) => writes.push(text) });
+    assert.deepEqual(writes, [], label);
+    assert.deepEqual(run.calls, before, label);
+  }
 });

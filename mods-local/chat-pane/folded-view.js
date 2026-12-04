@@ -9,7 +9,7 @@
 // - Large rounded composer with round send button, hint, and ops-footer layout v4 below
 // Preserves hairline/pill looks (../_lib/look.js) and harness terminal text colors
 // (../_lib/harness-colors.js) on dark themes.
-import { div, svg } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, TextView, Textarea } from "gpui-base";
 import { HAIRLINE_SHAPES as S, isHairline } from "../_lib/look.js";
 import {
@@ -40,6 +40,12 @@ import {
 } from "../_lib/ops-footer.js";
 import { chatA2uiTheme, chatOpsFooterPalette, chatTokens } from "./chat-theme.js";
 import {
+  THREAD_CARD_FOOTER,
+  composerCardSize,
+  splitSentImages,
+  threadCardImageSize,
+} from "./image-attachments.js";
+import {
   READ_MAX_W,
   codeCopyText,
   codeMarkdown,
@@ -59,6 +65,8 @@ import {
   formatHm,
   formatWhen,
   promptPreview,
+  queuedCompactText,
+  queuedShownText,
   senderChipInfo,
   shortTip,
   thinkingSummaryLabel,
@@ -87,6 +95,10 @@ import {
   makeQuestionBinding,
   questionHeadMeta,
 } from "./question-card.js";
+
+// The split of a sent message into its text and its images lives in image-attachments.js
+// (no host import, so Node tests run it); thread-view.js takes it from here.
+export { splitSentImages };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -561,6 +573,113 @@ function renderToolGroupLine(t, mono, m, group, {
   );
 }
 
+// Theme token map for image input (ticket 486): Look C on chat-token themes, and matching
+// token-based surfaces and edges on obsidian-hairline, tokyo-pill, claude-dark and slate-glass.
+function imageLook(t, m) {
+  const c = chatTokens(t);
+  if (c.hasChat) {
+    return {
+      cardRadius: 12,
+      trayBg: c.muted,
+      trayBorder: c.border,
+      cardBg: c.surface,
+      cardBorder: c.borderStrong,
+      footerBorder: c.border,
+      mediaBg: c.code,
+      placeholderBg: c.muted,
+      iconColor: c.faint,
+      trayNameColor: c.strong,
+      threadNameColor: c.mutedForeground,
+      removeBg: c.surface,
+      removeBorder: c.borderStrong,
+      removeIcon: c.strong,
+      removeHoverBg: c.destructiveSoft,
+      removeHoverBorder: c.destructive,
+      pickBg: c.muted,
+      pickBorder: c.borderStrong,
+      pickHoverBg: c.accent,
+      pickHoverBorder: c.select,
+      pickIcon: c.accentForeground,
+      refusalBg: c.destructiveSoft,
+      refusalBorder: c.border,
+      refusalFg: c.destructive,
+    };
+  }
+  const surface = t.surface ?? t.raised ?? t.background;
+  const trayBg = t.chrome && t.chrome !== surface
+    ? t.chrome
+    : (t.canvas ?? t.background ?? surface);
+  const destructive = c.destructive ?? t.foreground;
+  const destructiveSoft = c.destructiveSoft ?? withAlpha(destructive, 0.12);
+  return {
+    cardRadius: m?.hairline ? (m.cardRadius ?? m.blockRadius ?? S.radius.card) : 12,
+    trayBg,
+    trayBorder: t.border,
+    cardBg: surface,
+    cardBorder: t.input ?? t.border,
+    footerBorder: t.border,
+    mediaBg: t.canvas ?? t.background ?? surface,
+    placeholderBg: t.raised ?? surface,
+    iconColor: t.dim ?? t.muted ?? t.foreground,
+    trayNameColor: t.foreground,
+    threadNameColor: t.muted ?? t.foreground,
+    removeBg: t.raised ?? surface,
+    removeBorder: t.input ?? t.border,
+    removeIcon: t.foreground,
+    removeHoverBg: destructiveSoft,
+    removeHoverBorder: destructive,
+    pickBg: t.raised ?? surface,
+    pickBorder: t.input ?? t.border,
+    pickHoverBg: t.hover ?? t.raised ?? surface,
+    pickHoverBorder: t.ring ?? t.accent ?? t.input ?? t.border,
+    pickIcon: m?.hairline ? t.foreground : (t.accent ?? t.foreground),
+    refusalBg: destructiveSoft,
+    refusalBorder: t.border,
+    refusalFg: destructive,
+  };
+}
+
+// Look C of image input in the thread: one image alone takes its own width (the whole card, with
+// its footer and border, at most the column width and 320 px high; the image keeps its aspect
+// ratio, is never scaled up, and sits in the middle of a card that is wider than it); two or three
+// sit side by side and wrap cleanly on a narrow pane. A copy that is not checked yet or gone
+// (`assetPath: null`) shows a small placeholder with the file name in every theme.
+export function renderThreadImages(t, m, images, rowId, colWidth = READ_MAX_W, { align = "end" } = {}) {
+  if (!Array.isArray(images) || images.length === 0) return null;
+  const look = imageLook(t, m);
+  const singleSize = images.length === 1 && images[0]?.assetPath ? images[0] : null;
+  const dim = threadCardImageSize(images.length, colWidth, singleSize);
+  const placeholderMaxW = Math.max(120, Math.min(colWidth, 260));
+  const row = h_flex().id(`${rowId}-images`).w_full().min_w(0).pt(6).gap(dim.gap)
+    .flex_wrap().items_start();
+  return (align === "start" ? row.justify_start() : row.justify_end())
+    .children(images.map((img, idx) => {
+      if (!img?.assetPath) {
+        return h_flex().id(`${rowId}-image-${idx}`).max_w(placeholderMaxW).min_w(0).flex_none()
+          .h(38).px(12).gap(8).items_center()
+          .rounded(look.cardRadius).bg(look.placeholderBg).border_1().border_color(look.cardBorder)
+          .tooltip(img?.name ?? "Image")
+          .child(svg("mods/chat-pane/image.svg").size(15).flex_none().text_color(look.iconColor))
+          .child(div().min_w(0).truncate().text_size(12).font_medium().text_color(look.threadNameColor).child(img?.name ?? "Image"));
+      }
+      const innerW = Math.max(1, dim.width - 2);
+      const imgW = Math.min(innerW, dim.imageWidth ?? innerW);
+      const imgH = Math.min(dim.height, dim.imageHeight ?? dim.height);
+      return v_flex().id(`${rowId}-image-${idx}`).w(dim.width).h(dim.outerHeight).flex_none()
+        .overflow_hidden().rounded(look.cardRadius).bg(look.cardBg).border_1().border_color(look.cardBorder)
+        .tooltip(img.name)
+        .child(
+          h_flex().w_full().h(dim.height).flex_none().items_center().justify_center().overflow_hidden().bg(look.mediaBg)
+            .child(image(img.assetPath).w(imgW).h(imgH).flex_none()),
+        )
+        .child(
+          h_flex().w_full().h(THREAD_CARD_FOOTER).flex_none().px(10).gap(6).items_center().border_t(1).border_color(look.footerBorder).bg(look.cardBg)
+            .child(svg("mods/chat-pane/image.svg").size(12).flex_none().text_color(look.iconColor))
+            .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(look.threadNameColor).child(img.name)),
+        );
+    }));
+}
+
 // --- Compact right-aligned user bubble (no sender chip) + hover Copy ---
 
 function renderUserBubbleRow(t, mono, m, {
@@ -574,6 +693,7 @@ function renderUserBubbleRow(t, mono, m, {
   copiedId = null,
   queuedLabel = null,
   mutedBubble = false,
+  resolveImage = null,
   onHoverMessage = null,
   onCopy = null,
   onOpenMenu = null,
@@ -592,36 +712,40 @@ function renderUserBubbleRow(t, mono, m, {
     ? (mutedBubble ? c.foreground : c.strong)
     : (colors?.userText ?? t.foreground);
   const bubbleMaxW = Math.max(200, Math.round(colWidth * 0.80));
-  const lines = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const { shownText, images } = splitSentImages(text, resolveImage);
+  const lines = shownText ? shownText.split("\n") : [];
   const isHovered = hoveredId === hoverId;
   const isCopied = copiedId === copyKey;
+  const imagesNode = renderThreadImages(t, m, images, rowId, colWidth);
 
-  let bubble = v_flex().id(`${rowId}-bubble`).max_w(bubbleMaxW).min_w(0).overflow_hidden()
-    .px(m.hairline ? 13 : 15).py(m.hairline ? 8 : 10).gap(2)
-    .rounded(m.bubbleRadius).bg(fill)
-    .border_1().border_color(border)
-    .when(mutedBubble && !c.hasChat, (el) => el.opacity(0.88))
-    .children(lines.map((line) => (
-      div().min_w(0).whitespace_normal()
-        .text_size(m.bodySize).line_height(1.52).text_color(userTextColor)
-        .child(line || " ")
-    )));
+  let bubble = lines.length > 0
+    ? v_flex().id(`${rowId}-bubble`).max_w(bubbleMaxW).min_w(0).overflow_hidden()
+      .px(m.hairline ? 13 : 15).py(m.hairline ? 8 : 10).gap(2)
+      .rounded(m.bubbleRadius).bg(fill)
+      .border_1().border_color(border)
+      .when(mutedBubble && !c.hasChat, (el) => el.opacity(0.88))
+      .children(lines.map((line) => (
+        div().min_w(0).whitespace_normal()
+          .text_size(m.bodySize).line_height(1.52).text_color(userTextColor)
+          .child(line || " ")
+      )))
+    : null;
 
-  if (onOpenMenu) {
+  if (bubble && onOpenMenu) {
     bubble = bubble.on_mouse_down("right", (event, cx) => {
       cx.stop_propagation();
-      onOpenMenu([{ label: "Copy message", text }], event);
+      onOpenMenu([{ label: "Copy message", text: shownText }], event);
     });
   }
 
   let row = v_flex().id(rowId).w_full().min_w(0).items_end().gap(3)
-    .child(
+    .when(Boolean(bubble), (rowEl) => rowEl.child(
       h_flex().w_full().min_w(0).justify_end().items_end().gap(6)
         .when(Boolean(onCopy), (el) => el.child(
           renderHoverCopyButton(t, m, {
             id: `${rowId}-copy`,
             copyKey,
-            text,
+            text: shownText,
             visible: isHovered,
             copied: isCopied,
             showLabel: false,
@@ -629,7 +753,8 @@ function renderUserBubbleRow(t, mono, m, {
           }),
         ))
         .child(bubble),
-    )
+    ))
+    .when(Boolean(imagesNode), (el) => el.child(imagesNode))
     .when(Boolean(queuedLabel), (el) => el.child(
       h_flex().id(`${rowId}-status`).flex_none().pr(6).gap(5).items_center()
         .child(div().size(5).flex_none().rounded_full().bg(c.hasChat ? c.liveLine : withAlpha(accent, 0.72)))
@@ -652,6 +777,7 @@ export function renderQueuedMessageRow(t, mono, m, item, {
   colors = null,
   hoveredId = null,
   copiedId = null,
+  resolveImage = null,
   onHoverMessage = null,
   onCopy = null,
   onOpenMenu = null,
@@ -670,6 +796,7 @@ export function renderQueuedMessageRow(t, mono, m, item, {
     copiedId,
     queuedLabel,
     mutedBubble: Boolean(queuedLabel),
+    resolveImage,
     onHoverMessage,
     onCopy,
     onOpenMenu,
@@ -773,12 +900,13 @@ export function renderFoldedTurnRow(t, mono, m, entry, {
   nowMs = Date.now(),
   colors = null,
   stateMark = null,
+  sent = null,
   onToggleTurn = null,
 } = {}) {
   const c = chatTokens(t);
   const { turn } = entry;
   const sender = senderChipInfo(turn);
-  const preview = promptPreview(turn);
+  const preview = promptPreview(turn, sent);
   const mark = stateMark ?? turnStateMark(entry, { isLatest, working, nowMs });
   const when = formatHm(turn.startedAt);
   const toolNote = entry.toolCount > 0 ? `${entry.toolCount} ${entry.toolCount === 1 ? "tool" : "tools"}` : "";
@@ -1299,6 +1427,8 @@ export function renderOpenedTurnBoxes(t, mono, m, entry, {
   pulseOn = true,
   reduceMotion = false,
   questionCtx = null,
+  resolveImage = null,
+  sent = null,
   onToggleTurn = null,
   onToggleGroup = null,
   onToggleCall = null,
@@ -1311,7 +1441,7 @@ export function renderOpenedTurnBoxes(t, mono, m, entry, {
   const c = chatTokens(t);
   const { turn } = entry;
   const sender = senderChipInfo(turn);
-  const preview = promptPreview(turn);
+  const preview = promptPreview(turn, sent);
   const mark = turnStateMark(entry, { isLatest, working, nowMs });
   const when = formatWhen(turn.startedAt, nowMs);
   const innerWidth = Math.max(220, isLatest ? colWidth : colWidth - 16);
@@ -1328,6 +1458,7 @@ export function renderOpenedTurnBoxes(t, mono, m, entry, {
         colors,
         hoveredId,
         copiedId,
+        resolveImage,
         onHoverMessage,
         onCopy,
         onOpenMenu,
@@ -1468,13 +1599,15 @@ export function renderOpenedTurnBoxes(t, mono, m, entry, {
         rowId: `fh-q-${turn.id}-${qi}`,
         hoverId: `queued-att:${turn.id}:${qi}`,
         copyKey: `copy-qatt-${turn.id}-${qi}`,
-        text: q.text,
+        // A queued Claude Code entry: the text inside its paste envelope, as for a turn.
+        text: queuedShownText(q, sent),
         colWidth: innerWidth,
         colors,
         hoveredId,
         copiedId,
         queuedLabel: "queued",
         mutedBubble: true,
+        resolveImage,
         onHoverMessage,
         onCopy,
         onOpenMenu,
@@ -1484,7 +1617,7 @@ export function renderOpenedTurnBoxes(t, mono, m, entry, {
       v_flex().w_full().min_w(0).gap(2).pl(10).border_l(2).border_color(c.hasChat ? c.borderStrong : withAlpha(t.border, 0.7))
         .children(queuedAttachments.map((q, qi) => h_flex().id(`fh-q-${turn.id}-${qi}`).gap(6).items_start()
           .child(div().flex_none().font_family(mono).text_size(m.labelSize).text_color(c.hasChat ? c.faint : t.dim).child(formatHm(q.at)))
-          .child(div().flex_1().min_w(0).whitespace_normal().text_size(m.metaSize).text_color(c.hasChat ? c.mutedForeground : t.muted).child(q.text)))),
+          .child(div().flex_1().min_w(0).whitespace_normal().text_size(m.metaSize).text_color(c.hasChat ? c.mutedForeground : t.muted).child(queuedCompactText(q, sent))))),
     ));
 
   if (isLatest) {
@@ -1614,7 +1747,84 @@ function renderPickedStopNotice(c, stopNotice) {
     .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(fg).child(stopNotice.text));
 }
 
-function renderPickedChatModeComposer(c, mono, {
+// Look C of image input (ticket 486): a tray of cards above the input, each with a remove
+// control. Shrinks and wraps on narrow panes (360 px) so three cards and every remove control stay
+// reachable. A copy with `assetPath: null` (unchecked or gone) shows the small placeholder icon
+// with its file name in the footer.
+export function renderComposerImages(t, m, images, { busy = false, onRemoveImage = null, paneWidth = 800, wrapPadX = 24 } = {}) {
+  if (!Array.isArray(images) || images.length === 0) return null;
+  const look = imageLook(t, m);
+  const dim = composerCardSize(images.length, paneWidth, wrapPadX);
+  const imgW = Math.max(1, dim.width - 2);
+  const removeIconSize = dim.removeSize >= 22 ? 12 : 11;
+  return h_flex().id("fh-composer-images").w_full().min_w(0)
+    .px(dim.padX).py(7).gap(dim.gap).flex_wrap().items_center()
+    .bg(look.trayBg).border_b(1).border_color(look.trayBorder)
+    .children(images.map((img, idx) => (
+      v_flex().id(`fh-comp-image-${idx}`).relative().w(dim.width).h(dim.height).flex_none()
+        .rounded(look.cardRadius).overflow_hidden().border_1().border_color(look.cardBorder).bg(look.cardBg)
+        .tooltip(img.name)
+        .child(
+          h_flex().w_full().h(dim.imageHeight).items_center().justify_center().overflow_hidden()
+            .bg(img.assetPath ? look.mediaBg : look.placeholderBg)
+            .child(img.assetPath
+              ? image(img.assetPath).w(imgW).h(dim.imageHeight)
+              : svg("mods/chat-pane/image.svg").size(16).flex_none().text_color(look.iconColor)),
+        )
+        .child(
+          h_flex().w_full().h(dim.footerHeight).px(7).gap(5).items_center()
+            .border_t(1).border_color(look.footerBorder).bg(look.cardBg)
+            .child(svg("mods/chat-pane/image.svg").size(11).flex_none().text_color(look.iconColor))
+            .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(look.trayNameColor).child(img.name)),
+        )
+        .when(!busy && Boolean(onRemoveImage), (card) => card.child(
+          h_flex().id(`fh-comp-image-rm-${idx}`).absolute().top(dim.removeInset).right(dim.removeInset)
+            .w(dim.removeSize).h(dim.removeSize).items_center().justify_center()
+            .rounded_full().bg(look.removeBg).border_1().border_color(look.removeBorder)
+            .cursor_pointer()
+            .hover((st) => st.bg(look.removeHoverBg).border_color(look.removeHoverBorder))
+            .tooltip(`Remove ${img.name}`)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              onRemoveImage(idx, cx);
+            })
+            .child(svg("mods/workspace-chrome/x.svg").size(removeIconSize).flex_none().text_color(look.removeIcon)),
+        ))
+    )));
+}
+
+export function renderImageRefusal(t, m, line) {
+  if (!line) return null;
+  const look = imageLook(t, m);
+  return h_flex().id("fh-image-refusal").w_full().min_w(0).px(16).py(5).gap(7).items_center()
+    .bg(look.refusalBg).border_t(1).border_color(look.refusalBorder)
+    .child(div().w(6).h(6).flex_none().rounded_full().bg(look.refusalFg))
+    .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(look.refusalFg).child(line));
+}
+
+export function renderImagePickButton(t, m, { size = 32, iconSize = 16, imageBusy = false, onPickImage = null } = {}) {
+  const look = imageLook(t, m);
+  return h_flex().id("fh-image-pick-btn").flex_none()
+    .w(size).h(size).items_center().justify_center()
+    .rounded_full().bg(look.pickBg).border_1().border_color(look.pickBorder)
+    .tooltip(imageBusy ? "Adding the image\u2026" : "Add images (or paste one with Ctrl+V)")
+    .when(!imageBusy && Boolean(onPickImage), (btn) => btn
+      .cursor_pointer()
+      .hover((st) => st.bg(look.pickHoverBg).border_color(look.pickHoverBorder))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        onPickImage(cx);
+      }))
+    .child(
+      imageBusy
+        ? svg("mods/workspace-chrome/spinner.svg").size(Math.max(12, iconSize - 2)).flex_none().text_color(look.pickIcon).spin(900)
+        : svg("mods/chat-pane/image.svg").size(iconSize).flex_none().text_color(look.pickIcon),
+    );
+}
+
+function renderPickedChatModeComposer(t, c, mono, m, {
   composer,
   target,
   canSend = false,
@@ -1632,6 +1842,12 @@ function renderPickedChatModeComposer(c, mono, {
   showStop = false,
   stopping = false,
   stopNotice = null,
+  imageInput = false,
+  composerImages = [],
+  imageRefusal = null,
+  imageBusy = false,
+  onPickImage = null,
+  onRemoveImage = null,
   onSend = null,
   onStop = null,
   onTerminal = null,
@@ -1645,16 +1861,23 @@ function renderPickedChatModeComposer(c, mono, {
     ? (mac ? "Queue the message (Enter or Cmd+Enter)" : "Queue the message (Enter or Ctrl+Enter)")
     : composerSendTooltip(mac);
   const checkAllowed = typeof canSendLive === "function" ? canSendLive : canSend;
+  const hasImages = imageInput && Array.isArray(composerImages) && composerImages.length > 0;
   const hasText = safeComposerText(composer).trim().length > 0;
-  const sendReady = canSend && hasText;
+  const sendReady = canSend && (hasText || hasImages) && !imageBusy;
   const sendActive = sendReady || sending;
   const sendBtnBg = sendActive ? c.primary : c.secondary;
   const sendBtnFg = sendActive ? c.primaryForeground : c.mutedForeground;
   const trayBar = renderPickedComposerTray(c, mono, tray, paneWidth);
   const stopStatusRow = renderPickedStopNotice(c, stopNotice);
+  // The narrow-pane gutter only with image input (its tray); else the composer of 6c55e1f.
+  const wrapPadX = imageInput && paneWidth > 0 && paneWidth < 460 ? 10 : 24;
+  const imagesTray = hasImages
+    ? renderComposerImages(t, m, composerImages, { busy: sending || imageBusy, onRemoveImage, paneWidth, wrapPadX })
+    : null;
+  const refusalRow = imageInput ? renderImageRefusal(t, m, imageRefusal) : null;
 
   return h_flex().id("fh-composer-wrap").flex_none().w_full().min_w(0)
-    .justify_center().px(24).pt(10).pb(14)
+    .justify_center().px(wrapPadX).pt(10).pb(14)
     .bg(c.background)
     .child(
       v_flex().w_full().max_w(READ_MAX_W).min_w(0).gap(6)
@@ -1697,14 +1920,16 @@ function renderPickedChatModeComposer(c, mono, {
             .border_1().border_color(composerFocused ? c.select : c.input)
             .on_click((_e, _cx) => { try { composer?.focus(); } catch { /* ignore */ } })
             .when(Boolean(trayBar), (el) => el.child(trayBar))
+            .when(Boolean(imagesTray), (el) => el.child(imagesTray))
             .child(
-              div().w_full().min_w(0).px(18).pt(14).pb(2)
+              div().w_full().min_w(0).px(18).pt(imagesTray ? 10 : 14).pb(2)
                 .key_context(COMPOSER_KEY_CONTEXT)
                 .on_action(COMPOSER_SUBMIT_ACTION, (_event, cx) => {
                   cx?.stop_propagation?.();
                   handleComposerSubmit({
                     canSend: checkAllowed,
                     text: safeComposerText(composer),
+                    hasImages,
                     onSend,
                     cx,
                   });
@@ -1713,14 +1938,19 @@ function renderPickedChatModeComposer(c, mono, {
                   handleComposerKeyDown(event, cx, {
                     canSend: checkAllowed,
                     getText: () => safeComposerText(composer),
+                    hasImages,
                     onSend,
                   });
                 })
                 .child(Textarea.new(composer).w_full().text_size(15).line_height(1.6).text_color(c.foreground)),
             )
+            .when(Boolean(refusalRow), (el) => el.child(refusalRow))
             .child(
               h_flex().id("fh-composer-actions").w_full().min_w(0)
-                .pl(18).pr(12).pt(4).pb(12).gap(10).items_center()
+                .pl(imageInput ? 14 : 18).pr(12).pt(refusalRow ? 6 : 4).pb(imageInput ? 10 : 12).gap(10).items_center()
+                .when(imageInput, (el) => el.child(
+                  renderImagePickButton(t, m, { size: 32, iconSize: 16, imageBusy, onPickImage }),
+                ))
                 .child(
                   disabledReason
                     ? div().flex_1().min_w(0).truncate().text_size(12).text_color(c.mutedForeground)
@@ -1801,6 +2031,12 @@ export function renderChatModeComposer(t, mono, m, {
   showStop = false,
   stopping = false,
   stopNotice = null,
+  imageInput = false,
+  composerImages = [],
+  imageRefusal = null,
+  imageBusy = false,
+  onPickImage = null,
+  onRemoveImage = null,
   onSend = null,
   onStop = null,
   onTerminal = null,
@@ -1818,7 +2054,7 @@ export function renderChatModeComposer(t, mono, m, {
           ? "Blocked — answer above, or open the terminal."
           : "Blocked — answer the question in the terminal first.";
   if (c.hasChat) {
-    return renderPickedChatModeComposer(c, mono, {
+    return renderPickedChatModeComposer(t, c, mono, m, {
       composer,
       target,
       canSend,
@@ -1836,6 +2072,12 @@ export function renderChatModeComposer(t, mono, m, {
       showStop,
       stopping,
       stopNotice,
+      imageInput,
+      composerImages,
+      imageRefusal,
+      imageBusy,
+      onPickImage,
+      onRemoveImage,
       onSend,
       onStop,
       onTerminal,
@@ -1847,14 +2089,24 @@ export function renderChatModeComposer(t, mono, m, {
   const solidBg = c.hasChat ? c.primary : (t.solid ?? t.accent);
   const solidFg = c.hasChat ? c.primaryForeground : (t.solid_foreground ?? t.accent_foreground);
   const sendIconSize = m.hairline ? 14 : 15;
+  const hasImages = imageInput && Array.isArray(composerImages) && composerImages.length > 0;
   const hasText = safeComposerText(composer).trim().length > 0;
-  const sendReady = canSend && hasText;
+  const sendReady = canSend && (hasText || hasImages) && !imageBusy;
   const sendActive = sendReady || sending;
   const sendBtnBg = sendActive ? solidBg : (c.hasChat ? c.secondary : withAlpha(solidBg, 0.28));
   const sendBtnFg = sendActive ? solidFg : (c.hasChat ? c.mutedForeground : solidFg);
+  // The narrow-pane gutter and the hidden hint only with image input (its picker button takes
+  // the room); macOS, Windows and agy chats keep the composer and the send hint of 6c55e1f.
+  const hideHint = imageInput && paneWidth > 0 && paneWidth < 520;
+  const wrapPadX = imageInput && paneWidth > 0 && paneWidth < 460 ? 10 : m.threadPadX;
+  const imagesTray = hasImages
+    ? renderComposerImages(t, m, composerImages, { busy: sending || imageBusy, onRemoveImage, paneWidth, wrapPadX })
+    : null;
+  const refusalRow = imageInput ? renderImageRefusal(t, m, imageRefusal) : null;
+  const padX = m.hairline ? 14 : 16;
 
   return h_flex().id("fh-composer-wrap").flex_none().w_full().min_w(0)
-    .justify_center().px(m.threadPadX).pt(6).pb(m.hairline ? 8 : 10)
+    .justify_center().px(wrapPadX).pt(6).pb(m.hairline ? 8 : 10)
     .bg(c.hasChat ? c.background : t.background)
     .child(
       v_flex().w_full().max_w(READ_MAX_W).min_w(0).gap(6)
@@ -1891,21 +2143,21 @@ export function renderChatModeComposer(t, mono, m, {
             )),
         ))
         .child(
-          v_flex().id("fh-composer-box").w_full().min_w(0)
-            .px(m.hairline ? 14 : 16).pt(m.hairline ? 10 : 12).pb(m.hairline ? 8 : 10)
-            .gap(m.hairline ? 6 : 8)
+          v_flex().id("fh-composer-box").w_full().min_w(0).overflow_hidden()
             .rounded(m.inputRadius)
             .bg(c.hasChat ? c.surface : (m.hairline ? (t.surface ?? t.canvas) : (t.surface ?? t.raised)))
             .border_1().border_color(c.hasChat ? c.input : (t.input ?? t.border))
             .on_click((_e, _cx) => { try { composer?.focus(); } catch { /* ignore */ } })
+            .when(Boolean(imagesTray), (el) => el.child(imagesTray))
             .child(
-              div().w_full().min_w(0)
+              div().w_full().min_w(0).px(padX).pt(imagesTray ? 8 : (m.hairline ? 10 : 12)).pb(m.hairline ? 4 : 6)
                 .key_context(COMPOSER_KEY_CONTEXT)
                 .on_action(COMPOSER_SUBMIT_ACTION, (_event, cx) => {
                   cx?.stop_propagation?.();
                   handleComposerSubmit({
                     canSend: checkAllowed,
                     text: safeComposerText(composer),
+                    hasImages,
                     onSend,
                     cx,
                   });
@@ -1914,21 +2166,38 @@ export function renderChatModeComposer(t, mono, m, {
                   handleComposerKeyDown(event, cx, {
                     canSend: checkAllowed,
                     getText: () => safeComposerText(composer),
+                    hasImages,
                     onSend,
                   });
                 })
                 .child(Textarea.new(composer).w_full().text_size(m.bodySize).text_color(c.hasChat ? c.foreground : t.foreground)),
             )
+            .when(Boolean(refusalRow), (el) => el.child(refusalRow))
             .child(
-              h_flex().w_full().min_w(0).gap(10).items_center().justify_between()
+              h_flex().id("fh-composer-actions").w_full().min_w(0)
+                .pl(imageInput ? (m.hairline ? 10 : 12) : padX).pr(imageInput ? (m.hairline ? 10 : 12) : padX)
+                .pt(refusalRow ? 6 : 2).pb(m.hairline ? 8 : 10)
+                .gap(10).items_center().justify_between()
+                .when(imageInput, (el) => el.child(
+                  renderImagePickButton(t, m, { size: m.sendSize, iconSize: m.hairline ? 14 : 15, imageBusy, onPickImage }),
+                ))
                 .child(
-                  div().flex_1().min_w(0).truncate()
-                    .when(m.hairline, (el) => el.font_family(mono))
-                    .text_size(m.labelSize)
-                    .text_color(c.hasChat ? (disabledReason ? c.mutedForeground : c.faint) : (disabledReason ? t.muted : t.dim))
-                    .child(disabledReason || sendHint),
+                  disabledReason
+                    ? div().flex_1().min_w(0).truncate()
+                      .when(m.hairline, (el) => el.font_family(mono))
+                      .text_size(m.labelSize)
+                      .text_color(c.hasChat ? c.mutedForeground : t.muted)
+                      .tooltip(disabledReason)
+                      .child(disabledReason)
+                    : (hideHint
+                      ? div().flex_1().min_w(0)
+                      : div().flex_1().min_w(0).truncate()
+                        .when(m.hairline, (el) => el.font_family(mono))
+                        .text_size(m.labelSize)
+                        .text_color(c.hasChat ? c.faint : t.dim)
+                        .child(sendHint)),
                 )
-                .when(Boolean(disabledReason), (el) => el.child(
+                .when(Boolean(disabledReason) && !hideHint, (el) => el.child(
                   div().flex_none().when(m.hairline, (x) => x.font_family(mono))
                     .text_size(m.labelSize).text_color(c.hasChat ? c.faint : t.dim).child(sendHint),
                 ))

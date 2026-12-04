@@ -4,7 +4,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { execFileSync } from "node:child_process";
-import { DraftLaunch, draftTabToClose, launchAgentChat } from "../startup.js";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DraftLaunch, draftTabToClose, launchAgentChat, launchArgv } from "../startup.js";
+import { createSentRecord, beginSentMessage, endSentMessage, findSentMessage } from "../image-attachments.js";
+import { PI_PROFILE_READER_SCRIPT, parsePiProfile } from "../draft-options.js";
 import { bindTarget, resolveBoundTarget } from "../target.js";
 import { deliveryPlan } from "../../_lib/deliver.js";
 import { sendMessage } from "../../_lib/send.js";
@@ -30,7 +35,7 @@ registerHooks({
     ` };
   },
 });
-const { prepareSession } = await import("../host.js");
+const { prepareSession, readPiProfile } = await import("../host.js");
 
 const UUID = "0d5c4e6a-2f1b-4c9e-9a57-3b2f8e1c7d40";
 const DRAFT = "7e1f0c2a-9b3d-4e5f-8a6b-1c2d3e4f5a6b";
@@ -341,4 +346,347 @@ test("a first Send starts nothing when the agent command holds --: no claim, no 
     // The card shows a reason (any words).
     assert.ok(typeof draft.error === "string" && draft.error.trim(), key);
   }
+});
+
+test("launchArgv puts chosen options before --, adds none for Default, and adds no duplicate of options in run", () => {
+  const piSession = { id: UUID, extension: "/app-home/mods/chat-pane/pi-session.js" };
+  const claudeSession = { id: UUID, hook: null };
+  const piBase = ["pi", "--session-id", UUID, "--extension", piSession.extension, "--"];
+  const claudeBase = ["claude", "--session-id", UUID, "--"];
+
+  // Default (null): matches the pre-change base argv with no option added.
+  assert.deepEqual(launchArgv(["pi"], "pi", piSession, { model: null, thinking: null }), piBase);
+  assert.deepEqual(launchArgv(["claude"], "claude", claudeSession, { model: null, effort: null }), claudeBase);
+
+  // Chosen Pi options stand before --.
+  assert.deepEqual(
+    launchArgv(["pi"], "pi", piSession, {
+      model: "openai-codex/gpt-6.2-sol",
+      thinking: "high",
+      offeredModels: ["openai-codex/gpt-6.2-sol"],
+    }),
+    ["pi", "--session-id", UUID, "--extension", piSession.extension, "--model", "openai-codex/gpt-6.2-sol", "--thinking", "high", "--"],
+  );
+
+  // Chosen Claude Code options stand before --.
+  assert.deepEqual(
+    launchArgv(["claude"], "claude", claudeSession, { model: "sonnet", effort: "high" }),
+    ["claude", "--session-id", UUID, "--model", "sonnet", "--effort", "high", "--"],
+  );
+
+  // Options already present in run (--flag or --flag=) are never duplicated.
+  const piWithModel = launchArgv(["pi", "--model", "p/fixed"], "pi", piSession, {
+    model: "p/other",
+    thinking: "low",
+    offeredModels: ["p/other"],
+  });
+  assert.deepEqual(piWithModel.filter((a) => a === "--model" || a.startsWith("--model=")), ["--model"]);
+  assert.equal(piWithModel[piWithModel.indexOf("--model") + 1], "p/fixed");
+  assert.equal(piWithModel[piWithModel.indexOf("--thinking") + 1], "low");
+
+  const piWithEq = launchArgv(["pi", "--model=p/fixed", "--thinking=medium"], "pi", piSession, {
+    model: "p/other",
+    thinking: "max",
+    offeredModels: ["p/other"],
+  });
+  assert.deepEqual(piWithEq.filter((a) => a === "--model" || a.startsWith("--model=")), ["--model=p/fixed"]);
+  assert.deepEqual(piWithEq.filter((a) => a === "--thinking" || a.startsWith("--thinking=")), ["--thinking=medium"]);
+
+  const claudeWithEffort = launchArgv(["claude", "--effort=low"], "claude", claudeSession, { model: "opus", effort: "max" });
+  assert.deepEqual(claudeWithEffort.filter((a) => a === "--effort" || a.startsWith("--effort=")), ["--effort=low"]);
+  assert.equal(claudeWithEffort[claudeWithEffort.indexOf("--model") + 1], "opus");
+});
+
+test("launchArgv adds no option for a value that the draft did not offer", () => {
+  const piSession = { id: UUID, extension: "/app-home/mods/chat-pane/pi-session.js" };
+  const claudeSession = { id: UUID, hook: null };
+  const piBase = ["pi", "--session-id", UUID, "--extension", piSession.extension, "--"];
+  const claudeBase = ["claude", "--session-id", UUID, "--"];
+
+  assert.deepEqual(launchArgv(["pi"], "pi", piSession, { model: "p/not-offered", thinking: "turbo", offeredModels: ["p/offered"] }), piBase);
+  assert.deepEqual(launchArgv(["pi"], "pi", piSession, { model: "p/offered" }), piBase);
+  assert.deepEqual(launchArgv(["claude"], "claude", claudeSession, { model: "p/other", effort: "extreme" }), claudeBase);
+});
+
+test("parsePiProfile drops invalid model IDs and caps the list at 200 entries", () => {
+  const okMax = `p/${"b".repeat(198)}`;
+  const parsed = parsePiProfile({
+    defaultThinkingLevel: "turbo",
+    enabledModels: [
+      "p/ok",
+      "p/has\x00null",
+      "p/has space",
+      "-flag",
+      "*sonnet*",
+      `p/${"a".repeat(199)}`,
+      okMax,
+    ],
+  });
+  assert.deepEqual(parsed.models, ["p/ok", okMax]);
+  assert.equal(parsed.defaultThinking, null);
+
+  const capped = parsePiProfile({
+    defaultProvider: "p",
+    defaultModel: "m210",
+    enabledModels: Array.from({ length: 220 }, (_, i) => `p/m${i}`),
+  });
+  assert.equal(capped.models.length, 200);
+  assert.equal(capped.models[0], "p/m210");
+});
+
+test("Pi profile reader returns enabledModels with profile default first from a scratch profile folder", async () => {
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "chat-pane-pi-profile-"));
+  try {
+    const profileDir = path.join(scratch, "profile");
+    const envDir = path.join(scratch, "env-profile");
+    const homeAgentDir = path.join(scratch, ".pi", "agent");
+    const binDir = path.join(scratch, "bin");
+    mkdirSync(profileDir, { recursive: true });
+    mkdirSync(envDir, { recursive: true });
+    mkdirSync(homeAgentDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    // 1. Launcher PI_CODING_AGENT_DIR wins; default model is moved to the front of enabledModels.
+    writeFileSync(path.join(profileDir, "settings.json"), JSON.stringify({
+      defaultProvider: "acme",
+      defaultModel: "beta",
+      defaultThinkingLevel: "high",
+      enabledModels: ["acme/alpha", "acme/beta", "other/gamma", "acme/alpha"],
+    }));
+    const launcher = path.join(binDir, "pi-launcher");
+    writeFileSync(launcher, `#!/bin/sh\nexport PI_CODING_AGENT_DIR=${profileDir}\nexit 99\n`);
+    chmodSync(launcher, 0o755);
+
+    const runReader = (cmd, extraEnv = {}) => {
+      const stdout = execFileSync("python3", ["-I", "-c", PI_PROFILE_READER_SCRIPT, cmd], {
+        encoding: "utf8",
+        env: { HOME: scratch, PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}`, ...extraEnv },
+      });
+      return parsePiProfile(stdout);
+    };
+
+    writeFileSync(path.join(envDir, "settings.json"), JSON.stringify({
+      enabledModels: ["envp/m1"],
+    }));
+    const fromLauncher = runReader("pi-launcher", { PI_CODING_AGENT_DIR: envDir });
+    assert.deepEqual(fromLauncher.models, ["acme/beta", "acme/alpha", "other/gamma"]);
+    assert.equal(fromLauncher.defaultModel, "acme/beta");
+    assert.equal(fromLauncher.defaultThinking, "high");
+
+    // 2. Fallback to PI_CODING_AGENT_DIR env when launcher has no PI_CODING_AGENT_DIR line.
+    const plainLauncher = path.join(binDir, "plain-pi");
+    writeFileSync(plainLauncher, "#!/bin/sh\nexit 99\n");
+    chmodSync(plainLauncher, 0o755);
+    assert.deepEqual(runReader("plain-pi", { PI_CODING_AGENT_DIR: envDir }).models, ["envp/m1"]);
+    // A relative profile folder depends on the start folder of the agent: no guess, Default only.
+    assert.deepEqual(runReader("plain-pi", { PI_CODING_AGENT_DIR: "env-profile" }).models, []);
+
+    // 3. Fallback to ~/.pi/agent when neither launcher nor env sets PI_CODING_AGENT_DIR.
+    writeFileSync(path.join(homeAgentDir, "settings.json"), JSON.stringify({
+      enabledModels: ["homep/h1"],
+    }));
+    assert.deepEqual(runReader("plain-pi").models, ["homep/h1"]);
+
+    // 4. Missing or unreadable profile falls back with no model and no throw.
+    const missing = runReader("plain-pi", { PI_CODING_AGENT_DIR: path.join(scratch, "does-not-exist") });
+    assert.deepEqual(missing.models, []);
+
+    // 5. Remote space executes the reader on the space's machine.
+    host.calls = [];
+    host.execResult = {
+      code: 0,
+      stdout: JSON.stringify({ enabledModels: ["rem/a"] }),
+      stderr: "",
+    };
+    const remote = await readPiProfile("otherbox", ["pi"]);
+    assert.deepEqual(remote.models, ["rem/a"]);
+    const remoteExec = host.calls.find((c) => c[0] === "exec");
+    assert.equal(remoteExec?.[3]?.on, "otherbox");
+    host.execResult = null;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("a draft with images starts no agent when a kept copy fails its check, placement changes, verify is missing, or the space is on another machine", async () => {
+  const img = {
+    path: "/app-home/data/chat-pane/images/img-1-abcdef.png",
+    name: "Pasted image",
+    bytes: 128,
+    type: "png",
+    sha256: "a".repeat(64),
+  };
+
+  // 1. Local draft whose kept copy fails verification right before tab.new: no tab.new, and a retry succeeds.
+  const localCalls = [];
+  const localDraft = new DraftLaunch({
+    pending: pending("pi", ["pi"]),
+    ...io({
+      command: async (name) => {
+        localCalls.push(name);
+        return name === "tab.new" ? { space: "sp1", tab: opened.tab, terminal: opened.terminal } : { pane: "p9" };
+      },
+    }),
+  });
+  const badVerify = await localDraft.send("check this", {}, {
+    images: [img],
+    verify: async () => false,
+  });
+  assert.ok(typeof badVerify.refusal === "string" && badVerify.refusal.length > 0);
+  assert.deepEqual(localCalls.filter((c) => c === "tab.new"), []);
+  const retry = await localDraft.send("check this", {}, {
+    images: [img],
+    verify: async () => true,
+  });
+  assert.equal(retry.ok, true);
+
+  // 2. Remote draft with an image: refused with no tab.new.
+  const remoteCalls = [];
+  const remoteSpace = { id: "otherbox/sp1", machine: "otherbox" };
+  const remoteDraft = new DraftLaunch({
+    pending: { ...pending("claude", ["claude"]), space: remoteSpace },
+    ...io({
+      ...placeIn(remoteSpace.id, "otherbox"),
+      command: async (name) => {
+        remoteCalls.push(name);
+        return name === "tab.new" ? { space: remoteSpace.id, tab: "otherbox/tab8", terminal: "otherbox/t8" } : { pane: "otherbox/p9" };
+      },
+    }),
+  });
+  const remoteRefused = await remoteDraft.send("check this", {}, {
+    images: [img],
+    verify: async () => true,
+  });
+  assert.ok(typeof remoteRefused.refusal === "string" && remoteRefused.refusal.length > 0);
+  assert.deepEqual(remoteCalls.filter((c) => c === "tab.new"), []);
+
+  // 3. Placement changes while verify waits: no tab.new.
+  let panesNow = [draftPane, opened];
+  const movedCalls = [];
+  const movedDraft = new DraftLaunch({
+    pending: pending("pi", ["pi"]),
+    ...io({
+      listPanes: () => panesNow,
+      command: async (name) => {
+        movedCalls.push(name);
+        return name === "tab.new" ? { space: "sp1", tab: opened.tab, terminal: opened.terminal } : { pane: "p9" };
+      },
+    }),
+  });
+  await movedDraft.send("check this", {}, {
+    images: [img],
+    verify: async () => {
+      panesNow = [opened];
+      return true;
+    },
+  });
+  assert.deepEqual(movedCalls.filter((c) => c === "tab.new"), []);
+
+  // 4. Images without a verify function: launchAgentChat refuses with no tab.new.
+  const noVerifyCalls = [];
+  await launchAgentChat({
+    pending: pending("pi", ["pi"]),
+    text: "check this",
+    images: [img],
+    ...io({
+      command: async (name) => {
+        noVerifyCalls.push(name);
+        return name === "tab.new" ? { space: "sp1", tab: opened.tab, terminal: opened.terminal } : { pane: "p9" };
+      },
+    }),
+  });
+  assert.deepEqual(noVerifyCalls.filter((c) => c === "tab.new"), []);
+});
+
+test("a draft first Send with images puts the message, an empty line, and [image: <path>] lines in task and records them", async () => {
+  const img1 = {
+    path: "/app-home/data/chat-pane/images/img-1000-abcdef.png",
+    name: "Pasted image",
+    bytes: 256,
+    type: "png",
+    sha256: "b".repeat(64),
+  };
+  const img2 = {
+    path: "/app-home/data/chat-pane/images/img-1001-123456-shot.jpg",
+    name: "shot.jpg",
+    bytes: 512,
+    type: "jpeg",
+    sha256: "c".repeat(64),
+  };
+
+  // Text + two images: task has text, empty line, and one [image: <path>] line per copy.
+  let tabArgs = null;
+  const sent = createSentRecord();
+  const draft = new DraftLaunch({
+    pending: pending("pi", ["pi"]),
+    ...io({
+      command: async (name, args) => {
+        if (name === "tab.new") {
+          tabArgs = args;
+          return { space: "sp1", tab: opened.tab, terminal: opened.terminal };
+        }
+        return { pane: "p9" };
+      },
+    }),
+  });
+  await draft.send("What is in these?", {}, {
+    images: [img1, img2],
+    verify: async () => true,
+    beginSent: (entry) => beginSentMessage(sent, entry),
+    endSent: (token, delivered) => endSentMessage(sent, token, delivered),
+  });
+  const expectedTask = `What is in these?\n\n[image: ${img1.path}]\n[image: ${img2.path}]`;
+  assert.equal(tabArgs.task, expectedTask);
+  const recorded = findSentMessage(sent, opened.terminal, expectedTask);
+  assert.deepEqual(recorded?.paths, [img1.path, img2.path]);
+
+  // Image-only draft (empty composer text): task holds only the [image: <path>] line.
+  let imageOnlyTask = null;
+  const imageOnly = new DraftLaunch({
+    pending: pending("claude", ["claude"]),
+    ...io({
+      command: async (name, args) => {
+        if (name === "tab.new") {
+          imageOnlyTask = args.task;
+          return { space: "sp1", tab: opened.tab, terminal: opened.terminal };
+        }
+        return { pane: "p9" };
+      },
+    }),
+  });
+  await imageOnly.send("", {}, {
+    images: [img1],
+    verify: async () => true,
+  });
+  assert.equal(imageOnlyTask, `[image: ${img1.path}]`);
+
+  // Text starting with U+0085 (trimmed by Rust str::trim): tab.new task and sent record match.
+  let nelTask = null;
+  let nelRecordedText = null;
+  const nelSent = createSentRecord();
+  const nelDraft = new DraftLaunch({
+    pending: pending("pi", ["pi"]),
+    ...io({
+      command: async (name, args) => {
+        if (name === "tab.new") {
+          nelTask = args.task;
+          return { space: "sp1", tab: opened.tab, terminal: opened.terminal };
+        }
+        return { pane: "p9" };
+      },
+    }),
+  });
+  await nelDraft.send("\u0085What is in this?", {}, {
+    images: [img1],
+    verify: async () => true,
+    beginSent: (entry) => {
+      nelRecordedText = entry.text;
+      return beginSentMessage(nelSent, entry);
+    },
+    endSent: (token, delivered) => endSentMessage(nelSent, token, delivered),
+  });
+  const expectedNel = `What is in this?\n\n[image: ${img1.path}]`;
+  assert.equal(nelTask, expectedNel);
+  assert.equal(nelRecordedText, nelTask);
+  assert.deepEqual(findSentMessage(nelSent, opened.terminal, expectedNel)?.paths, [img1.path]);
 });

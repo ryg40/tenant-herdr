@@ -193,9 +193,11 @@ export function tone(t, status) {
   return t[status] ?? t.unknown;
 }
 
-// What Start says, with a note while the last press left the handoff command on the clipboard.
+// What Start says, with a note while the last press left text on the clipboard.
 function withCopied(rs, text) {
-  return rs?.handoffCopied ? `${text} · handoff command copied` : text;
+  if (rs?.handoffCopied) return `${text} · handoff command copied`;
+  if (rs?.roleModelsCopied) return `${text} · role models copied`;
+  return text;
 }
 
 export default class Spaces extends View {
@@ -816,16 +818,36 @@ export default class Spaces extends View {
       );
   }
 
+  clipboardWriter(cx) {
+    // The click's cx is good only inside the click; a command of the Start answer comes after it.
+    let click = cx;
+    const copy = (text) => (click ? click.write_to_clipboard(text) : this.copyLater(text));
+    return { copy, finish: () => { click = null; } };
+  }
+
   startRoleSet(space, cx) {
     if (!space) return;
     const roles = readSpaceRoles(shared, space.id);
     const helper = helperCommandFromLayout(layout(), MOD_NAME);
     const reachable = this.isSpaceReachable(space);
-    // The click's cx is good only inside the click; a command of the Start answer comes after it.
-    let click = cx;
-    const copy = (text) => (click ? click.write_to_clipboard(text) : this.copyLater(text));
-    this.roleSet.start({ space, roles, helper, reachable, owner: this.roleSetOwner, copy });
-    click = null;
+    const writer = this.clipboardWriter(cx);
+    this.roleSet.start({ space, roles, helper, reachable, owner: this.roleSetOwner, copy: writer.copy });
+    writer.finish();
+  }
+
+  copyRoleSet(space, cx, kind) {
+    if (!space) return;
+    const live = (spaces() ?? []).find((p) => p.active) ?? null;
+    if (!live || live.id !== space.id || (live.machine ?? null) !== (space.machine ?? null)) return;
+    const roles = readSpaceRoles(shared, live.id);
+    const reachable = this.isSpaceReachable(live);
+    const writer = this.clipboardWriter(cx);
+    if (kind === "subagents") {
+      this.roleSet.copySubagents({ space: live, roles, reachable, copy: writer.copy });
+    } else {
+      this.roleSet.copyAll({ space: live, roles, reachable, copy: writer.copy });
+    }
+    writer.finish();
   }
 
   // The rows, under a header per machine once one isn't this computer.
@@ -1103,7 +1125,13 @@ export default class Spaces extends View {
       } else if (rolePanelOpen && rs.preview) {
         footerText = rs.preview;
       }
-      if (footerText) footerText = withCopied(rs, footerText);
+      if (footerText) {
+        footerText = withCopied(rs, footerText);
+      } else if (rolePanelOpen && rs.copiedFromButton && rs.handoffCopied) {
+        footerText = "Handoff command copied";
+      } else if (rolePanelOpen && rs.copiedFromButton && rs.roleModelsCopied) {
+        footerText = "Role models copied";
+      }
     }
     const tokenBar = coordinatorTokenBar(this.roleSet.coordinatorTokensFor(w.id));
     const baseHeight = hairline
@@ -1624,14 +1652,14 @@ export default class Spaces extends View {
     const activeRoles = activeSpace ? readSpaceRoles(shared, activeSpace.id) : {};
     const activeMachineModels = showInlinePanel && activeSpace ? this.roleSet.modelsForMachine(activeSpace.machine) : null;
     const activePanelRoles = showInlinePanel && activeSpace ? readSpaceRoles(shared, activeSpace.id, activeMachineModels) : {};
+    const activeReachable = activeSpace ? this.isSpaceReachable(activeSpace) : true;
     if (!checking()) {
       const helper = helperCommandFromLayout(tree, MOD_NAME);
-      const reachable = activeSpace ? this.isSpaceReachable(activeSpace) : true;
       this.roleSet.syncModels({
         open: showInlinePanel,
         space: showInlinePanel ? activeSpace : null,
         helper,
-        reachable,
+        reachable: activeReachable,
         owner: this.roleSetOwner,
       });
       this.roleSet.syncPanel({
@@ -1639,7 +1667,7 @@ export default class Spaces extends View {
         space: activeSpace,
         roles: activeRoles,
         helper,
-        reachable,
+        reachable: activeReachable,
         owner: this.roleSetOwner,
       });
     }
@@ -1741,6 +1769,9 @@ export default class Spaces extends View {
     const openRole = activeSpace ? roleSetPopover.openRoleFor(activeSpace.id) : null;
     const favoritesOpen = activeSpace ? roleSetPopover.isFavoritesOpenFor(activeSpace.id) : false;
     const activeFavorites = showInlinePanel ? readFavorites(shared) : [];
+    const activeRoleState = showInlinePanel && activeSpace
+      ? this.roleSet.stateFor(activeSpace, activeRoles, { reachable: activeReachable })
+      : null;
     const lookAtRender = hairline;
     const rolePanelEl = showInlinePanel
       ? renderRoleSetPanel({
@@ -1757,6 +1788,12 @@ export default class Spaces extends View {
         onTileMouseDown: (spTarget, role, e, evCx) => roleSetPopover.openPopover(spTarget, role, e, evCx),
         onStarClick: (spTarget, evCx) => this.toggleFavoriteForSpace(spTarget, evCx),
         onFavoritesMouseDown: (spTarget, e, evCx) => roleSetPopover.openFavoritesPopover(spTarget, e, evCx, { hasItems: readFavorites(shared).length > 0 }),
+        canCopyAll: this.roleSet.canCopyAll(activeSpace, activeRoles, { reachable: activeReachable }),
+        canCopySubagents: this.roleSet.canCopySubagents(activeSpace, activeRoles, { reachable: activeReachable }),
+        handoffCopied: Boolean(activeRoleState?.handoffCopied),
+        roleModelsCopied: Boolean(activeRoleState?.roleModelsCopied),
+        onCopyAllClick: (spTarget, evCx) => this.copyRoleSet(spTarget, evCx, "all"),
+        onCopySubagentsClick: (spTarget, evCx) => this.copyRoleSet(spTarget, evCx, "subagents"),
         height: panelLayout.panelScrolls ? panelLayout.panelHeight : null,
         scroll: panelLayout.panelScrolls,
         scrollHandle: this.panelScroll,

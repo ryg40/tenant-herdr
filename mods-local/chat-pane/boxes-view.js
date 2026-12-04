@@ -20,6 +20,8 @@ import {
   withAlpha,
 } from "../_lib/transcript.js";
 import { chatTokens } from "./chat-theme.js";
+import { renderThreadImages } from "./folded-view.js";
+import { splitSentImages } from "./image-attachments.js";
 import {
   imagesAsLinks,
   markdownStyle,
@@ -355,6 +357,7 @@ export function renderBoxEntry(t, mono, m, entry, {
   openNotes = null,
   expandedTools = null,
   generation = 0,
+  resolveImage = null,
   onToggleGroup = null,
   onToggleCall = null,
   onToggleToolOutput = null,
@@ -375,14 +378,22 @@ export function renderBoxEntry(t, mono, m, entry, {
         onOpenMenu,
       });
     case "user": {
-      let band = renderOwnerBand(t, m, entry.text, `chat-user-${entry.turn.id}`);
-      if (onOpenMenu) {
+      const rowId = `chat-user-${entry.turn.id}`;
+      const { shownText, images } = splitSentImages(entry.text, resolveImage);
+      const imagesNode = renderThreadImages(t, m, images, rowId, colWidth, { align: "start" });
+      let band = shownText
+        ? renderOwnerBand(t, m, shownText, imagesNode ? `${rowId}-text` : rowId)
+        : null;
+      if (band && onOpenMenu) {
         band = band.on_mouse_down("right", (event, cx) => {
           cx.stop_propagation();
-          onOpenMenu([{ label: "Copy message", text: entry.text }], event);
+          onOpenMenu([{ label: "Copy message", text: shownText }], event);
         });
       }
-      return band;
+      if (!imagesNode) return band ?? renderOwnerBand(t, m, entry.text, rowId);
+      return v_flex().id(rowId).w_full().min_w(0).gap(4)
+        .when(Boolean(band), (el) => el.child(band))
+        .child(imagesNode);
     }
     case "tool_group":
       return renderToolGroupEntry(t, mono, m, entry, {

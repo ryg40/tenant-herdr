@@ -13,7 +13,7 @@ import {
   terminalInstanceKey,
   terminalSessionMeta,
 } from "../_lib/chat-target.js";
-import { deliverChecked } from "../_lib/deliver.js";
+import { deliverChecked, deliveryPlan } from "../_lib/deliver.js";
 import {
   OTHER_SESSION_REASON,
   TERMINAL_ENDED_REASON,
@@ -485,6 +485,7 @@ export function resolveBoundTarget(binding, {
     cwd,
     fgCwd,
     sessionId, piPath, claudePath,
+    pinnedPi,
     foregroundIdentity: foregroundIdentity(terminal),
     foregroundAgent: foregroundAgentKind(terminal),
     turn: terminalTurn(terminal),
@@ -595,6 +596,188 @@ export function checkTerminalRefusal({ checked: check, read = 0, fresh }, { targ
   const freshPath = isAbsolutePath(named.msg) ? named.msg : null;
   if (freshPath !== expectedPath) return OTHER_SESSION_REASON;
   return null;
+}
+
+/**
+ * The resolved Pi session path reported by `chat_read.py` when a Pi terminal's desktop-chat record
+ * names a path under the Pi session roots that does not exist yet (not a guess, not ambiguous, no
+ * read error), or null otherwise.
+ */
+export function acceptedPiMissingPath(target, res) {
+  if (!target || target.kind !== "ready" || target.agent !== "pi" || target.pinnedPi) return null;
+  if (typeof target.recordTitle !== "string" || !target.recordTitle || target.sessionId !== target.recordTitle) {
+    return null;
+  }
+  if (!isAbsolutePath(target.piPath)) return null;
+  if (!res || res.ok !== true || res.path !== null || res.file_id !== null) return null;
+  if (res.reason !== "no_pi_session" || res.guessed !== false) return null;
+  return typeof res.pi_missing_path === "string" && isAbsolutePath(res.pi_missing_path)
+    ? res.pi_missing_path
+    : null;
+}
+
+/**
+ * True when `state` represents a hand-started Pi terminal whose desktop-chat record names a
+ * missing session file under the Pi session roots and no session file has been verified yet.
+ * Excludes menu-launched / pinned bindings (`binding.mode === "pane"`, `propStarting`, `pinnedPi`).
+ */
+export function isPiRecordNoFileYet(state, target) {
+  if (!state || state.phase) return false;
+  if (state.binding?.mode === "pane" || state.propStarting) return false;
+  if (!target || target.kind !== "ready" || target.agent !== "pi" || target.pinnedPi) return false;
+  const key = target.instanceKey ?? null;
+  if (!key || key !== state.activeInstanceKey) return false;
+  if (state.everVerified || state.verifiedInstanceKey || state.transcriptPath || state.transcriptFileId) return false;
+  if (state.readError || state.transcriptGuessed || !state.transcriptMissing) return false;
+  if (state.transcriptMissingReason !== "no_pi_session") return false;
+  if (typeof target.recordTitle !== "string" || !target.recordTitle || target.sessionId !== target.recordTitle) {
+    return false;
+  }
+  if (!isAbsolutePath(target.piPath)) return false;
+  if (typeof state.piMissingPath !== "string" || !isAbsolutePath(state.piMissingPath)) return false;
+  return state.piMissingInstanceKey === key;
+}
+
+/**
+ * Extract the base terminal identity (`terminalInstanceKey(terminal, kind)`) from a full
+ * `resolveBoundTarget` instanceKey, or null.
+ */
+export function terminalKeyFromInstanceKey(instanceKey) {
+  if (typeof instanceKey !== "string" || !instanceKey) return null;
+  try {
+    const parsed = JSON.parse(instanceKey);
+    return Array.isArray(parsed) && typeof parsed[0] === "string" && parsed[0] ? parsed[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True only when `terminalList` positively proves that the locked Pi terminal instance ended
+ * (the address is present in the snapshot and every entry at that address is either non-live
+ * or a different terminal instance). Absence from a partial list never proves termination.
+ */
+export function piFirstSendLockEnded(lock, terminalList) {
+  if (!lock?.address || !Array.isArray(terminalList) || terminalList.length === 0) return false;
+  const matches = terminalList.filter((t) => t && t.address === lock.address);
+  if (matches.length === 0) return false;
+  for (const term of matches) {
+    if (!isLiveTerminal(term)) continue;
+    if (!lock.terminalKey || terminalInstanceKey(term, "pi") === lock.terminalKey) return false;
+  }
+  return true;
+}
+
+/**
+ * True when a first-send outcome proves nothing was typed (pre-send refusal, blank skip, or
+ * confirmed core refusal before typing). False for confirmed sends, unconfirmed sends, or errors.
+ */
+export function piFirstSendKnownFailed(outcome) {
+  if (!outcome || typeof outcome !== "object") return false;
+  if (!outcome.sent) return true;
+  const res = outcome.result;
+  if (!res || typeof res !== "object") return false;
+  if (res.skipped === true) return true;
+  return res.ok === false && res.unconfirmed === false;
+}
+
+/**
+ * Guarded delivery for the first message to a Pi terminal whose desktop-chat record names a
+ * missing session file under the Pi session roots:
+ * 1. Runs a fresh `hc get` (`readTerminal`), then `verifyFile(target)` (verify-only reader check),
+ *    then a second fresh `hc get` after the reader so a wrong header appearing during the first
+ *    `hc get` and a record path changing during `verifyFile` are both rejected.
+ * 2. Requires the live view target (`isLive()`) and the fresh terminal from `hc get` to still be
+ *    the same live hand-started Pi instance with the same session ID, path, and a sendable state.
+ * 3. Allows delivery when the file is still missing at `piMissingPath`, or when Pi wrote the file
+ *    meanwhile and the reader verified its session header at `piMissingPath` (and, if the view
+ *    already bound a file identity via `boundFileId()`, requires `file_id` to match it).
+ * 4. For local image sends, runs `beforeDeliver()` (hash check of each kept copy) AFTER `hc get`
+ *    and `verifyFile`, followed immediately by synchronous `checkCurrent()` and `send`, protecting
+ *    the checked image bytes through all earlier waits (matching `sendAfterCheck`).
+ */
+export async function deliverFirstPiMessage({
+  target,
+  text,
+  piMissingPath,
+  hcFn,
+  verifyFile,
+  isLive,
+  boundFileId = null,
+  beforeDeliver = null,
+  beforeDeliverError = "An image of the message changed or is gone. Message not sent.",
+  send,
+}) {
+  let freshTerminal = null;
+  let verifiedCheck = null;
+  const freshReadyTarget = () => {
+    if (!freshTerminal || (freshTerminal.state && freshTerminal.state !== "live")) return null;
+    const freshTarget = chatTarget(appTerminal(freshTerminal));
+    if (
+      freshTarget.kind !== "ready"
+      || freshTarget.agent !== "pi"
+      || freshTarget.pinnedPi
+      || freshTarget.address !== target?.address
+      || freshTarget.instanceKey !== target?.instanceKey
+      || freshTarget.recordTitle !== target?.recordTitle
+      || freshTarget.sessionId !== target?.sessionId
+      || freshTarget.piPath !== target?.piPath
+    ) {
+      return null;
+    }
+    return freshTarget;
+  };
+  const checkCurrent = () => {
+    const live = typeof isLive === "function" ? isLive() : null;
+    if (!live || live.kind !== "ready" || live.agent !== "pi" || live.pinnedPi) return null;
+    if (live.instanceKey !== target?.instanceKey || live.address !== target.address) return null;
+    if (deliveryPlan(live) === null) return null;
+    const bound = typeof boundFileId === "function"
+      ? boundFileId()
+      : (typeof boundFileId === "string" && boundFileId ? boundFileId : null);
+    if (bound && verifiedCheck && (verifiedCheck.path !== piMissingPath || verifiedCheck.file_id !== bound)) {
+      return null;
+    }
+    return freshReadyTarget();
+  };
+  const deliverSend = typeof beforeDeliver === "function"
+    ? async (address, body) => {
+      let unchanged = false;
+      try { unchanged = Boolean(await beforeDeliver()); } catch { unchanged = false; }
+      if (!unchanged) {
+        return { ok: false, skipped: false, unconfirmed: false, error: beforeDeliverError };
+      }
+      let now = null;
+      try { now = checkCurrent(); } catch { now = null; }
+      const plan = now?.kind === "ready" && now.address === address ? deliveryPlan(now) : null;
+      if (!plan) {
+        return { ok: false, skipped: false, unconfirmed: false, error: "Send is off. Message not sent." };
+      }
+      return send(address, body, plan);
+    }
+    : send;
+  return deliverChecked({
+    target,
+    text,
+    expect: {
+      noFileYet: true,
+      piMissingPath,
+      ...(boundFileId ? { boundFileId } : {}),
+    },
+    verify: async () => {
+      freshTerminal = await readTerminal(hcFn, target.address);
+      const firstFresh = freshReadyTarget();
+      if (!firstFresh || deliveryPlan(firstFresh) === null) return null;
+      const check = await verifyFile(target);
+      verifiedCheck = check;
+      freshTerminal = await readTerminal(hcFn, target.address);
+      const secondFresh = freshReadyTarget();
+      if (!secondFresh || deliveryPlan(secondFresh) === null) return null;
+      return check;
+    },
+    current: checkCurrent,
+    send: deliverSend,
+  });
 }
 
 /**

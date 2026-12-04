@@ -9,6 +9,7 @@
  */
 export const IDLE_EXPIRY_MS = 30_000;
 
+// The match key of a message: its text with plain line ends, without space at either end.
 export function normalizeQueuedText(text) {
   return String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
 }
@@ -23,11 +24,19 @@ export function transcriptCursor(turns) {
   return { lastTurnId, lastTurnQueuedCount };
 }
 
+// `pastedUser`: the text inside a Claude Code paste envelope (_lib/transcript.js), which a sent
+// text of more than one line gets there. Other harnesses keep the sent text as it was.
 function turnMatchesText(turn, normText) {
   if (!turn || turn.notice) return false;
   if (turn.rawUser && normalizeQueuedText(turn.rawUser) === normText) return true;
   if (turn.user && normalizeQueuedText(turn.user) === normText) return true;
+  if (typeof turn.pastedUser === "string" && normalizeQueuedText(turn.pastedUser) === normText) return true;
   return false;
+}
+
+function queuedMatchesText(item, normText) {
+  if (normalizeQueuedText(item?.text) === normText) return true;
+  return typeof item?.pasted === "string" && normalizeQueuedText(item.pasted) === normText;
 }
 
 /**
@@ -68,9 +77,11 @@ export class PendingMessageQueue {
     const normText = normalizeQueuedText(text);
     if (!normText) return null;
     const { lastTurnId, lastTurnQueuedCount } = transcriptCursor(turns);
+    // `text`: what was sent, shown as the thread shows a sent turn (folded-history.js
+    // promptPreview: no empty line at either end); `normText`: only the match key.
     const entry = {
       id: this.nextId++,
-      text: normText,
+      text: String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/^\n+|\n+$/g, ""),
       normText,
       sentAt: nowMs,
       confirmedAt: null,
@@ -155,7 +166,7 @@ export class PendingMessageQueue {
         for (let qi = startIdx; qi < t.queued.length; qi += 1) {
           const key = `${t.id}:${qi}`;
           if (this.consumedQueued.has(key)) continue;
-          if (normalizeQueuedText(t.queued[qi]?.text) === entry.normText) {
+          if (queuedMatchesText(t.queued[qi], entry.normText)) {
             matchedAttachment = { key, turnId: t.id };
             break;
           }

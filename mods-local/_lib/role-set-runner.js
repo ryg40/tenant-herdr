@@ -593,6 +593,28 @@ export function handoffCommandOf(answer) {
   return HANDOFF_COMMAND.test(command) ? command : null;
 }
 
+export const MAX_ROLE_MODELS_TEXT_LEN = 2000;
+const ROLE_MODELS_TEXT_PREFIX = "[Herdr app Role models] ";
+const ROLE_MODELS_TEXT_FORBIDDEN = /[\r\n\u0085\u2028\u2029\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}]/u;
+const ROLE_MODELS_TEXT_TRAILING_WS = /[\s\p{Z}]$/u;
+const ROLE_MODELS_TEXT_VISIBLE = /[\p{L}\p{N}\p{P}\p{S}]/u;
+
+/**
+ * The `role_models_text` of a dry-run answer when it is one safe line starting with
+ * `[Herdr app Role models] `, has visible characters after the prefix, no trailing whitespace,
+ * and is at most 2000 characters, else null.
+ * The helper output is untrusted input.
+ */
+export function roleModelsTextOf(answer) {
+  const text = answer?.role_models_text;
+  if (typeof text !== "string" || text.length > MAX_ROLE_MODELS_TEXT_LEN) return null;
+  if (!text.startsWith(ROLE_MODELS_TEXT_PREFIX)) return null;
+  if (ROLE_MODELS_TEXT_FORBIDDEN.test(text)) return null;
+  if (ROLE_MODELS_TEXT_TRAILING_WS.test(text)) return null;
+  if (!ROLE_MODELS_TEXT_VISIBLE.test(text.slice(ROLE_MODELS_TEXT_PREFIX.length))) return null;
+  return text;
+}
+
 export function errorText(err) {
   if (!err) return "Helper failed";
   const text = typeof err === "string" ? err : String(err.message ?? err);
@@ -1295,7 +1317,7 @@ export class RoleSetRunner {
     this._localPreviewEpochs = new Map();
     this._handoffWatches = new Map();
     this._handoffFailures = new Map();
-    this._handoffCopied = null; // { spaceId, key } of the last press that copied a handoff command
+    this._handoffCopied = null; // { spaceId, key, kind } of the last press that copied text
     this._spaceStartTokens = new Map();
     this.modelsByMachine = new Map();
     this.lastSync = emptySync();
@@ -1779,7 +1801,11 @@ export class RoleSetRunner {
     if (!space || !reachable) return base;
     const copied = this._handoffCopied;
     if (copied?.spaceId === space.id && !base.stale && copied.key === buildSetJson(space, roles)) {
-      base = { ...base, handoffCopied: true };
+      if (copied.kind === "role-models") {
+        base = { ...base, roleModelsCopied: true, copiedFromButton: copied.source === "copy" };
+      } else {
+        base = { ...base, handoffCopied: true, copiedFromButton: copied.source === "copy" };
+      }
     }
     if (base.status === "error" || base.status === "busy" || base.stale) return base;
     const key = buildSetJson(space, roles);
@@ -2304,6 +2330,7 @@ export class RoleSetRunner {
         // An answer that names another space gives no command.
         const otherSpace = typeof parsed.value.space === "string" && parsed.value.space !== JSON.parse(key).space;
         const handoffCommand = otherSpace ? null : handoffCommandOf(parsed.value);
+        const roleModelsText = otherSpace ? null : roleModelsTextOf(parsed.value);
         const ready = Boolean(parsed.value.handoff || launchCount > 0 || parsed.value.role_models === true || handoffCommand);
         if (Object.prototype.hasOwnProperty.call(parsed.value, "coordinator_tokens")) {
           const rawTokens = parsed.value.coordinator_tokens;
@@ -2328,6 +2355,8 @@ export class RoleSetRunner {
           missingHelper: false,
           dryRun: parsed.value,
           handoffCommand,
+          previewHandoffCommand: handoffCommand,
+          roleModelsText,
         });
       } else {
         this.states.set(space.id, {
@@ -2404,16 +2433,63 @@ export class RoleSetRunner {
     return Promise.resolve(outcome);
   }
 
-  // Gives one command to the view's clipboard writer, with one space at its end. True when it was written.
-  _copyHandoffCommand(space, key, command, copy) {
-    if (!command || typeof copy !== "function") return false;
+  // Gives one text to the view's clipboard writer and records the copied note. True when it was written.
+  _copyText(space, key, text, kind, copy, source = "start") {
+    if (!text || typeof copy !== "function") return false;
     try {
-      copy(`${command} `);
+      copy(text);
     } catch {
       return false; // the view is closed, or the engine refused: no note
     }
-    this._handoffCopied = { spaceId: space.id, key };
+    this._handoffCopied = { spaceId: space.id, key, kind, source };
     return true;
+  }
+
+  // Gives one command to the view's clipboard writer, with one space at its end. True when it was written.
+  _copyHandoffCommand(space, key, command, copy, source = "start") {
+    if (!command) return false;
+    return this._copyText(space, key, `${command} `, "handoff", copy, source);
+  }
+
+  _copyState(space, roles, { reachable = true } = {}) {
+    if (!space || !reachable || this.isRunning()) return null;
+    const cleanRoles = sanitizeRoles(roles);
+    const st = this._previewStateFor(space, cleanRoles, { reachable });
+    return { cleanRoles, st };
+  }
+
+  canCopyAll(space, roles, { reachable = true } = {}) {
+    return Boolean(this._copyState(space, roles, { reachable })?.st.previewHandoffCommand);
+  }
+
+  canCopySubagents(space, roles, { reachable = true } = {}) {
+    return Boolean(this._copyState(space, roles, { reachable })?.st.roleModelsText);
+  }
+
+  /**
+   * Copies the current dry-run preview's handoff command plus one trailing space to the clipboard.
+   * Starts no helper run, no handoff, and no notice. Returns true when written.
+   */
+  copyAll({ space, roles, reachable = true, copy = null }) {
+    const state = this._copyState(space, roles, { reachable });
+    if (!state?.st.previewHandoffCommand) return false;
+    const key = buildSetJson(space, state.cleanRoles);
+    const wrote = this._copyHandoffCommand(space, key, state.st.previewHandoffCommand, copy, "copy");
+    if (wrote) this._emitChange();
+    return wrote;
+  }
+
+  /**
+   * Copies the current preview's role models line (`role_models_text`) to the clipboard with no trailing space.
+   * Starts no helper run, no handoff, and no notice. Returns true when written.
+   */
+  copySubagents({ space, roles, reachable = true, copy = null }) {
+    const state = this._copyState(space, roles, { reachable });
+    if (!state?.st.roleModelsText) return false;
+    const key = buildSetJson(space, state.cleanRoles);
+    const wrote = this._copyText(space, key, state.st.roleModelsText, "role-models", copy, "copy");
+    if (wrote) this._emitChange();
+    return wrote;
   }
 
   /**

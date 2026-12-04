@@ -6,6 +6,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Textarea, TextareaState } from "gpui-base";
 import {
   agents,
+  appHome,
   checking,
   closeOverlay,
   focused,
@@ -36,11 +37,17 @@ import {
   pruneModePairs,
 } from "../_lib/chat-mode.js";
 import {
+  acceptedPiMissingPath,
   bindTarget,
+  deliverFirstPiMessage,
+  isPiRecordNoFileYet,
   isStartingSession,
   missingSessionMessage,
+  piFirstSendKnownFailed,
+  piFirstSendLockEnded,
   resolveBoundTarget,
   showTerminalCommands,
+  terminalKeyFromInstanceKey,
 } from "./target.js";
 import {
   TranscriptParser,
@@ -56,7 +63,9 @@ import {
   renderWorkingRow,
   selectVisibleThreadBlocks,
 } from "./render.js";
-import { appCommand, prepareSession, readTranscript, runHc, sendToTerminal } from "./host.js";
+import { appCommand, prepareSession, readPiProfile, readTranscript, runHc, sendToTerminal } from "./host.js";
+import { chatAgentKind } from "../_lib/chat-agent.js";
+import { parsePiProfile } from "./draft-options.js";
 import { DELIVERY_UNCONFIRMED_LINE } from "../_lib/send.js";
 import { deliverChecked, deliveryPlan } from "../_lib/deliver.js";
 import {
@@ -68,8 +77,8 @@ import {
   setDraftSinglePick,
   toggleDraftMultiPick,
 } from "../_lib/question-keys.js";
-import { DraftLaunch, draftTabToClose, startupStep, startupText } from "./startup.js";
-import { renderStartupActions } from "./startup-view.js";
+import { DraftLaunch, draftTabToClose, startupStep, startupText, trimDraftTask } from "./startup.js";
+import { renderDraftPickers, renderStartupActions } from "./startup-view.js";
 import {
   CHAT_VIEW_BOXES,
   CHAT_VIEW_CLASSIC,
@@ -94,11 +103,15 @@ import {
   renderChatModeComposer,
   renderChatModeJumpToBottom,
   renderChatModeWorkingRow,
+  renderComposerImages,
   renderFoldedNotice,
   renderFoldedTurnRow,
+  renderImagePickButton,
+  renderImageRefusal,
   renderOpenedTurnBoxes,
   renderOpsFooter,
   renderQueuedMessageRow,
+  renderThreadImages,
 } from "./folded-view.js";
 import {
   DEFAULT_VISIBLE_ROWS,
@@ -135,6 +148,35 @@ import {
 } from "../_lib/ops-footer-read.js";
 import { harnessColors } from "../_lib/harness-colors.js";
 import { chatTokens, hasChatTokens } from "./chat-theme.js";
+import {
+  CHANGED_LINE,
+  REMOTE_DRAFT_IMAGE_LINE,
+  imageSendGate,
+  imagesDir,
+  keptNameOf,
+  removableImagePaths,
+  resolveThreadImage,
+  sendAfterCheck,
+  sendImageMessage,
+  sentRecordVersion,
+  sentRecordView,
+} from "./image-attachments.js";
+import {
+  beginSentRecord,
+  endSentRecord,
+  hasClipboardImage,
+  imageStore,
+  keepClipboardImage,
+  openImageStore,
+  pickAndKeepImages,
+  putImage,
+  readyImageStore,
+  recordRemoteImages,
+  removeKeptImages,
+  requestImageDraw,
+  runImageChecks,
+  verifyKeptImages,
+} from "./image-store.js";
 import {
   COMPOSER_KEY_BINDINGS,
   COMPOSER_KEY_CONTEXT,
@@ -199,6 +241,10 @@ const sentPickedQuestionCards = new Map();
 // Bounded LRU cache of chat-mode parsed transcripts across Terminal <-> Chat flips so repeat flips
 // render immediately (read-only until the fresh incremental poll proves the file and offset).
 const chatModeTranscriptCache = new Map();
+// First-message locks for Pi terminals with a desktop-chat record and no session file yet
+// (ticket 500): at most one first message goes out per instance until the file is verified or the
+// send is known as failed. Survives Terminal <-> Chat flips.
+const piFirstSendLocks = new Map();
 
 function machineKeyOf(target) {
   return typeof target?.machine === "string" && target.machine ? target.machine : "__local__";
@@ -236,6 +282,28 @@ function setSentPickedQuestionCard(key, entry, terminalList = null) {
   for (const [k, item] of [...sentPickedQuestionCards.entries()]) {
     if (item?.address && !kept[item.address]) sentPickedQuestionCards.delete(k);
   }
+}
+
+function pruneEndedPiFirstSendLocks(terminalList) {
+  if (!Array.isArray(terminalList) || terminalList.length === 0 || piFirstSendLocks.size === 0) return;
+  for (const [k, item] of [...piFirstSendLocks.entries()]) {
+    if (item?.phase === "sending") continue;
+    if (piFirstSendLockEnded(item, terminalList)) {
+      piFirstSendLocks.delete(k);
+    }
+  }
+}
+
+function setPiFirstSendLock(instanceKey, entry, terminalList = null) {
+  if (!instanceKey || !entry) return;
+  pruneEndedPiFirstSendLocks(terminalList);
+  piFirstSendLocks.delete(instanceKey);
+  piFirstSendLocks.set(instanceKey, entry);
+}
+
+function clearPiFirstSendLock(instanceKey) {
+  if (!instanceKey) return;
+  piFirstSendLocks.delete(instanceKey);
 }
 
 function saveTranscriptCache(instanceKey, entry) {
@@ -403,10 +471,29 @@ export default class ChatPane extends View {
     this.termPaneId = typeof p.termPane === "string" && p.termPane ? p.termPane : null;
     this.wasZoomed = Boolean(p.wasZoomed);
     this.paneWidth = 0;
+    this.threadViewportHeight = 0;
     this.footerWidth = 0;
     this.lastHairline = null;
     this.lastViewMode = null;
     this.localHomeDir = this.isCheck ? null : (() => { try { return home(); } catch { return null; } })();
+    // Image input (tickets 486, 499): Linux first, running chats and local Desktop Chat drafts.
+    // Ctrl+V of an image and the picker keep a copy in <appHome>/data/chat-pane/images/; macOS and
+    // Windows paste text as before.
+    this.appHomeDir = this.isCheck ? null : (() => { try { return appHome(); } catch { return null; } })();
+    this.imageInput = !this.isCheck && herdrWindow()?.platform === "linux"
+      && Boolean(imagesDir(this.appHomeDir));
+    this.composerImages = [];
+    this.imageRefusal = null;
+    this.imageBusy = false;
+    this.remotePasteProbe = false;
+    this.imageSending = false;
+    // Kept copies that the thread or the tray will draw: the store checks each one with a full
+    // decode before its first draw, and checks the drawn ones again from the poll (no full path
+    // in an asset warning). One check runs per store; this view waits on it without the poll.
+    this.imageCheckRunning = false;
+    this.seenImageVersion = -1;
+    // The tray rows at the last size of the thread: the bottom stays pinned when they change.
+    this.viewportTrayKey = null;
     this.footerSettings = { ...DEFAULT_OPS_FOOTER_SETTINGS };
     this.claudePollSeconds = null;
     this.quotaFiles = {};
@@ -438,11 +525,21 @@ export default class ChatPane extends View {
     this.launch = { seenAgent: false, everReady: false, sawStart: false, trustAt: null };
     this.phase = null;
     this.draft = null;
+    this.draftKind = null;
+    this.draftRun = [];
+    this.draftMachine = null;
+    this.draftModel = null;
+    this.draftSecondary = null;
+    this.draftOpenPicker = null;
+    this.draftPiProfile = parsePiProfile(null);
     this.draftSentText = null;
     this.draftNote = null;
     if (!this.isCheck && p.pendingLaunch && typeof p.pendingLaunch === "object") {
       const pending = p.pendingLaunch;
       this.propAgentName = typeof pending.agent?.name === "string" && pending.agent.name ? pending.agent.name : this.propAgentName;
+      this.draftKind = chatAgentKind(pending.agent?.key);
+      this.draftRun = Array.isArray(pending.agent?.run) ? pending.agent.run : [];
+      this.draftMachine = pending.space?.machine ?? null;
       this.draft = new DraftLaunch({
         pending, prepareSession, command: appCommand, listPanes: panes, listSpaces: spaces, claims: draftClaims,
         // This window's record of the draft's tab: the first Send starts the agent only in its space.
@@ -466,6 +563,8 @@ export default class ChatPane extends View {
     this.transcriptAtEof = false;
     this.transcriptMissing = false;
     this.transcriptMissingReason = null;
+    this.piMissingPath = null;
+    this.piMissingInstanceKey = null;
     this.transcriptGuessed = false;
     this.readError = null;
     this.sendError = null;
@@ -507,10 +606,36 @@ export default class ChatPane extends View {
       try { this.composer.set_value(claim.text); } catch { /* the card still shows it */ }
     }
     if (this.draft) {
+      if (this.imageInput) {
+        cx.spawn(async (storeCx) => {
+          await openImageStore(this.appHomeDir);
+          if (!this.closed) storeCx.notify();
+        });
+        this.pollLoopStarted = true;
+        cx.spawn(async (pollCx) => {
+          while (!this.closed) {
+            if (this.composerImages.length > 0) {
+              this.startImageChecks(pollCx);
+              if (this.imageViewVersion(null) !== this.seenImageVersion) {
+                pollCx.notify();
+              }
+            }
+            await this.sleepPoll(pollCx, POLL_IDLE_MS);
+          }
+        });
+      }
       cx.spawn(async (cx) => {
         await cx.sleep(50);
         try { if (!this.closed) this.composer.focus(); } catch { /* the owner clicks into it */ }
       });
+      if (this.draftKind === "pi" && this.draft.id && !claim) {
+        cx.spawn(async (cx) => {
+          const profile = await readPiProfile(this.draftMachine, this.draftRun);
+          if (this.closed) return;
+          this.draftPiProfile = profile;
+          cx.notify();
+        });
+      }
       return;
     }
     this.syncTargetState(initialTarget, Date.now());
@@ -523,6 +648,12 @@ export default class ChatPane extends View {
       || this.isStartingTarget(initialTarget, true, Date.now());
 
     if (this.isCheck) return;
+    if (this.imageInput) {
+      cx.spawn(async (storeCx) => {
+        await openImageStore(this.appHomeDir);
+        if (!this.closed) storeCx.notify();
+      });
+    }
     if (this.chatMode) {
       this.ensureKeysConditionsProbe(cx);
       this.syncChatModeMeta(initialTarget);
@@ -552,14 +683,19 @@ export default class ChatPane extends View {
         ? this.reconcileQuestionState(target, nowMs)
         : false;
       const startupNow = this.isPreLiveStarting(target, nowMs)
-        || (target.kind === "ready" && !this.transcriptPath && this.isStartingTarget(target, isCurrentTarget, nowMs));
+        || (target.kind === "ready" && !this.transcriptPath
+          && !(isCurrentTarget && this.isPiRecordNoFileYet(target))
+          && this.isStartingTarget(target, isCurrentTarget, nowMs));
       const startupEnded = this.wasStartupView && !startupNow;
       this.wasStartupView = startupNow;
       const phaseChanged = this.startupPhaseNow(target, nowMs) !== this.phase;
       const footerTick = Math.floor(nowMs / 30_000);
       const footerTicked = this.chatMode && footerTick !== this.lastFooterTick;
       if (footerTicked) this.lastFooterTick = footerTick;
-      if (changed || working || queueChanged || questionChanged || startupEnded || phaseChanged || footerTicked) {
+      // Another view's check of the shared image store, or a change of the sent record of this
+      // view's terminal (a send in another pane leaves this thread as it is).
+      const imagesChanged = this.imageInput && this.imageViewVersion(target?.address) !== this.seenImageVersion;
+      if (imagesChanged || changed || working || queueChanged || questionChanged || startupEnded || phaseChanged || footerTicked) {
         if (this.chatMode) this.syncChatModeMeta(target);
         cx.notify();
       }
@@ -581,6 +717,7 @@ export default class ChatPane extends View {
             this.refreshFooterQuota(target, cx);
           }
         }
+        if (this.imageInput) this.startImageChecks(cx);
         if (target.kind === "ready" || target.kind === "file") {
           await this.pollOnce(target, cx);
         }
@@ -593,6 +730,7 @@ export default class ChatPane extends View {
           || (this.chatMode && afterTarget.kind === "ready" && afterTarget.status === "blocked")
           || (this.chatMode && (this.pendingQueue.size > 0 || this.questionSendInFlight !== null || this.questionAwaiting.size > 0 || this.hasWaitingSentLock(afterTarget, afterNow)))
           || this.isPreLiveStarting(afterTarget, afterNow)
+          || (afterTarget.kind === "ready" && !this.transcriptPath && this.hasPiFirstSendLock(afterTarget))
           || (afterTarget.kind === "ready" && !this.transcriptPath && this.isStartingTarget(afterTarget, isCurrentTarget, afterNow));
         await this.sleepPoll(cx, fastPoll ? POLL_WORKING_MS : POLL_IDLE_MS);
       }
@@ -610,6 +748,11 @@ export default class ChatPane extends View {
     this.wakePoll();
     try { this.composer?.release(); } catch { /* ignore */ }
     try { this.scroll?.release(); } catch { /* ignore */ }
+    if (this.draft && this.draft.state === "draft" && !this.draft.claim && !this.imageSending && this.composerImages.length > 0) {
+      const paths = this.composerImages.map((img) => img.path);
+      this.composerImages = [];
+      return removeKeptImages(paths);
+    }
   }
 
   wakePoll() {
@@ -944,17 +1087,20 @@ export default class ChatPane extends View {
     return this.getFoldedMeta(turns).entries;
   }
 
-  getPickedThreadProjection(turns, foldedMeta, pendingItems, { isWorking, isBlocked, showPendingWorking }) {
+  getPickedThreadProjection(turns, foldedMeta, pendingItems, { isWorking, isBlocked, showPendingWorking, address = null }) {
     const pendingSig = pendingItems.length === 0
       ? ""
       : pendingItems.map((p) => `${p.id}:${p.status}:${p.showQueuedMark ? 1 : 0}:${p.text}`).join("\u001f");
     const isParserTurns = turns === this.parser.turns;
     const linesSeen = isParserTurns ? this.parser.linesSeen : -1;
     const generation = isParserTurns ? this.parser.generation : -1;
+    const sent = this.sentIdentity(address);
+    const sentKey = `${sent.terminal ?? ""}:${sent.version}`;
     const cache = this.pickedRowsCache;
     if (
       isParserTurns
       && cache
+      && cache.sentKey === sentKey
       && cache.turns === turns
       && cache.linesSeen === linesSeen
       && cache.generation === generation
@@ -982,8 +1128,10 @@ export default class ChatPane extends View {
       isWorking,
       isBlocked,
       showPendingWorking,
+      sent,
     });
     const next = {
+      sentKey,
       turns,
       linesSeen,
       generation,
@@ -1190,8 +1338,14 @@ export default class ChatPane extends View {
         this.sendErrorDetail = null;
         dirty = true;
       }
+      if (this.imageRefusal) {
+        this.imageRefusal = null;
+        dirty = true;
+      }
       if (dirty) cx.notify();
     });
+    // A paste that found no text on the clipboard (gpui-kit `paste_other`): an image, maybe.
+    state.on("paste_other", (_event, cx) => this.handlePasteImage(cx));
     state.on("focus", (_event, cx) => {
       if (!this.composerFocused) {
         this.composerFocused = true;
@@ -1286,6 +1440,8 @@ export default class ChatPane extends View {
     this.transcriptAtEof = false;
     this.transcriptMissing = false;
     this.transcriptMissingReason = null;
+    this.piMissingPath = null;
+    this.piMissingInstanceKey = null;
     this.transcriptGuessed = false;
     this.readError = null;
     this.visibleBlocks = THREAD_BLOCK_PAGE;
@@ -1422,6 +1578,9 @@ export default class ChatPane extends View {
 
   syncTargetState(target, nowMs = Date.now()) {
     this.displayedTarget = target;
+    if (piFirstSendLocks.size > 0 && typeof terminals === "function") {
+      pruneEndedPiFirstSendLocks(terminals());
+    }
     let changed = false;
     const nextWake = targetWakeKey(target);
     if (this.pollLoopStarted && nextWake !== this.lastWakeKey) {
@@ -1486,25 +1645,33 @@ export default class ChatPane extends View {
         this.readError = null;
         if (!res.path) {
           const reason = res.reason ?? null;
+          const nextPiMissingPath = this.everVerified ? null : acceptedPiMissingPath(live, res);
+          const nextPiMissingKey = nextPiMissingPath ? bindKey : null;
           const hadState = this.transcriptPath !== null
             || this.verifiedInstanceKey !== null
             || this.parser.turns.length > 0
             || !this.transcriptMissing
-            || this.transcriptMissingReason !== reason;
+            || this.transcriptMissingReason !== reason
+            || this.piMissingPath !== nextPiMissingPath
+            || this.piMissingInstanceKey !== nextPiMissingKey;
           if (hadState) {
             const keptEverVerified = this.everVerified;
             this.clearTranscriptState();
             this.everVerified = keptEverVerified;
             this.transcriptMissing = true;
             this.transcriptMissingReason = reason;
+            this.piMissingPath = nextPiMissingPath;
+            this.piMissingInstanceKey = nextPiMissingKey;
             anyUpdate = true;
           }
           break;
         }
 
-        if (this.transcriptMissing) {
+        if (this.transcriptMissing || this.piMissingPath !== null || this.piMissingInstanceKey !== null) {
           this.transcriptMissing = false;
           this.transcriptMissingReason = null;
+          this.piMissingPath = null;
+          this.piMissingInstanceKey = null;
           anyUpdate = true;
         }
         const switched = Boolean(res.reset)
@@ -1550,6 +1717,9 @@ export default class ChatPane extends View {
         this.transcriptPath = res.path;
         this.verifiedInstanceKey = bindKey;
         this.everVerified = true;
+        if (res.guessed === false && typeof res.file_id === "string" && res.file_id) {
+          clearPiFirstSendLock(bindKey);
+        }
         this.ensureTranscriptWatch(live, cx);
         // A reader without the field counts as a guess: Send stays off (fail closed).
         const guessed = res.guessed !== false;
@@ -1709,7 +1879,7 @@ export default class ChatPane extends View {
       const turns = this.parser.turns;
       const isWorking = target?.kind === "ready" && target.status === "working";
       const pendingWorking = turns.length === 0 ? this.hasPendingWorkingBlock(target, turns) : isWorking;
-      const all = buildBoxEntries(turns, { isWorking, pendingWorking, nowMs: Date.now() });
+      const all = buildBoxEntries(turns, { isWorking, pendingWorking, nowMs: Date.now(), sent: this.sentIdentity(target?.address) });
       const shown = all.length > this.visibleBlocks ? this.visibleBlocks : all.length;
       const count = (all.length > this.visibleBlocks ? 1 : 0) + shown + (all.length > 0 ? 1 : 0);
       if (count === 0) return;
@@ -1773,8 +1943,220 @@ export default class ChatPane extends View {
     }
   }
 
-  // The readiness rule of Send: a verified session file that the reader did not guess, and a
-  // state that the agent itself reports and that a message may go in (deliver.js deliveryPlan).
+  // The image tray shows on Linux across all themes for running Claude/Pi chats (chat mode and
+  // Desktop Chat) and local Claude/Pi drafts; remote drafts, agy, and startup cards stay without it.
+  imageTrayShown() {
+    if (!this.imageInput) return false;
+    if (this.draft) {
+      return Boolean(this.draft.id)
+        && !this.draft.claimedElsewhere
+        && !this.draftMachine
+        && (this.draftKind === "claude" || this.draftKind === "pi")
+        && (this.draft.state === "draft" || this.draft.state === "launching");
+    }
+    if (this.phase) return false;
+    const target = this.resolveCurrentTarget();
+    return target?.kind === "ready" && (target.agent === "claude" || target.agent === "pi");
+  }
+
+  // A draft of a space on another machine: no terminal exists before Send, so Ctrl+V of an image
+  // shows one refusal line and builds no copy.
+  isRemoteImageDraft() {
+    return Boolean(
+      this.imageInput
+      && this.draft
+      && this.draft.id
+      && !this.draft.claimedElsewhere
+      && !this.draft.busy
+      && this.draftMachine
+      && (this.draftKind === "claude" || this.draftKind === "pi"),
+    );
+  }
+
+  // A kept copy may be drawn once the store's full check passed and its file has not changed
+  // since (image-files.js requestDraw); until then the card shows the placeholder, and the
+  // poll starts the store's check.
+  imageDrawable(name) {
+    const store = imageStore();
+    const waiting = store.pending.size;
+    if (requestImageDraw(name)) return true;
+    if (store.pending.size !== waiting) this.wakePoll();
+    return false;
+  }
+
+  // What the thread shows of the image store and of the sent record of its terminal; a change
+  // redraws the view.
+  imageViewVersion(address = this.displayedTarget?.address ?? null) {
+    const store = imageStore();
+    return `${store.version}:${address ?? ""}:${sentRecordVersion(store.sent, address)}`;
+  }
+
+  // From the poll, without waiting: the store's recheck (at most once per few seconds per
+  // store) and its draw check of a few waiting copies. One run per store; each view that
+  // joins it redraws when it changed what the thread may show.
+  startImageChecks(cx) {
+    if (this.imageCheckRunning) return;
+    const run = runImageChecks();
+    if (!run) return;
+    this.imageCheckRunning = true;
+    const before = imageStore().version;
+    cx.spawn(async (checkCx) => {
+      try { await run; } catch { /* the cards keep their placeholder */ }
+      this.imageCheckRunning = false;
+      if (this.closed || imageStore().version === before) return;
+      if (!this.draft && this.pinnedToBottom) this.scrollToBottom(this.displayedTarget, this.viewMode(), { toEnd: true });
+      checkCx.notify();
+    });
+  }
+
+  // The sent record of the thread's terminal (image-attachments.js sentRecordView): which user
+  // entries are messages that this view delivered there (only their `[image: ...]` lines are
+  // images), and which Claude Code paste envelopes hold one.
+  sentIdentity(address = this.displayedTarget?.address ?? null) {
+    return sentRecordView(imageStore().sent, address);
+  }
+
+  // The images of a message of the thread (image-attachments.js splitSentImages): the recorded
+  // message of the whole text (`messageOf`), and the card of each of its paths (`image`).
+  threadImageResolver(address = this.displayedTarget?.address ?? null) {
+    if (!this.imageInput) return null;
+    const store = imageStore();
+    const sent = this.sentIdentity(address);
+    const opts = {
+      dir: store.dir,
+      kept: store.kept,
+      remote: store.remote,
+      sizes: store.sizes,
+      drawable: (name) => this.imageDrawable(name),
+    };
+    return { messageOf: sent.messageOf, image: (path) => resolveThreadImage(path, opts) };
+  }
+
+  // The tray's cards: a copy that is gone, changed or not checked yet shows the placeholder.
+  composerImagesShown() {
+    const store = imageStore();
+    return this.composerImages.map((img) => {
+      const name = keptNameOf(img.path, store.dir);
+      const shown = Boolean(name) && store.kept.has(name) && this.imageDrawable(name);
+      return shown ? img : { ...img, assetPath: null };
+    });
+  }
+
+  // The rows of the image tray (cards and the refusal line), for the pinned bottom.
+  imageTrayKey() {
+    return `${this.composerImages.length}|${this.imageRefusal ? 1 : 0}`;
+  }
+
+  addKeptImages(result, cx) {
+    if (this.closed) {
+      if (result?.images || result?.image) removeKeptImages((result.images ?? [result.image]).map((img) => img.path));
+      return;
+    }
+    const added = result?.images ?? (result?.image ? [result.image] : []);
+    if (added.length > 0) {
+      this.composerImages = [...this.composerImages, ...added];
+      this.imageRefusal = null;
+    } else if (result?.refusal) {
+      this.imageRefusal = result.refusal;
+    }
+    if (this.pinnedToBottom && (added.length > 0 || result?.refusal)) {
+      this.pendingScrollBottom = true;
+      this.programmaticScrollUntilMs = Date.now() + 250;
+    }
+    cx.notify();
+  }
+
+  handlePasteImage(cx) {
+    if (this.isRemoteImageDraft()) {
+      // Its own flag: this read of the clipboard types must never hold Send back.
+      if (this.remotePasteProbe) return;
+      this.remotePasteProbe = true;
+      cx.spawn(async (pasteCx) => {
+        let hasImg = false;
+        try {
+          hasImg = await hasClipboardImage();
+        } catch {
+          hasImg = false;
+        } finally {
+          this.remotePasteProbe = false;
+        }
+        if (this.closed || !hasImg || !this.isRemoteImageDraft()) return;
+        this.imageRefusal = REMOTE_DRAFT_IMAGE_LINE;
+        pasteCx.notify();
+      });
+      return;
+    }
+    if (!this.imageTrayShown() || this.imageBusy || this.sending || this.imageSending || this.draft?.busy) return;
+    this.imageBusy = true;
+    cx.notify();
+    const count = this.composerImages.length;
+    cx.spawn(async (pasteCx) => {
+      let result = null;
+      try {
+        await readyImageStore(this.appHomeDir);
+        result = await keepClipboardImage(count);
+      } finally {
+        this.imageBusy = false;
+      }
+      this.addKeptImages(result, pasteCx);
+    });
+  }
+
+  handlePickImages(cx) {
+    if (!this.imageTrayShown() || this.imageBusy || this.sending || this.imageSending || this.draft?.busy) return;
+    this.imageBusy = true;
+    cx.notify();
+    const count = this.composerImages.length;
+    cx.spawn(async (pickCx) => {
+      let result = null;
+      try {
+        await readyImageStore(this.appHomeDir);
+        result = await pickAndKeepImages(count);
+      } finally {
+        this.imageBusy = false;
+      }
+      this.addKeptImages(result, pickCx);
+    });
+  }
+
+  // A removed image is deleted at once unless a sent record or in-flight delivery still names it.
+  handleRemoveImage(idx, cx) {
+    if (this.sending || this.imageSending || this.draft?.busy || idx < 0 || idx >= this.composerImages.length) return;
+    const [gone] = this.composerImages.slice(idx, idx + 1);
+    this.composerImages = this.composerImages.filter((_img, i) => i !== idx);
+    this.imageRefusal = null;
+    if (this.pinnedToBottom) {
+      this.pendingScrollBottom = true;
+      this.programmaticScrollUntilMs = Date.now() + 250;
+    }
+    cx.notify();
+    const store = imageStore();
+    const toDelete = removableImagePaths([gone.path], { sent: store.sent, remote: store.remote });
+    if (toDelete.length > 0) {
+      cx.spawn(async () => { await removeKeptImages(toDelete); });
+    }
+  }
+
+  isPiRecordNoFileYet(target = this.resolveCurrentTarget()) {
+    return isPiRecordNoFileYet(this, target);
+  }
+
+  piFirstSendLockPhase(target = this.resolveCurrentTarget()) {
+    const key = target?.instanceKey ?? null;
+    if (!key) return null;
+    const entry = piFirstSendLocks.get(key);
+    if (!entry) return null;
+    return entry.phase === "sent" || entry.phase === "unconfirmed" ? entry.phase : "sending";
+  }
+
+  hasPiFirstSendLock(target = this.resolveCurrentTarget()) {
+    return this.piFirstSendLockPhase(target) !== null;
+  }
+
+  // The readiness rule of Send: a verified session file that the reader did not guess (or, for the
+  // first message only, a Pi terminal whose desktop-chat record names a missing path under the Pi
+  // session roots), and a state that the agent itself reports and that a message may go in
+  // (deliver.js deliveryPlan).
   canSend(target = this.resolveCurrentTarget()) {
     if (this.isCheck || this.sending) return false;
     if (this.draft) return !this.draft.busy;
@@ -1784,8 +2166,10 @@ export default class ChatPane extends View {
     if (target.agent !== "claude" && target.agent !== "pi") return false;
     const key = target.instanceKey ?? null;
     if (!key || key !== this.activeInstanceKey) return false;
-    if (this.verifiedInstanceKey !== key || !this.transcriptPath || !this.transcriptFileId) return false;
     if (this.readError || this.transcriptGuessed) return false;
+    const verifiedFile = this.verifiedInstanceKey === key && Boolean(this.transcriptPath) && Boolean(this.transcriptFileId);
+    const firstPi = !verifiedFile && this.isPiRecordNoFileYet(target) && !this.hasPiFirstSendLock(target);
+    if (!verifiedFile && !firstPi) return false;
     return deliveryPlan(target) !== null;
   }
 
@@ -1802,14 +2186,27 @@ export default class ChatPane extends View {
     if (target.agent === "agy") return "Read-only for agy — use Terminal to send.";
     if (this.readError) return this.readError;
     if (!this.transcriptPath || this.verifiedInstanceKey !== target.instanceKey) {
-      const starting = this.isStartingTarget(target, isCurrentTarget, nowMs);
-      return missingSessionMessage({
-        agent: target.agent,
-        missingReason: this.transcriptMissingReason,
-        starting,
-        agentName: target.agentName,
-        hasRecord: Boolean(target.recordTitle || target.sessionId),
-      });
+      if (isCurrentTarget && this.isPiRecordNoFileYet(target)) {
+        const lockPhase = this.piFirstSendLockPhase(target);
+        if (lockPhase === "sending") {
+          return "Sending the first message…";
+        }
+        if (lockPhase === "sent") {
+          return "Waiting for Pi to open its session file.";
+        }
+        if (lockPhase === "unconfirmed") {
+          return "First message delivery was not confirmed. Check Terminal before sending again.";
+        }
+      } else {
+        const starting = this.isStartingTarget(target, isCurrentTarget, nowMs);
+        return missingSessionMessage({
+          agent: target.agent,
+          missingReason: this.transcriptMissingReason,
+          starting,
+          agentName: target.agentName,
+          hasRecord: Boolean(target.recordTitle || target.sessionId),
+        });
+      }
     }
     if (this.transcriptGuessed) {
       return target.agent === "claude" ? CLAUDE_READONLY_COMPOSER_LINE : PI_GUESSED_LINE;
@@ -1851,28 +2248,80 @@ export default class ChatPane extends View {
   // The first Send of a draft: the agent starts with this message as its task (startup.js). The
   // launch is the one the draft makes; Send is off from here on until it failed before tab.new.
   handleDraftSend(cx) {
-    if (!this.draft || this.draft.busy) return;
+    if (!this.draft || this.draft.busy || this.imageBusy || this.imageSending) return;
     let text = "";
     try {
       text = this.composer?.value() ?? "";
     } catch {
       return;
     }
-    if (!text.trim()) return;
+    const images = this.imageTrayShown() ? this.composerImages.slice() : [];
+    if (!trimDraftTask(text) && images.length === 0) return;
+    this.draftOpenPicker = null;
     this.draftSentText = text;
-    const launching = this.draft.send(text);
+    this.imageRefusal = null;
     this.sendError = null;
     this.sendErrorDetail = null;
+    const options = {
+      model: this.draftModel,
+      ...(this.draftKind === "pi"
+        ? { thinking: this.draftSecondary, offeredModels: this.draftPiProfile.models }
+        : { effort: this.draftSecondary }),
+    };
+    if (images.length > 0) this.imageSending = true;
+    const launching = this.draft.send(text, options, images.length > 0
+      ? {
+        images,
+        canSend: () => !this.closed,
+        verify: verifyKeptImages,
+        beginSent: this.imageInput ? beginSentRecord : null,
+        endSent: this.imageInput ? endSentRecord : null,
+      }
+      : {});
     cx.notify();
-    cx.spawn(async (cx) => {
-      const result = await launching;
-      if (this.closed) return;
-      // A failure before tab.new (renderDraft shows it as a card): the owner may send again.
-      cx.notify();
+    cx.spawn(async (launchCx) => {
+      let result = null;
+      try {
+        result = await launching;
+      } finally {
+        this.imageSending = false;
+      }
+      if (this.closed) {
+        if (images.length > 0 && result && !result.ok && !result.opened) {
+          await removeKeptImages(images.map((img) => img.path));
+        }
+        return;
+      }
+      if (result?.ok) {
+        if (images.length > 0) {
+          this.composerImages = this.composerImages.filter((img) => !images.includes(img));
+        }
+      } else if (result?.refusal) {
+        this.imageRefusal = result.refusal;
+      }
+      // A failure before tab.new (renderDraft shows it as a card, or a refusal in the composer): the owner may send again.
+      launchCx.notify();
     });
   }
 
   handleSend(cx) {
+    // One gate for the button and the keys (ticket 486): nothing goes while an image is checked
+    // or a message with images is on its way, and a draft with images that this view does not
+    // show (another theme, agent or a draft chat) is refused with one line.
+    const gate = imageSendGate({
+      imageBusy: this.imageBusy,
+      imageSending: this.imageSending,
+      images: this.composerImages,
+      trayShown: this.imageTrayShown(),
+    });
+    if (!gate.ok) {
+      if (gate.refusal) {
+        this.sendError = gate.refusal;
+        this.sendErrorDetail = null;
+        cx.notify();
+      }
+      return;
+    }
     if (this.draft) {
       this.handleDraftSend(cx);
       return;
@@ -1882,34 +2331,184 @@ export default class ChatPane extends View {
     const bindKey = target.instanceKey;
     const sessionPath = this.transcriptPath;
     const fileId = this.transcriptFileId;
+    const piMissingPath = !sessionPath && !fileId && this.isPiRecordNoFileYet(target)
+      ? this.piMissingPath
+      : null;
 
-    let sentText = "";
+    let composerText = "";
     try {
-      sentText = this.composer?.value() ?? "";
+      composerText = this.composer?.value() ?? "";
     } catch {
       return;
     }
-    if (!sentText.trim()) return;
+    const images = this.imageTrayShown() ? this.composerImages.slice() : [];
+    const sendArgs = { target, bindKey, sessionPath, fileId, piMissingPath, composerText, sentImages: images };
+    if (images.length === 0) {
+      if (!composerText.trim()) return;
+      this.dispatchSend(cx, { ...sendArgs, sentText: composerText });
+      return;
+    }
 
+    // A message with images (ticket 486): the text, an empty line, one `[image: <path>]` line per
+    // image. A refusal shows one line and sends nothing. The send rules of the chat apply as for
+    // text (canSend); each kept copy is checked again; for a terminal on another machine (not
+    // Windows), `hc put` copies each image first.
+    this.imageRefusal = null;
+    const stillSendable = () => {
+      if (this.closed) return false;
+      const live = this.resolveCurrentTarget();
+      return live.kind === "ready" && live.instanceKey === bindKey && this.canSend(live)
+        && this.transcriptPath === sessionPath && this.transcriptFileId === fileId
+        && (!piMissingPath || (this.piMissingPath === piMissingPath && this.piMissingInstanceKey === bindKey));
+    };
+    let sentPaths = [];
+    const start = (sendCx) => sendImageMessage({
+      text: composerText,
+      images,
+      target,
+      canSend: stillSendable,
+      // The live terminal, asked again right before each copy to its machine.
+      destination: () => (this.closed ? null : this.resolveCurrentTarget()),
+      verify: verifyKeptImages,
+      put: putImage,
+      onRemote: (entries) => { recordRemoteImages(entries); },
+      onSending: ({ paths }) => { sentPaths = paths; },
+      // A local terminal reads each kept copy by its path after the send: its hash once more
+      // right before the delivery, after the asynchronous session check (dispatchSend).
+      send: (message) => this.dispatchSend(sendCx, {
+        ...sendArgs,
+        sentText: message,
+        sentPaths,
+        beforeDeliver: target.machine ? null : () => verifyKeptImages(images),
+      }),
+    });
+    this.imageSending = true;
+    cx.notify();
+    cx.spawn(async (remoteCx) => {
+      let done = null;
+      try {
+        done = await start(remoteCx);
+      } catch {
+        done = { sent: false, refusal: null };
+      } finally {
+        this.imageSending = false;
+      }
+      if (this.closed) return;
+      if (!done.sent && done.refusal) this.imageRefusal = done.refusal;
+      remoteCx.notify();
+    });
+  }
+
+  // The send of one message, from the checks of handleSend on: `sentText` goes to the agent,
+  // `composerText` is what the box held (it is cleared only while it still holds that), and
+  // `sentImages` leave the tray once the core confirmed the send. `beforeDeliver()` (a local
+  // message with images): false refuses the delivery after the session check.
+  dispatchSend(cx, {
+    target,
+    bindKey,
+    sessionPath,
+    fileId,
+    piMissingPath = null,
+    sentText,
+    composerText,
+    sentImages = [],
+    sentPaths = [],
+    beforeDeliver = null,
+  }) {
+    const isFirstPiSend = Boolean(piMissingPath && !sessionPath && !fileId);
+    if (isFirstPiSend) {
+      if (piFirstSendLocks.has(bindKey)) return;
+      setPiFirstSendLock(
+        bindKey,
+        {
+          address: target?.address ?? null,
+          terminalKey: terminalKeyFromInstanceKey(bindKey),
+          piMissingPath,
+          phase: "sending",
+        },
+        typeof terminals === "function" ? terminals() : null,
+      );
+    }
     const sendId = ++this.sendSeq;
+    let sendStarted = false;
+    // The sent record (text-only messages too): the message matches at once, so the queued row
+    // shows its images; it stays in the record only when the core confirmed that it typed the
+    // message (also a receipt of an agent that did not start working: send.js `typed`).
+    const recordToken = beginSentRecord({ terminal: target?.address, text: sentText, paths: sentPaths });
+    let recordEnded = false;
+    const endRecord = (outcome) => {
+      if (recordEnded) return;
+      recordEnded = true;
+      const result = outcome?.sent ? outcome.result : null;
+      endSentRecord(recordToken, Boolean(result?.ok || result?.typed === true));
+    };
+    let lockSettled = false;
+    const settleFirstSendLock = (outcome) => {
+      if (!isFirstPiSend || lockSettled) return;
+      lockSettled = true;
+      if (!sendStarted || piFirstSendKnownFailed(outcome)) {
+        clearPiFirstSendLock(bindKey);
+        return;
+      }
+      const existing = piFirstSendLocks.get(bindKey);
+      if (!existing) return;
+      existing.phase = outcome?.sent && outcome.result?.ok === true ? "sent" : "unconfirmed";
+    };
     this.sending = true;
     this.sendError = null;
     this.sendErrorDetail = null;
     this.stopNotice = null;
 
-    const deliver = () => deliverChecked({
-      target, text: sentText,
-      expect: { path: sessionPath, fileId },
-      verify: () => readTranscript({ ...target, address: target.bare, verifyOnly: true }),
-      current: () => {
-        const atSend = this.resolveCurrentTarget();
-        const same = !this.closed && atSend.instanceKey === bindKey && this.activeInstanceKey === bindKey
-          && !this.readError && !this.transcriptGuessed
-          && this.transcriptPath === sessionPath && this.transcriptFileId === fileId;
-        return same ? atSend : null;
-      },
-      send: sendToTerminal,
-    });
+    const matchesSessionState = () => {
+      if (!isFirstPiSend) {
+        return this.transcriptPath === sessionPath && this.transcriptFileId === fileId;
+      }
+      const stillMissing = this.transcriptPath === null && this.transcriptFileId === null
+        && this.piMissingPath === piMissingPath && this.piMissingInstanceKey === bindKey;
+      const boundNewFile = this.transcriptPath === piMissingPath && Boolean(this.transcriptFileId)
+        && this.verifiedInstanceKey === bindKey;
+      return stillMissing || boundNewFile;
+    };
+    const current = () => {
+      const atSend = this.resolveCurrentTarget();
+      const same = !this.closed && atSend.instanceKey === bindKey && this.activeInstanceKey === bindKey
+        && !this.readError && !this.transcriptGuessed
+        && matchesSessionState();
+      return same ? atSend : null;
+    };
+    const trackedSend = (address, text, condition) => {
+      sendStarted = true;
+      return sendToTerminal(address, text, condition);
+    };
+    // A local message with images:
+    // - Both first Pi send and verified-file send run the final image hash check (`beforeDeliver`)
+    //   after the async session/terminal checks, followed directly by the synchronous live check
+    //   before `hc send`. First Pi send also brackets `verifyFile` with fresh `hc get` calls.
+    const deliver = isFirstPiSend
+      ? () => deliverFirstPiMessage({
+        target,
+        text: sentText,
+        piMissingPath,
+        hcFn: runHc,
+        verifyFile: (t) => readTranscript({ ...t, address: t.bare, verifyOnly: true }),
+        isLive: current,
+        boundFileId: () => (
+          this.verifiedInstanceKey === bindKey && this.transcriptPath === piMissingPath && this.transcriptFileId
+            ? this.transcriptFileId
+            : null
+        ),
+        beforeDeliver,
+        beforeDeliverError: CHANGED_LINE,
+        send: trackedSend,
+      })
+      : () => deliverChecked({
+        target,
+        text: sentText,
+        expect: { path: sessionPath, fileId },
+        verify: () => readTranscript({ ...target, address: target.bare, verifyOnly: true }),
+        current,
+        send: sendAfterCheck(trackedSend, beforeDeliver, current),
+      });
 
     if (this.chatMode) {
       // runGuardedQueuedSend executes up to `await deliver()` synchronously, so the queued
@@ -1939,19 +2538,24 @@ export default class ChatPane extends View {
           return live.kind === "ready"
             && live.instanceKey === bindKey
             && bindKey === this.activeInstanceKey
-            && this.transcriptPath === sessionPath
-            && this.transcriptFileId === fileId;
+            && matchesSessionState();
         },
       });
       cx.spawn(async (spawnCx) => {
         let outcome;
         try {
           outcome = await sendPromise;
+          endRecord(outcome);
+          settleFirstSendLock(outcome);
         } catch (err) {
+          endRecord(null);
+          settleFirstSendLock(null);
           if (this.closed) return;
           this.sending = false;
           if (sendId === this.sendSeq) {
-            this.sendError = DELIVERY_UNCONFIRMED_LINE;
+            this.sendError = sendStarted
+              ? DELIVERY_UNCONFIRMED_LINE
+              : "Could not verify the session. Message not sent.";
             this.sendErrorDetail = String(err?.message ?? err ?? "").split(/\r?\n/)[0] || null;
           }
           spawnCx.notify();
@@ -1963,6 +2567,11 @@ export default class ChatPane extends View {
           this.sending = false;
           this.syncTargetState(this.resolveCurrentTarget());
           this.verifiedInstanceKey = null;
+          if (isFirstPiSend) {
+            this.piMissingPath = null;
+            this.piMissingInstanceKey = null;
+            this.wakePoll();
+          }
           this.sendError = "Session not verified. Message not sent.";
           spawnCx.notify();
           return;
@@ -1972,7 +2581,7 @@ export default class ChatPane extends View {
         const sameSession = live.kind === "ready"
           && live.instanceKey === bindKey
           && bindKey === this.activeInstanceKey
-          && this.transcriptPath === sessionPath && this.transcriptFileId === fileId;
+          && matchesSessionState();
         if (!sameSession) {
           spawnCx.notify();
           return;
@@ -1981,11 +2590,14 @@ export default class ChatPane extends View {
           this.sendError = null;
           this.sendErrorDetail = null;
           try {
-            if ((this.composer?.value() ?? "") === sentText) {
+            if ((this.composer?.value() ?? "") === composerText) {
               this.composer?.set_value("");
               this.composerHasText = false;
             }
           } catch { /* ignore */ }
+          if (sentImages.length > 0) {
+            this.composerImages = this.composerImages.filter((img) => !sentImages.includes(img));
+          }
           this.saveChatModeState(live.address);
           this.pinnedToBottom = true;
           this.scrollUpDistance = 0;
@@ -2014,12 +2626,36 @@ export default class ChatPane extends View {
       // Rediscover the session without advancing the poll's cursor. Then check the live target
       // again: the terminal or agent may have changed during the read. The core types only while
       // the agent still reports the checked state, app and session record (deliver.js).
-      const { sent, result } = await deliver();
+      let outcome = null;
+      try {
+        outcome = await deliver();
+        endRecord(outcome);
+        settleFirstSendLock(outcome);
+      } catch (err) {
+        endRecord(null);
+        settleFirstSendLock(null);
+        if (this.closed) return;
+        this.sending = false;
+        if (sendId === this.sendSeq) {
+          this.sendError = sendStarted
+            ? DELIVERY_UNCONFIRMED_LINE
+            : "Could not verify the session. Message not sent.";
+          this.sendErrorDetail = String(err?.message ?? err ?? "").split(/\r?\n/)[0] || null;
+        }
+        cx.notify();
+        return;
+      }
+      const { sent, result } = outcome;
       if (this.closed) return;
       if (!sent) {
         this.sending = false;
         this.syncTargetState(this.resolveCurrentTarget());
         this.verifiedInstanceKey = null;
+        if (isFirstPiSend) {
+          this.piMissingPath = null;
+          this.piMissingInstanceKey = null;
+          this.wakePoll();
+        }
         this.sendError = "Session not verified. Message not sent.";
         cx.notify();
         return;
@@ -2029,7 +2665,7 @@ export default class ChatPane extends View {
       const sameSession = live.kind === "ready"
         && live.instanceKey === bindKey
         && bindKey === this.activeInstanceKey
-        && this.transcriptPath === sessionPath && this.transcriptFileId === fileId;
+        && matchesSessionState();
       if (!sameSession) {
         cx.notify();
         return;
@@ -2038,12 +2674,26 @@ export default class ChatPane extends View {
         this.sendError = null;
         this.sendErrorDetail = null;
         try {
-          if ((this.composer?.value() ?? "") === sentText) {
+          if ((this.composer?.value() ?? "") === composerText) {
             this.composer?.set_value("");
+            this.composerHasText = false;
           }
         } catch { /* ignore */ }
+        if (sentImages.length > 0) {
+          this.composerImages = this.composerImages.filter((img) => !sentImages.includes(img));
+        }
         this.pinnedToBottom = true;
         this.scrollToBottom(live, this.viewMode(), { toEnd: true });
+        if (isFirstPiSend) {
+          cx.spawn(async (pollCx) => {
+            await pollCx.sleep(150);
+            if (this.closed) return;
+            const nowTarget = this.resolveCurrentTarget();
+            if (nowTarget.kind === "ready" && nowTarget.instanceKey === bindKey) {
+              await this.pollOnce(nowTarget, pollCx);
+            }
+          });
+        }
       } else if (!result.skipped && sendId === this.sendSeq) {
         this.sendError = result.error || DELIVERY_UNCONFIRMED_LINE;
         this.sendErrorDetail = result.detail || null;
@@ -2921,6 +3571,26 @@ export default class ChatPane extends View {
     return 800;
   }
 
+  // The width of the thread, and (image input only) the pinned bottom when the image tray's rows
+  // changed the thread's height.
+  handleThreadViewportSize(size, target, cx) {
+    const nextW = size?.width ?? 0;
+    const nextH = size?.height ?? 0;
+    const widthChanged = nextW > 0 && Math.abs(nextW - this.paneWidth) >= 2;
+    const heightChanged = nextH > 0 && this.threadViewportHeight > 0 && Math.abs(nextH - this.threadViewportHeight) >= 2;
+    if (nextH > 0) this.threadViewportHeight = nextH;
+    if (widthChanged) this.paneWidth = nextW;
+    const trayKey = this.imageTrayShown() ? this.imageTrayKey() : null;
+    const trayChanged = trayKey !== null && trayKey !== this.viewportTrayKey;
+    this.viewportTrayKey = trayKey;
+    if (heightChanged && trayChanged && this.pinnedToBottom) {
+      this.scrollToBottom(target, this.viewMode(), { toEnd: true });
+      cx.notify();
+      return;
+    }
+    if (widthChanged) cx.notify();
+  }
+
   readingColWidth() {
     return columnWidth(this.logicalPaneWidth());
   }
@@ -3074,6 +3744,49 @@ export default class ChatPane extends View {
     if (err) {
       return { title: "Could not read transcript", detail: err, isError: true, starting: false };
     }
+    if (isCurrentTarget && this.isPiRecordNoFileYet(target)) {
+      const lockPhase = this.piFirstSendLockPhase(target);
+      if (lockPhase === "sending") {
+        return {
+          title: `Sending to ${agentLabel}…`,
+          detail: "Checking the session and sending your first message.",
+          isError: false,
+          starting: true,
+        };
+      }
+      if (lockPhase === "sent") {
+        return {
+          title: `Starting ${agentLabel}…`,
+          detail: "First message sent. Waiting for the session file.",
+          isError: false,
+          starting: true,
+        };
+      }
+      if (lockPhase === "unconfirmed") {
+        return {
+          title: "First message not confirmed",
+          detail: "Delivery was not confirmed. Check Terminal before sending again.",
+          isError: true,
+          starting: false,
+        };
+      }
+      if (this.canSend(target)) {
+        return {
+          title: `${agentLabel} is ready`,
+          detail: `Your first message starts the ${agentLabel} session.`,
+          isError: false,
+          starting: false,
+        };
+      }
+      if (!this.isStartingTarget(target, isCurrentTarget, nowMs)) {
+        return {
+          title: "No session file yet",
+          detail: `Your first message starts the ${agentLabel} session once ${agentLabel} is ready.`,
+          isError: false,
+          starting: false,
+        };
+      }
+    }
     const starting = target.kind === "ready"
       && !this.transcriptPath
       && this.isStartingTarget(target, isCurrentTarget, nowMs);
@@ -3159,6 +3872,7 @@ export default class ChatPane extends View {
   // A draft from the menu: no terminal yet. The first Send starts the agent with the message.
   renderDraft(t, nowMs) {
     const c = chatTokens(t);
+    this.seenImageVersion = this.imageViewVersion(null);
     const agentName = this.propAgentName ?? "the agent";
     const state = this.draft.state;
     const claim = this.draft.claimedElsewhere ? this.draft.claim : null;
@@ -3188,11 +3902,42 @@ export default class ChatPane extends View {
                 ? { title: `Starting ${agentName}…`, detail: "The agent starts with your message in a new tab.", starting: true }
                 : { title: `New ${agentName} chat`, detail: `Write your first message below. Send starts ${agentName} with it in this space.` };
     const status = claim ? "started" : state === "draft" ? "new" : state === "launching" ? "starting" : this.draft.error ? "stopped" : "started";
+    const showPickers = Boolean(this.draft.id) && !claim && (state === "draft" || state === "launching");
+    const draftControls = showPickers
+      ? renderDraftPickers(t, {
+        kind: this.draftKind,
+        run: this.draftRun,
+        piProfile: this.draftPiProfile,
+        selected: { model: this.draftModel, secondary: this.draftSecondary },
+        openPicker: this.draftOpenPicker,
+        disabled: this.draft.busy || this.imageSending,
+        onOpenChange: (pickerId, open, cx) => {
+          if (open) {
+            this.draftOpenPicker = pickerId;
+          } else if (this.draftOpenPicker === pickerId) {
+            this.draftOpenPicker = null;
+          }
+          cx.notify();
+        },
+        onSelect: (pickerId, value, cx) => {
+          if (pickerId === "model") this.draftModel = value;
+          else this.draftSecondary = value;
+          this.draftOpenPicker = null;
+          cx.notify();
+        },
+      })
+      : null;
     return v_flex().id("chat-pane").size_full().min_h(0).overflow_hidden()
       .bg(c.hasChat ? c.background : t.background).text_color(c.hasChat ? c.foreground : t.foreground).text_size(13.5)
+      .on_size_change((size, cx) => {
+        if (Math.abs((size?.width ?? 0) - this.paneWidth) >= 2) {
+          this.paneWidth = size.width;
+          cx.notify();
+        }
+      })
       .child(this.renderHeader(t, shown, [], nowMs, { statusOverride: status }))
       .child(this.renderEmptyCard(t, shown, card))
-      .child(this.renderComposer(t, shown, null, false, nowMs));
+      .child(this.renderComposer(t, shown, null, false, nowMs, { draftControls }));
   }
 
   // A menu chat before the reader verified its session (startup.js decides the phase).
@@ -3246,6 +3991,10 @@ export default class ChatPane extends View {
     }
 
     const onToggleTool = (itemKey, cx) => this.toggleTool(itemKey, cx);
+    const colW = this.readingColWidth();
+    const sent = this.sentIdentity(target?.address);
+    const resolveImage = this.threadImageResolver(target?.address);
+    const renderImages = (images, rowId) => renderThreadImages(t, m, images, rowId, colW, { align: "start" });
     for (let i = 0; i < selection.blocks.length; i += 1) {
       const el = renderThreadDescriptor(t, mono, m, selection.blocks[i], {
         nowMs,
@@ -3253,6 +4002,9 @@ export default class ChatPane extends View {
         expandedTools: this.expandedTools,
         onToggleTool,
         generation: this.parser.generation,
+        sent,
+        resolveImage,
+        renderImages,
       });
       if (el) children.push(el);
     }
@@ -3294,6 +4046,7 @@ export default class ChatPane extends View {
     }
 
     const allEntries = buildBoxEntries(turns, {
+      sent: this.sentIdentity(target?.address),
       isWorking,
       pendingWorking: turns.length === 0 ? allowEmptyPending : isWorking,
       nowMs,
@@ -3331,6 +4084,7 @@ export default class ChatPane extends View {
       openNotes: this.openNotes,
       expandedTools: this.expandedTools,
       generation: this.parser.generation,
+      resolveImage: this.threadImageResolver(target?.address),
       onToggleGroup: (key, cx) => this.toggleGroup(key, cx),
       onToggleCall: (key, cx) => this.toggleCall(key, cx),
       onToggleToolOutput: (key, cx) => this.toggleTool(key, cx),
@@ -3372,7 +4126,7 @@ export default class ChatPane extends View {
       && !target.recordTitle;
   }
 
-  renderComposer(t, target, model, isCurrentTarget, nowMs) {
+  renderComposer(t, target, model, isCurrentTarget, nowMs, { draftControls = null } = {}) {
     const c = chatTokens(t);
     if (this.claudeRecordMissing(target)) {
       const card = noClaudeRecord(this.binding?.mode === "pane");
@@ -3391,6 +4145,23 @@ export default class ChatPane extends View {
     }
     const canSend = this.canSend(target);
     const disabledReason = canSend ? null : this.sendDisabledReason(target, isCurrentTarget, nowMs);
+    const m = chatLook();
+    const imageInput = this.imageTrayShown();
+    const composerImages = imageInput ? this.composerImagesShown() : [];
+    const hasImages = imageInput && composerImages.length > 0;
+    const sending = this.sending || this.imageSending || this.draft?.state === "launching";
+    const sendReady = canSend && !this.imageBusy && !this.imageSending;
+    const paneWidth = this.logicalPaneWidth();
+    const wrapPadX = imageInput && paneWidth > 0 && paneWidth < 460 ? 10 : 18;
+    const imagesTray = hasImages
+      ? renderComposerImages(t, m, composerImages, {
+        busy: sending || this.imageBusy,
+        onRemoveImage: (idx, cx) => this.handleRemoveImage(idx, cx),
+        paneWidth,
+        wrapPadX,
+      })
+      : null;
+    const refusalRow = (imageInput || Boolean(this.draft)) ? renderImageRefusal(t, m, this.imageRefusal) : null;
     const metaParts = [];
     if (model) metaParts.push(model);
     if (target.address) metaParts.push(target.address);
@@ -3399,7 +4170,7 @@ export default class ChatPane extends View {
     const sendHint = composerSendHint();
     const sendTip = composerSendTooltip(mac);
 
-    return h_flex().id("chat-composer-wrap").flex_none().w_full().justify_center().px(18).pb(14).pt(8)
+    return h_flex().id("chat-composer-wrap").flex_none().w_full().justify_center().px(wrapPadX).pb(14).pt(8)
       .child(
         v_flex().w_full().max_w(COLUMN_MAX_W).min_w(0).gap(7)
           .when(target.status === "blocked", (el) => el.child(
@@ -3425,48 +4196,64 @@ export default class ChatPane extends View {
                 div().id("chat-send-error-detail").text_size(11.5).text_color(c.hasChat ? c.faint : t.dim).truncate().child(this.sendErrorDetail),
               )),
           ))
+          .when(Boolean(draftControls), (el) => el.child(draftControls))
           .child(
-            h_flex().id("chat-composer-box").w_full().min_w(0).px(14).py(10).gap(10).items_end()
+            v_flex().id("chat-composer-box").w_full().min_w(0).overflow_hidden()
               .rounded(16).border_1().border_color(c.hasChat ? c.input : (t.input ?? t.border))
               .bg(c.hasChat ? c.surface : (t.surface ?? t.background))
+              .when(Boolean(imagesTray), (el) => el.child(imagesTray))
               .child(
-                // While a draft starts its agent the text shows, but cannot change (startup.js).
-                this.draft?.state === "launching"
-                  ? div().id("chat-draft-sent").flex_1().min_w(0).whitespace_normal().text_size(13.5).text_color(c.hasChat ? c.mutedForeground : t.muted)
-                    .child(this.draftSentText ?? "")
-                  : div().flex_1().min_w(0)
-                    .key_context(COMPOSER_KEY_CONTEXT)
-                    .on_action(COMPOSER_SUBMIT_ACTION, (_event, cx) => {
-                      cx?.stop_propagation?.();
-                      handleComposerSubmit({
-                        canSend: () => this.canSend(),
-                        text: safeComposerText(this.composer),
-                        onSend: (sendCx) => this.handleSend(sendCx),
-                        cx,
-                      });
-                    })
-                    .on_key_down((event, cx) => {
-                      handleComposerKeyDown(event, cx, {
-                        canSend: () => this.canSend(),
-                        getText: () => safeComposerText(this.composer),
-                        onSend: (sendCx) => this.handleSend(sendCx),
-                      });
-                    })
-                    .child(Textarea.new(this.composer).w_full().text_size(13.5).text_color(c.hasChat ? c.foreground : t.foreground)),
+                h_flex().w_full().min_w(0).px(14).py(10).gap(10).items_end()
+                  .when(imageInput, (el) => el.child(
+                    renderImagePickButton(t, m, {
+                      size: 32,
+                      iconSize: 16,
+                      imageBusy: this.imageBusy,
+                      onPickImage: sending ? null : (cx) => this.handlePickImages(cx),
+                    }),
+                  ))
+                  .child(
+                    // While a draft starts its agent the text shows, but cannot change (startup.js).
+                    this.draft?.state === "launching"
+                      ? div().id("chat-draft-sent").flex_1().min_w(0).whitespace_normal().text_size(13.5).text_color(c.hasChat ? c.mutedForeground : t.muted)
+                        .child(this.draftSentText ?? "")
+                      : div().flex_1().min_w(0)
+                        .key_context(COMPOSER_KEY_CONTEXT)
+                        .on_action(COMPOSER_SUBMIT_ACTION, (_event, cx) => {
+                          cx?.stop_propagation?.();
+                          handleComposerSubmit({
+                            canSend: () => this.canSend(),
+                            text: safeComposerText(this.composer),
+                            hasImages,
+                            onSend: (sendCx) => this.handleSend(sendCx),
+                            cx,
+                          });
+                        })
+                        .on_key_down((event, cx) => {
+                          handleComposerKeyDown(event, cx, {
+                            canSend: () => this.canSend(),
+                            getText: () => safeComposerText(this.composer),
+                            hasImages,
+                            onSend: (sendCx) => this.handleSend(sendCx),
+                          });
+                        })
+                        .child(Textarea.new(this.composer).w_full().text_size(13.5).text_color(c.hasChat ? c.foreground : t.foreground)),
+                  )
+                  .child(
+                    h_flex().id("chat-send-btn").flex_none().h(32).px(16).items_center().justify_center()
+                      .rounded_full()
+                      .bg(c.hasChat ? (sendReady ? c.primary : c.secondary) : (t.solid ?? t.accent))
+                      .text_color(c.hasChat ? (sendReady ? c.primaryForeground : c.mutedForeground) : (t.solid_foreground ?? t.accent_foreground))
+                      .text_size(12.5).font_semibold()
+                      .when(!sendReady, (el) => el.when(!c.hasChat, (x) => x.opacity(0.45)).tooltip(disabledReason || (sending ? "Sending…" : "Send is off")))
+                      .when(sendReady, (el) => el.cursor_pointer()
+                        .hover((s) => (c.hasChat ? s.bg(c.primaryHover) : s.opacity(0.85)))
+                        .tooltip(sendTip)
+                        .on_click((_e, cx) => this.handleSend(cx)))
+                      .child(sending ? "Sending…" : "Send"),
+                  ),
               )
-              .child(
-                h_flex().id("chat-send-btn").flex_none().h(32).px(16).items_center().justify_center()
-                  .rounded_full()
-                  .bg(c.hasChat ? (canSend ? c.primary : c.secondary) : (t.solid ?? t.accent))
-                  .text_color(c.hasChat ? (canSend ? c.primaryForeground : c.mutedForeground) : (t.solid_foreground ?? t.accent_foreground))
-                  .text_size(12.5).font_semibold()
-                  .when(!canSend, (el) => el.when(!c.hasChat, (x) => x.opacity(0.45)).tooltip(disabledReason || "Send is off"))
-                  .when(canSend, (el) => el.cursor_pointer()
-                    .hover((s) => (c.hasChat ? s.bg(c.primaryHover) : s.opacity(0.85)))
-                    .tooltip(sendTip)
-                    .on_click((_e, cx) => this.handleSend(cx)))
-                  .child(this.sending ? "Sending…" : "Send"),
-              ),
+              .when(Boolean(refusalRow), (el) => el.child(refusalRow)),
           )
           .child(
             h_flex().w_full().min_w(0).px(6).gap(10).justify_between().items_center()
@@ -3558,6 +4345,8 @@ export default class ChatPane extends View {
           pulseOn: this.workingPulse,
           reduceMotion,
           questionCtx,
+          resolveImage: this.threadImageResolver(target?.address),
+          sent: this.sentIdentity(target?.address),
           onToggleTurn: (id, latest, cx) => this.toggleTurn(id, latest, cx),
           onToggleGroup: (key, cx) => this.toggleGroup(key, cx),
           onToggleCall: (key, cx) => this.toggleCall(key, cx),
@@ -3573,6 +4362,7 @@ export default class ChatPane extends View {
           working: isWorking,
           nowMs,
           colors,
+          sent: this.sentIdentity(target?.address),
           onToggleTurn: (id, latest, cx) => this.toggleTurn(id, latest, cx),
         })));
       }
@@ -3595,6 +4385,7 @@ export default class ChatPane extends View {
       )));
     }
 
+    const pendingResolveImage = this.threadImageResolver(target?.address);
     for (const qItem of pendingItems) {
       children.push(wrapBlock(
         div().w_full().min_w(0).pt(fm.hairline ? 8 : 10)
@@ -3603,6 +4394,7 @@ export default class ChatPane extends View {
             colors,
             hoveredId: this.hoveredMessageId,
             copiedId: this.copiedCodeId,
+            resolveImage: pendingResolveImage,
             onHoverMessage: (id, hovered, cx) => this.setHoveredMessage(id, hovered, cx),
             onCopy: (id, text, cx) => this.copyCode(id, text, cx),
             onOpenMenu: (items) => this.openCopyMenu(items, fm),
@@ -3616,12 +4408,6 @@ export default class ChatPane extends View {
       .px(fm.threadPadX).pt(fm.threadPadY).pb(4).gap(fm.threadGap)
       .items_center()
       .overflow_y_scrollbar().track_scroll(this.scroll)
-      .on_size_change((size, cx) => {
-        if (Math.abs((size?.width ?? 0) - this.paneWidth) >= 2) {
-          this.paneWidth = size.width;
-          cx.notify();
-        }
-      })
       .on_scroll_wheel((event, cx) => {
         const dy = event?.delta?.y ?? 0;
         if (dy > 0) {
@@ -3676,6 +4462,7 @@ export default class ChatPane extends View {
       isWorking,
       isBlocked,
       showPendingWorking,
+      address: target?.address ?? null,
     });
     const allRows = projection.rows;
     const openOlderCount = projection.openOlderCount;
@@ -3785,6 +4572,7 @@ export default class ChatPane extends View {
     }
 
     let resolvedScrollChildIdx = null;
+    const resolveImage = this.threadImageResolver(target?.address);
     for (const row of visible) {
       const el = renderPickedThreadRow(t, mono, fm, row, {
         agentName,
@@ -3803,6 +4591,8 @@ export default class ChatPane extends View {
         pulseOn: this.workingPulse,
         reduceMotion,
         questionCtx,
+        resolveImage,
+        sent: this.sentIdentity(target?.address),
         onToggleTurn: (id, latest, cx) => this.toggleTurn(id, latest, cx),
         onToggleCall: (key, cx, opts) => this.toggleCall(key, cx, opts),
         onToggleThinking: (key, cx) => this.toggleThinking(key, cx),
@@ -3891,12 +4681,6 @@ export default class ChatPane extends View {
       .px(24).pt(24).pb(14).gap(0)
       .items_center()
       .overflow_y_scrollbar().track_scroll(this.scroll)
-      .on_size_change((size, cx) => {
-        if (Math.abs((size?.width ?? 0) - this.paneWidth) >= 2) {
-          this.paneWidth = size.width;
-          cx.notify();
-        }
-      })
       .on_scroll_wheel((event) => {
         this.recordPickedContentBounds(event?.bounds);
       })
@@ -3996,6 +4780,7 @@ export default class ChatPane extends View {
   renderChatMode(t, mono, target, turns, isCurrentTarget, nowMs) {
     const c = chatTokens(t);
     const fm = foldedLook();
+    this.seenImageVersion = this.imageViewVersion(target?.address);
     if (this.lastPickedTheme !== null && this.lastPickedTheme !== c.hasChat) {
       if (this.lastPickedTheme && !c.hasChat && this.preservedTurns?.size > 0) {
         for (const id of this.preservedTurns) this.openTurns.add(id);
@@ -4210,6 +4995,7 @@ export default class ChatPane extends View {
       ))
       .child(
         v_flex().id("fh-thread-shell").relative().flex_1().min_h(0).w_full().min_w(0)
+          .on_size_change((size, cx) => this.handleThreadViewportSize(size, target, cx))
           .child(
             c.hasChat
               ? this.renderPickedChatThread(t, mono, fm, target, turns, foldedMeta, pendingItems, isCurrentTarget, nowMs, questionCtx)
@@ -4234,7 +5020,7 @@ export default class ChatPane extends View {
         target,
         canSend,
         canSendLive: () => this.canSend(),
-        sending: this.sending,
+        sending: this.sending || this.imageSending,
         disabledReason,
         sendError: this.sendError,
         sendErrorDetail: this.sendErrorDetail,
@@ -4247,6 +5033,12 @@ export default class ChatPane extends View {
         showStop,
         stopping,
         stopNotice,
+        imageInput: this.imageTrayShown(),
+        composerImages: this.composerImagesShown(),
+        imageRefusal: this.imageRefusal,
+        imageBusy: this.imageBusy,
+        onPickImage: (cx) => this.handlePickImages(cx),
+        onRemoveImage: (idx, cx) => this.handleRemoveImage(idx, cx),
         onSend: (cx) => this.handleSend(cx),
         onStop: stopScope ? (cx) => this.handleStop(cx, stopScope) : null,
         onTerminal: target.address ? () => this.openTerminal(target.address) : null,
@@ -4330,6 +5122,7 @@ export default class ChatPane extends View {
       return this.renderChatMode(t, mono, target, turns, isCurrentTarget, nowMs);
     }
 
+    this.seenImageVersion = this.imageViewVersion(target?.address);
     const m = chatLook();
     const viewMode = this.viewMode();
     if (

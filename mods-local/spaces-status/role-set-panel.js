@@ -207,6 +207,12 @@ export function renderRoleSetPanel({
   onTileMouseDown,
   onStarClick = null,
   onFavoritesMouseDown = null,
+  canCopyAll = false,
+  canCopySubagents = false,
+  handoffCopied = false,
+  roleModelsCopied = false,
+  onCopyAllClick = null,
+  onCopySubagentsClick = null,
   height = null,
   scroll = false,
   scrollHandle = null,
@@ -247,6 +253,13 @@ export function renderRoleSetPanel({
     : favList.length > 0
       ? `Choose a favorite role set (${favList.length} saved)`
       : "No favorites saved";
+  const copyAllTip = canCopyAll
+    ? (handoffCopied ? "Handoff command copied" : "Copy handoff command to clipboard")
+    : "No handoff command available to copy";
+  const copySubagentsTip = canCopySubagents
+    ? (roleModelsCopied ? "Role models copied" : "Copy subagent role models to clipboard")
+    : "No subagent role models available to copy";
+  const stop = (_e, cx) => cx.stop_propagation();
 
   if (isHairline()) {
     const panelBg = t?.surface ?? PALETTE.panelBg;
@@ -428,6 +441,56 @@ export function renderRoleSetPanel({
           ),
       );
 
+    const copyButton = (id, label, enabled, tip, onClick) =>
+      div()
+        .id(id)
+        .flex_grow(1)
+        .flex_shrink(0)
+        .h(HAIRLINE_SHAPES.controlHeight)
+        .px(7)
+        .rounded(HAIRLINE_SHAPES.radius.control)
+        .border_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(HAIRLINE_SHAPES.fontSize.small)
+        .font_medium()
+        .whitespace_nowrap()
+        .tooltip(tip)
+        .on_mouse_down("left", stop)
+        .on_mouse_up("left", stop)
+        .when(enabled, (b) =>
+          b
+            .bg(tileBg)
+            .border_color(t?.input ?? tileBorder)
+            .text_color(titleColor)
+            .cursor_pointer()
+            .hover((s) => s.bg(tileHoverBg))
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              if (!sample && onClick) onClick(space, cx);
+            }),
+        )
+        .when(!enabled, (b) =>
+          b
+            .bg(tileBg)
+            .border_color(tileBorder)
+            .text_color(dimColor)
+            .opacity(0.45)
+            .cursor_not_allowed(),
+        )
+        .child(label);
+
+    const copyRow = h_flex()
+      .id("role-set-copy-row")
+      .w_full()
+      .min_w(0)
+      .flex_wrap()
+      .gap(5)
+      .when(scroll, (el) => el.pr(8))
+      .child(copyButton("role-set-copy-all", "Copy All", canCopyAll, copyAllTip, onCopyAllClick))
+      .child(copyButton("role-set-copy-subagents", "Copy Subagents", canCopySubagents, copySubagentsTip, onCopySubagentsClick));
+
     const innerContent = v_flex()
       .id("role-panel-content-hairline")
       .w_full()
@@ -436,6 +499,7 @@ export function renderRoleSetPanel({
       .gap(gap)
       .when(Boolean(onNaturalHeightChange), (el) => el.on_size_change((size, cx) => onNaturalHeightChange(size, cx)))
       .child(titleRow)
+      .child(copyRow)
       .child(favoritesRow)
       .child(
         v_flex()
@@ -685,6 +749,56 @@ export function renderRoleSetPanel({
         ),
     );
 
+  const copyButton = (id, label, enabled, tip, onClick) =>
+    div()
+      .id(id)
+      .flex_grow(1)
+      .flex_shrink(0)
+      .h(22)
+      .px(8)
+      .rounded_full()
+      .border_1()
+      .flex()
+      .items_center()
+      .justify_center()
+      .text_size(10.5)
+      .font_semibold()
+      .whitespace_nowrap()
+      .tooltip(tip)
+      .on_mouse_down("left", stop)
+      .on_mouse_up("left", stop)
+      .when(enabled, (b) =>
+        b
+          .bg(t?.raised ?? tileBg)
+          .border_color(tileBorder)
+          .text_color(titleColor)
+          .cursor_pointer()
+          .hover((s) => s.bg(t?.hover ?? tileBg).border_color(focusBorder))
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (!sample && onClick) onClick(space, cx);
+          }),
+      )
+      .when(!enabled, (b) =>
+        b
+          .bg(tileBg)
+          .border_color(dividerColor)
+          .text_color(dimColor)
+          .opacity(0.45)
+          .cursor_not_allowed(),
+      )
+      .child(label);
+
+  const copyRow = h_flex()
+    .id("role-set-copy-row")
+    .w_full()
+    .min_w(0)
+    .flex_wrap()
+    .gap(5)
+    .when(scroll, (el) => el.pr(8))
+    .child(copyButton("role-set-copy-all", "Copy All", canCopyAll, copyAllTip, onCopyAllClick))
+    .child(copyButton("role-set-copy-subagents", "Copy Subagents", canCopySubagents, copySubagentsTip, onCopySubagentsClick));
+
   const innerContent = v_flex()
     .id("role-panel-content-pill")
     .w_full()
@@ -693,6 +807,7 @@ export function renderRoleSetPanel({
     .gap(gap)
     .when(Boolean(onNaturalHeightChange), (el) => el.on_size_change((size, cx) => onNaturalHeightChange(size, cx)))
     .child(titleRow)
+    .child(copyRow)
     .child(favoritesRow)
     .child(
       v_flex()

@@ -4,7 +4,7 @@
 import { formatFooterDuration, parseModelIdentity } from "../_lib/ops-footer.js";
 import { formatDuration } from "../_lib/transcript.js";
 import { oneLine } from "./boxes.js";
-import { formatWorked, isTurnExpanded, promptPreview, senderChipInfo } from "./folded-history.js";
+import { formatWorked, isTurnExpanded, promptPreview, queuedCompactText, queuedShownText, senderChipInfo } from "./folded-history.js";
 
 export const DEFAULT_VISIBLE_ROWS = 120;
 export const MAX_WINDOW_ROWS = 160;
@@ -1166,6 +1166,8 @@ export function buildChatThreadRows(entries, pendingItems = [], {
   isWorking = false,
   isBlocked = false,
   showPendingWorking = false,
+  // The sent record (image-files.js): which paste envelopes and image lines this view sent.
+  sent = null,
 } = {}) {
   const list = Array.isArray(entries) ? entries : [];
   const pending = Array.isArray(pendingItems) ? pendingItems : [];
@@ -1237,7 +1239,7 @@ export function buildChatThreadRows(entries, pendingItems = [], {
     }
 
     const sender = senderChipInfo(turn);
-    const preview = promptPreview(turn);
+    const preview = promptPreview(turn, sent);
     if (preview.fullText) {
       if (sender.isOwner) {
         rows.push({
@@ -1285,7 +1287,8 @@ export function buildChatThreadRows(entries, pendingItems = [], {
           rowId: `fh-q-${turn.id}-${qi}`,
           hoverId: `queued-att:${turn.id}:${qi}`,
           copyKey: `copy-qatt-${turn.id}-${qi}`,
-          text: q.text,
+          // A queued Claude Code entry: the text inside its paste envelope, as for a turn.
+          text: queuedShownText(q, sent),
           status: "queued",
           showQueuedMark: true,
           isLatest: true,
@@ -1302,7 +1305,7 @@ export function buildChatThreadRows(entries, pendingItems = [], {
         kind: "older_queued",
         id: claimUniqueKey(seenTopIds, `oq:${turn.id}`, ei),
         turn,
-        queued: queuedAttachments,
+        queued: queuedAttachments.map((q) => ({ ...q, text: queuedCompactText(q, sent) })),
         isLatest: false,
       });
     }

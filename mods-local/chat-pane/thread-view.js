@@ -17,6 +17,8 @@ import {
   renderHoverCopyButton,
   renderQuestionCard,
   renderStateMark,
+  renderThreadImages,
+  splitSentImages,
 } from "./folded-view.js";
 import { classifyPickedQuestionCard, questionAnswerSummary } from "./question-card.js";
 import { formatToolToggleLabel } from "./render.js";
@@ -504,7 +506,7 @@ export function renderThreadDiffBox(t, mono, diff, item, {
     ));
 }
 
-// --- User bubble (.ask) and queued bubble (.queued) ---
+// --- User bubble (.ask), its images, and queued bubble (.queued) ---
 
 function renderPickedUserBubble(t, fm, {
   rowId,
@@ -515,40 +517,45 @@ function renderPickedUserBubble(t, fm, {
   colWidth = READ_MAX_W,
   hoveredId = null,
   copiedId = null,
+  resolveImage = null,
   onHoverMessage = null,
   onCopy = null,
   onOpenMenu = null,
 } = {}) {
   const c = chatTokens(t);
   const bubbleMaxW = Math.max(200, Math.round(colWidth * 0.78));
-  const lines = String(text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const { shownText, images } = splitSentImages(text, resolveImage);
+  const lines = shownText ? shownText.split("\n") : [];
   const isHovered = hoveredId === hoverId;
   const isCopied = copiedId === copyKey;
+  const imagesNode = renderThreadImages(t, fm, images, rowId, colWidth);
 
-  let bubble = v_flex().id(`${rowId}-bubble`).max_w(bubbleMaxW).min_w(0).overflow_hidden()
-    .px(18).py(9).gap(2)
-    .rounded(22).bg(c.secondary)
-    .children(lines.map((line) => (
-      div().min_w(0).whitespace_normal()
-        .text_size(15).line_height(1.55).text_color(c.strong)
-        .child(line || " ")
-    )));
+  let bubble = lines.length > 0
+    ? v_flex().id(`${rowId}-bubble`).max_w(bubbleMaxW).min_w(0).overflow_hidden()
+      .px(18).py(9).gap(2)
+      .rounded(22).bg(c.secondary)
+      .children(lines.map((line) => (
+        div().min_w(0).whitespace_normal()
+          .text_size(15).line_height(1.55).text_color(c.strong)
+          .child(line || " ")
+      )))
+    : null;
 
-  if (onOpenMenu) {
+  if (bubble && onOpenMenu) {
     bubble = bubble.on_mouse_down("right", (event, cx) => {
       cx.stop_propagation();
-      onOpenMenu([{ label: "Copy message", text }], event);
+      onOpenMenu([{ label: "Copy message", text: shownText }], event);
     });
   }
 
   let row = v_flex().id(rowId).w_full().min_w(0).pb(16).items_end().gap(4)
-    .child(
+    .when(Boolean(bubble), (rowEl) => rowEl.child(
       h_flex().w_full().min_w(0).justify_end().items_end().gap(6)
         .when(Boolean(onCopy), (el) => el.child(
           renderHoverCopyButton(t, fm, {
             id: `${rowId}-copy`,
             copyKey,
-            text,
+            text: shownText,
             visible: isHovered,
             copied: isCopied,
             showLabel: false,
@@ -556,7 +563,8 @@ function renderPickedUserBubble(t, fm, {
           }),
         ))
         .child(bubble),
-    )
+    ))
+    .when(Boolean(imagesNode), (el) => el.child(imagesNode))
     .when(Boolean(statusLabel), (el) => el.child(
       div().id(`${rowId}-status`).text_size(12).text_color(c.faint).child(statusLabel),
     ));
@@ -571,43 +579,48 @@ function renderPickedQueuedContent(t, fm, row, {
   colWidth = READ_MAX_W,
   hoveredId = null,
   copiedId = null,
+  resolveImage = null,
   onHoverMessage = null,
   onCopy = null,
   onOpenMenu = null,
 } = {}) {
   const c = chatTokens(t);
   const bubbleMaxW = Math.max(200, Math.round(colWidth * 0.78));
-  const lines = String(row.text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const { shownText, images } = splitSentImages(row.text, resolveImage);
+  const lines = shownText ? shownText.split("\n") : [];
+  const imagesNode = renderThreadImages(t, fm, images, row.rowId, colWidth);
   const isHovered = hoveredId === row.hoverId;
   const isCopied = copiedId === row.copyKey;
   const isSending = row.status === "sending";
   const showQueuedMark = row.showQueuedMark !== false;
 
-  let bubble = v_flex().id(`${row.rowId}-bubble`).max_w(bubbleMaxW).min_w(0).overflow_hidden()
-    .px(18).py(9).gap(2)
-    .rounded(22).bg(c.background)
-    .border(1.5).border_dashed().border_color(c.input)
-    .children(lines.map((line) => (
-      div().min_w(0).whitespace_normal()
-        .text_size(15).line_height(1.55).text_color(c.foreground)
-        .child(line || " ")
-    )));
+  let bubble = lines.length > 0
+    ? v_flex().id(`${row.rowId}-bubble`).max_w(bubbleMaxW).min_w(0).overflow_hidden()
+      .px(18).py(9).gap(2)
+      .rounded(22).bg(c.background)
+      .border(1.5).border_dashed().border_color(c.input)
+      .children(lines.map((line) => (
+        div().min_w(0).whitespace_normal()
+          .text_size(15).line_height(1.55).text_color(c.foreground)
+          .child(line || " ")
+      )))
+    : null;
 
-  if (onOpenMenu) {
+  if (bubble && onOpenMenu) {
     bubble = bubble.on_mouse_down("right", (event, cx) => {
       cx.stop_propagation();
-      onOpenMenu([{ label: "Copy message", text: row.text }], event);
+      onOpenMenu([{ label: "Copy message", text: shownText }], event);
     });
   }
 
   let wrap = v_flex().id(row.rowId).w_full().min_w(0).pt(4).items_end().gap(5)
-    .child(
+    .when(Boolean(bubble), (wrapEl) => wrapEl.child(
       h_flex().w_full().min_w(0).justify_end().items_end().gap(6)
         .when(Boolean(onCopy), (el) => el.child(
           renderHoverCopyButton(t, fm, {
             id: `${row.rowId}-copy`,
             copyKey: row.copyKey,
-            text: row.text,
+            text: shownText,
             visible: isHovered,
             copied: isCopied,
             showLabel: false,
@@ -615,7 +628,8 @@ function renderPickedQueuedContent(t, fm, row, {
           }),
         ))
         .child(bubble),
-    )
+    ))
+    .when(Boolean(imagesNode), (el) => el.child(imagesNode))
     .when(isSending || showQueuedMark, (el) => el.child(
       h_flex().id(`${row.rowId}-status`).flex_none().gap(4).items_center()
         .child(div().text_size(12).font_semibold().text_color(c.strong).child(isSending ? "Sending\u2026" : "Queued"))
@@ -962,6 +976,8 @@ export function renderPickedThreadRow(t, mono, fm, row, {
   pulseOn = true,
   reduceMotion = false,
   questionCtx = null,
+  resolveImage = null,
+  sent = null,
   onToggleTurn = null,
   onToggleCall = null,
   onToggleThinking = null,
@@ -992,6 +1008,7 @@ export function renderPickedThreadRow(t, mono, fm, row, {
         nowMs,
         colors: null,
         stateMark: mark,
+        sent,
         onToggleTurn,
       }));
     }
@@ -1028,6 +1045,7 @@ export function renderPickedThreadRow(t, mono, fm, row, {
         colWidth,
         hoveredId,
         copiedId,
+        resolveImage,
         onHoverMessage,
         onCopy,
         onOpenMenu,
@@ -1275,6 +1293,7 @@ export function renderPickedThreadRow(t, mono, fm, row, {
           colWidth: contentWidth,
           hoveredId,
           copiedId,
+          resolveImage,
           onHoverMessage,
           onCopy,
           onOpenMenu,

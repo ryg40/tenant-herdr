@@ -13,12 +13,13 @@ export const CORE_UPDATE_LINE = "The core cannot check the chat's send condition
 const STATES = ["idle", "working", "done"];
 const RECORD = "desktop-chat";
 // `hc send` exits: 2 is a usage error before any request (an hc without the conditions), 10 a
-// condition that failed as typing started. Neither types anything.
+// condition that failed as typing started, and 12 a draft held in the terminal input. None types anything.
 const USAGE_EXIT = 2;
 const STATUS_MISMATCH_EXIT = 10;
+const DRAFT_HELD_EXIT = 12;
 // The error kinds of `hc send` that come before any typing (herdr-core C2a contract).
 const NOT_TYPED = new Set([
-  "not_found", "machine_unknown", "invalid_params", "needs_target", "config", "blocked", "finished",
+  "not_found", "machine_unknown", "invalid_params", "needs_target", "config", "blocked", "finished", "draft_held",
 ]);
 // Two kinds come before typing only on this machine. On a send to another machine they also
 // come after the call went out (herdr-core remote.rs): the line dropped, or the wait for the
@@ -75,12 +76,12 @@ export function conditionArgs(condition) {
  * Empty/whitespace-only text sends nothing and returns { ok: false, skipped: true }.
  * On confirmed success (exit 0 AND the core's send receipt on stdout, with `started` not false)
  * returns { ok: true, skipped: false }. A receipt with `started: false` (typed, not seen working)
- * and any other reply with exit 0 are unconfirmed.
+ * and any other reply with exit 0 are unconfirmed; the receipt adds `typed: true` (the text went in).
  * A refusal before any typing returns { ok: false, skipped: false, unconfirmed: false, error, detail? }:
- * a condition that failed (exit 10), an hc without the conditions (exit 2), a core without them
- * (needs_update), the other error kinds that come before typing (NOT_TYPED), and for a target on
- * this machine LOCAL_NOT_TYPED. For a target on another machine those two are unconfirmed, with
- * the core's hint in the detail.
+ * a condition that failed (exit 10), a draft held in the terminal (exit 12 / draft_held), an hc
+ * without the conditions (exit 2), a core without them (needs_update), the other error kinds that
+ * come before typing (NOT_TYPED), and for a target on this machine LOCAL_NOT_TYPED. For a target
+ * on another machine those two are unconfirmed, with the core's hint in the detail.
  * Every other result is unconfirmed and returns
  *   { ok: false, skipped: false, unconfirmed: true, error: DELIVERY_UNCONFIRMED_LINE, detail: "<first line>" }.
  */
@@ -113,17 +114,23 @@ export async function sendMessage({ address, text, hcFn, condition = null }) {
       if (receipt && receipt.started !== false) {
         return { ok: true, skipped: false, unconfirmed: false };
       }
+      if (receipt) {
+        return { ok: false, skipped: false, unconfirmed: true, typed: true, error: DELIVERY_UNCONFIRMED_LINE, detail: NOT_STARTED_DETAIL };
+      }
       return {
         ok: false,
         skipped: false,
         unconfirmed: true,
         error: DELIVERY_UNCONFIRMED_LINE,
-        detail: receipt ? NOT_STARTED_DETAIL : detail || "Unexpected send output.",
+        detail: detail || "Unexpected send output.",
       };
     }
 
     const refused = (line, more = detail) => ({ ok: false, skipped: false, unconfirmed: false, error: line, detail: more });
     if (res.code === STATUS_MISMATCH_EXIT || error?.kind === "status_mismatch") return refused(AGENT_CHANGED_LINE);
+    if (res.code === DRAFT_HELD_EXIT || error?.kind === "draft_held") {
+      return refused(detail || "A draft is held in the terminal. Clear it before sending again.");
+    }
     if (res.code === USAGE_EXIT || error?.kind === "usage") return refused(HC_UPDATE_LINE);
     if (error?.kind === "needs_update") return refused(CORE_UPDATE_LINE, firstLine(error.hint) || detail);
     if (NOT_TYPED.has(error?.kind)) return refused(detail || "Send refused by core.");

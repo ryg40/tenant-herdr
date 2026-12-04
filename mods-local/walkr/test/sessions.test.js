@@ -15,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { ENTRY_LIMIT, FEEDBACK_ENTRY_LIMIT, KEPT, READER, RECORD_LIMIT, detailOf, isSessionId, listOf, mergeLists, openPlan, pageOf, readMachines, readerReply, sessionsRoot, visibleSessions, waitingCountToPublish } from "../sessions.js";
+import { formatRating, ratingStars, sessionDocument } from "../document.js";
 import { Lookup, lookupPage } from "../page.js";
 
 const execFileAsync = promisify(execFile);
@@ -217,7 +218,7 @@ async function standIn(t, answer) {
 
 const TOKEN = "fixture-token-not-real";
 // The protocol of the present Walkr server (tenant-pi packages/walkr/src/paths.js, SERVER_PROTOCOL).
-const PROTOCOL = 11;
+const PROTOCOL = 12;
 // The real server gives 64 hex digits (compare-server.js, pagePath).
 const PAGE = `/_walkr/compare/g/${"0123456789abcdef".repeat(4)}`;
 const CAPABILITIES = "/_walkr/compare/api/capabilities";
@@ -319,19 +320,21 @@ test("page refuses a record of another protocol, and a server of another pid, pr
   assert.ok(!root.seen.some((request) => request.url === PAGE_API));
 });
 
-test("page accepts a server of protocol 10 or 11 and refuses an unknown one before the token", async (t) => {
-  for (const protocol of [10, 11]) {
+test("page accepts a server of protocol 10, 11 or 12 and refuses an unknown one before the token", async (t) => {
+  for (const protocol of [10, 11, 12]) {
     const found = await lookup(t, { record: { protocol }, health: { protocol } });
     assert.deepEqual(found.reply, { port: found.port, path: PAGE });
   }
-  // The record names an unknown protocol: refused, and nothing is asked.
-  const record = await lookup(t, { record: { protocol: 12 }, health: { protocol: 12 } });
-  assert.ok(record.reply.none);
-  assert.deepEqual(record.seen, []);
+  // The record names an unknown or non-integer protocol: refused, and nothing is asked.
+  for (const protocol of [13, "12"]) {
+    const record = await lookup(t, { record: { protocol }, health: { protocol: 12 } });
+    assert.equal(record.reply.none, "invalid");
+    assert.deepEqual(record.seen, []);
+  }
   // /health names another protocol than its record, unknown or known: refused, and the token is not sent.
-  for (const [of, answered] of [[11, 12], [10, 11]]) {
+  for (const [of, answered] of [[12, 13], [11, 12]]) {
     const health = await lookup(t, { record: { protocol: of }, health: { protocol: answered } });
-    assert.ok(health.reply.none);
+    assert.equal(health.reply.none, "server");
     assert.ok(health.seen.length > 0 && health.seen.every((request) => request.token === null), "no request carries the token");
   }
 });
@@ -708,9 +711,15 @@ test("a Feedback read past its time gives the Compare answer, exit 0", async (t)
 test("a click on a waiting Feedback row opens its page only when the server proves the Compare and the Feedback folder of this home", async (t) => {
   const id = "20260105T000000Z-feedbacc0001";
   const row = { id, created: 1, updated: null, status: "open", title: null, repo: null, machine: null, feedback: true };
-  // Proven; another Feedback root; another Compare root; a server of protocol 10.
+  // Proven on protocol 12 and 11; another Feedback root; another Compare root; a server of protocol 10.
   const other = "0".repeat(64);
-  for (const [options, proven] of [[{}, true], [{ feedbackRootId: other }, false], [{ rootId: other }, false], [{ record: { protocol: 10 }, health: { protocol: 10 } }, false]]) {
+  for (const [options, proven] of [
+    [{}, true],
+    [{ record: { protocol: 11 }, health: { protocol: 11 } }, true],
+    [{ feedbackRootId: other }, false],
+    [{ rootId: other }, false],
+    [{ record: { protocol: 10 }, health: { protocol: 10 } }, false],
+  ]) {
     const { home, port } = await serve(t, options);
     globalThis.__walkrExec = [];
     // The view runs the reader of this checkout with the scratch home.
@@ -810,4 +819,91 @@ test("the slim default form omits non-waiting sessions and keeps local waiting s
     globalThis.__walkrProps = undefined;
     globalThis.__walkrLayout = undefined;
   }
+});
+
+test("detail preserves valid rating scale, omits absent or null scale, and refuses invalid scale", async (t) => {
+  const home = await scratch(t);
+  const base = JSON.parse(await fixture("finished.json"));
+  await put(home, FINISHED, JSON.stringify(base));
+
+  // Existing legacy fixture (value 7, no scale): scale is omitted and renders as 3 of 4 stars.
+  const legacy = detailOf(run(home, "detail", FINISHED), FINISHED);
+  assert.equal(legacy.detail.ratings.length, 1);
+  assert.equal(Object.hasOwn(legacy.detail.ratings[0], "scale"), false);
+  assert.equal(legacy.detail.ratings[0].value, 7);
+  assert.ok(sessionDocument(legacy.detail).includes("★★★☆ 3 of 4 stars"));
+
+  // Valid scale: 4 entries and a null-scale legacy entry.
+  const scaledId = "20260106T010101Z-aaaaaaaaaaaa";
+  await put(home, scaledId, JSON.stringify({
+    ...base,
+    sessionId: scaledId,
+    ratings: [
+      { actionId: "r1", value: 10, scale: null, at: "2026-01-01T02:00:00.000Z" },
+      { actionId: "r2", scale: 4, value: 4, note: "Great", at: "2026-01-01T02:01:00.000Z" },
+    ],
+  }));
+  const scaled = detailOf(run(home, "detail", scaledId), scaledId);
+  assert.deepEqual(scaled.detail.ratings, [
+    { value: 10, note: null },
+    { value: 4, note: "Great", scale: 4 },
+  ]);
+  const doc = sessionDocument(scaled.detail);
+  assert.ok(doc.includes("★★★★ 4 of 4 stars") && doc.includes("Great"));
+
+  // Invalid scale values are refused as invalid records.
+  for (const [index, badScale] of [true, 4.5, "4", 2 ** 53, -(2 ** 53)].entries()) {
+    const id = `20260107T01010${index}Z-bbbbbbbbbbbb`;
+    await put(home, id, JSON.stringify({ ...base, sessionId: id, ratings: [{ actionId: "r", scale: badScale, value: 3 }] }));
+    assert.deepEqual(detailOf(run(home, "detail", id), id), { error: "invalid" }, `scale=${JSON.stringify(badScale)}`);
+  }
+});
+
+test("sessionDocument renders scale 4 whole stars, converts legacy 1-10 ratings, and handles unknown scales safely", () => {
+  assert.deepEqual(
+    [1, 2, 3, 4].map((value) => formatRating(value, 4)),
+    ["★☆☆☆ 1 of 4 stars", "★★☆☆ 2 of 4 stars", "★★★☆ 3 of 4 stars", "★★★★ 4 of 4 stars"],
+  );
+  // Matches tenant-pi compare-stars.js legacyStars = [null, 1, 1, 2, 2, 3, 3, 3, 3, 3, 4].
+  const expectedLegacy = [null, 1, 1, 2, 2, 3, 3, 3, 3, 3, 4];
+  for (let value = 1; value <= 10; value += 1) {
+    assert.equal(ratingStars(value, undefined), expectedLegacy[value], `undefined scale value=${value}`);
+  }
+  assert.equal(formatRating(10, null), "★★★★ 4 of 4 stars");
+
+  // Out-of-range values and unrecognized scales never throw and render "Not rated".
+  for (const [value, scale] of [[0, 4], [5, 4], [-1, 4], [2.5, 4], [0, undefined], [11, undefined], [3, 5], [3, 10], [3, 0], [3, "4"]]) {
+    assert.equal(formatRating(value, scale), "Not rated", `value=${value} scale=${scale}`);
+  }
+  const md = sessionDocument({
+    id: FINISHED,
+    title: "Ratings check",
+    workflow: "fixture",
+    status: "submitted",
+    created: null,
+    brief: "Brief",
+    clarifications: [],
+    clarificationsOmitted: 0,
+    options: [],
+    optionsOmitted: 0,
+    result: null,
+    outcome: null,
+    ratings: [
+      { value: 3, scale: 5, note: null },
+      { value: 5, scale: 4, note: null },
+      { value: 7, note: null },
+      { value: 2, scale: 4, note: "Ok" },
+    ],
+    ratingsTotal: 4,
+  });
+  const lines = md.split("\n").filter((line) => line.length > 0);
+  const head = lines.indexOf("## Ratings");
+  assert.deepEqual(lines.slice(head, head + 6), [
+    "## Ratings",
+    "★★☆☆ 2 of 4 stars",
+    "Ok",
+    "★★★☆ 3 of 4 stars",
+    "Not rated",
+    "Not rated",
+  ]);
 });

@@ -15,6 +15,8 @@
 // The above copyright notice and this permission notice shall be included in all copies or
 // substantial portions of the Software.
 
+import { sentMessageText } from "./image-attachments.js";
+
 export const CHAT_VIEW_KEY = "chat-pane.view";
 export const CHAT_VIEW_BOXES = "boxes";
 export const CHAT_VIEW_CLASSIC = "classic";
@@ -180,10 +182,14 @@ function finiteTs(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
+// `sent`: the sent record of the thread's terminal (image-attachments.js sentRecordView); a
+// Claude Code paste envelope shows as the text inside only when that text is a message of it
+// and the whole entry is not (sentMessageText).
 export function buildBoxEntries(turns, {
   isWorking = false,
   pendingWorking = false,
   nowMs = Date.now(),
+  sent = null,
 } = {}) {
   const list = Array.isArray(turns) ? turns : [];
   const raw = [];
@@ -225,7 +231,8 @@ export function buildBoxEntries(turns, {
       raw.push({ kind: "hc_note", id: `hc:${turn.id}`, turn, note: { from: turn.hcFrom, text: turn.rawUser }, text: turn.rawUser, ts: turnTs, endTs: turnTs });
     } else if (turn.user || turn.rawUser) {
       flushTools();
-      const text = turn.user || turn.rawUser;
+      // A Claude Code paste envelope around a message that this view sent shows as that message.
+      const text = sentMessageText({ raw: turn.rawUser, pasted: turn.pastedUser, fallback: turn.user || turn.rawUser }, sent).text;
       raw.push({ kind: "user", id: `user:${turn.id}`, turn, text, ts: turnTs, endTs: turnTs });
     } else if (turn.hcFrom) {
       flushTools();

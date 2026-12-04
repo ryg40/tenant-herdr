@@ -61,8 +61,9 @@ SCHEMA = "walkr-compare-session"
 FEEDBACK_SCHEMA = "walkr-feedback-session"
 # The protocols of the Walkr server (SERVER_PROTOCOL of tenant-pi packages/walkr/src/paths.js) that this
 # reader knows: the record, /health, the Compare capabilities and the page answer are the same in each.
-# 11 added Feedback mode (tenant-pi). A record and a /health of another number are refused.
-PROTOCOLS = frozenset((10, 11))
+# 11 added Feedback mode; 12 switched session ratings to 1-4 whole stars (scale 4) and kept these routes.
+# A record and a /health of another number are refused.
+PROTOCOLS = frozenset((10, 11, 12))
 FEEDBACK_PROTOCOL = 11
 SESSIONS = (".local", ".walkr", "compare", "sessions")
 # Feedback mode keeps its sessions in <root>/sessions (feedback-store.js); its page is the Compare page
@@ -773,6 +774,14 @@ def comment_of(option, comment):
     return {"option": clean(option, TITLE), "comment": clean(comment, FIELD)}
 
 
+def rating_of(rating):
+    item = {"value": rating["value"], "note": cut(optional_text(rating, "note"), FIELD)}
+    scale = rating.get("scale")
+    if scale is not None:
+        item["scale"] = scale
+    return item
+
+
 def to_detail(doc, session_id):
     clarifications = items(doc, "clarifications")
     questions = []
@@ -787,6 +796,9 @@ def to_detail(doc, session_id):
     for rating in ratings:
         value = rating.get("value") if isinstance(rating, dict) else None
         if not whole(value) or not -(2 ** 53) < value < 2 ** 53:
+            raise Invalid()
+        scale = rating.get("scale")
+        if scale is not None and (not whole(scale) or not -(2 ** 53) < scale < 2 ** 53):
             raise Invalid()
     pick = None
     if result is not None:
@@ -812,7 +824,7 @@ def to_detail(doc, session_id):
         "outcome": None if outcome is None else clean(text(outcome, "summary"), FIELD),
         # The newest ratings, oldest first.
         "ratings": [
-            {"value": rating["value"], "note": cut(optional_text(rating, "note"), FIELD)}
+            rating_of(rating)
             for rating in ratings[max(0, len(ratings) - ITEMS):]
         ],
         "ratingsTotal": len(ratings),

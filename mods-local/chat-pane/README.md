@@ -316,7 +316,25 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
 - `pendingLaunch` (draft from the menu): `{ id, agent: { key, name, run }, space: { id, machine }, folder? }`.
   `id` is the draft's durable ID; `folder` is the folder of the terminal that the menu was
   opened from (on the space's machine), so the agent starts there, as a direct start would.
-  The pane shows an empty chat with the composer and no terminal. An agent command that holds
+  The pane shows an empty chat with the composer and no terminal. Before the first Send, the draft
+  shows model and thinking (Pi) or effort (Claude Code) pickers above the composer: each starts at
+  `Default` (which adds no option so the agent starts as configured). For Pi, the draft reads the
+  profile's `settings.json` on the space's machine (resolving `PI_CODING_AGENT_DIR` from the
+  launcher of `run[0]`, then the environment, then `~/.pi/agent`, read-only and never running the
+  launcher) to list `enabledModels` with the profile default first and show the default model and
+  thinking level as hints on `Default`; if unreadable, `Default` alone is offered and the draft
+  still starts. For Claude Code, the lists are `fable`, `opus`, `sonnet`, `haiku` and `low`,
+  `medium`, `high`, `xhigh`, `max`. Any flag already present in `run` (`--model`, `--thinking`, or
+  `--effort`) is shown as fixed and is not added a second time. Running chats keep their existing
+  read-only model display and have no model picker. On Linux, a local Claude Code or Pi draft and a
+  running Claude Code or Pi Desktop Chat also take images (Ctrl+V or the picker button, the same
+  Look C tray, limits, and kept copies under `<appHome>/data/chat-pane/images/`): directly before
+  `tab.new` in a draft, each kept copy is hash-checked and placement is rechecked, the first
+  message goes as `task` with an empty line and `[image: <path>]` lines (trimmed on both ends with
+  the same Unicode whitespace rule as `src/window.rs`), and the sent record is saved for the new
+  terminal so the bound chat renders the images in the thread (a text-only draft writes no sent
+  record, and the shared draft claim keeps only the composer text). Closing an unsent draft deletes
+  its kept copies; a failed check starts no agent and keeps the draft and its images. An agent command that holds
   the word `--` starts nothing: the chat puts its own options after the words of the command,
   and after a `--` they would be prompt text. The card says so: remove `--` and the words after
   it from the agent's `run` in `programs.json`, then open a new Desktop Chat (the draft keeps the
@@ -335,7 +353,8 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   its own `--settings`, below). It runs `tab.new {name, space, argv, task}` (and `folder` when the draft has one) in the space of
   the draft's own tab, with `argv` =
   the agent's command, `--session-id <id>` (Pi: `--extension <pi-session.js>`; Claude Code:
-  `--settings` with the hook) and `--`, and the message as `task`, so the message is the agent's
+  `--settings` with the hook), any non-default draft options (`--model`, and `--thinking` for Pi
+  or `--effort` for Claude Code), and `--`, and the message as `task`, so the message is the agent's
   first prompt after `--`. While it starts, the composer shows the message and takes no edits. It
   splits the bound chat off that terminal pane and zooms it. Then it closes the draft tab: the
   tab that the first Send found, only when the record still names that tab and pane, the tab
@@ -589,7 +608,7 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   and restores the tab's pre-flip pane count and zoom state while keeping unsent draft text and
   opened turn/thinking state in `chat-pane.mode-state`. If the bound terminal exits while chat mode
   is open, chat mode never closes the only pane of a tab and offers **Close chat** when sibling
-  panes remain.
+  panes remain. The picker offers concrete model IDs only: an `enabledModels` entry that is a pattern (for example `*sonnet*`) is left out, because `--model` does not take it. A profile folder given as a relative path offers `Default` only.
 
 ## Composer keys
 
@@ -746,8 +765,29 @@ its MIT copyright and permission notice.
   record of `pi-session.js`, the chat takes the session ID and path from it, and the reader
   verifies them as for a menu Pi (the path under the Pi session roots, the ID in the header;
   no folder search). A record that it cannot check (another app, no absolute path) shows
-  `"This Pi terminal reports a session that the chat cannot verify. Use Terminal."`. Each
-  follow-up names the session (`--if-record`); a new record clears the shown thread.
+  `"This Pi terminal reports a session that the chat cannot verify. Use Terminal."`, and a
+  path outside the Pi session roots (or with `..`, a trailing `.`, a non-directory ancestor, or
+  a dangling symlink ancestor) fails the read and sends nothing. Because a hand-started Pi writes
+  its session file only after its first message, when the reader reports that the recorded path is
+  under valid Pi session roots and does not exist yet (`pi_missing_path` with `"no_pi_session"`,
+  not guessed, no read error), the empty view says that the first message starts the Pi session
+  and Send turns on for one first message (including images, with the usual hash check and sent
+  record). Pinned menu-launched Pi bindings never use this exception. Before dispatching `hc send`,
+  the first send brackets a verify-only reader check with fresh `hc get` reads (requiring the same
+  terminal instance, session ID, record path, and a sendable state; if Pi wrote the file meanwhile,
+  its header must match the record's session ID and any `file_id` the view already bound), and for
+  local images runs the final image hash check and synchronous live check directly before invoking
+  `hc send`. After `hc send` is dispatched (including any core draft or quiet wait), herdr-core
+  checks state, app, and `--if-record` (`title` / session ID) atomically as typing starts; the
+  record path, session file header, foreground PID, and image bytes on disk are checked
+  pre-dispatch by the app rather than atomically by the core. While the file is still missing, the first-send lock distinguishes
+  sending in progress, confirmed delivery waiting for the session file, and an unconfirmed
+  outcome (check Terminal before sending again). No second send goes out while the file is still
+  missing until the session file appears and verifies, the terminal instance is proven to have
+  ended, or the attempt is known to have refused before typing (including pre-send check
+  failures, exit 10 `status_mismatch`, and exit 12 `draft_held`, which release the lock for a
+  safe retry). Each follow-up names the session (`--if-record`); a new record clears the shown
+  thread.
 - **Manually attached Pi**: without the extension, the shown thread
   is a best match, not proof. The reader checks a saved Herdr-skill pane record only
   when it matches the pane, a Pi harness, the terminal's name (when set), the
@@ -766,20 +806,27 @@ its MIT copyright and permission notice.
   folder and time fallback is a guess (`"guessed": true` in the reader's answer): the chat
   shows it but sends nothing to it. A thread from a valid saved record is not a guess.
 - **Sending**: Send is enabled only when the bound terminal is live for the current
-  instance, the last poll of this instance found a session path that it did not guess, the
+  instance, the last poll of this instance found a session path that it did not guess (or,
+  for one first message only, a hand-started Pi — never a pinned menu binding — with a
+  `desktop-chat` record whose path under valid Pi session roots does not exist yet), the
   agent itself reports `idle`, `working` or `done` and names its app, no startup card shows,
   and the last read had no error. With no report (a shell, an agent before its first report
   or after it cleared it to exit), `blocked`, or any other state, Send is off. Immediately
   before each send, the pane checks the live agent, discovers the session again and compares
-  the path and file identity. Then it runs `hc send --if <state> --if-app <app>`, plus
+  the path and file identity (or, for that first Pi message, brackets the verify-only read with
+  fresh `hc get` checks before dispatch to confirm the same Pi record, path, and either the
+  missing path under valid Pi session roots or a newly written file matching the session ID and
+  any bound file identity, followed for local images by the final hash check and synchronous live
+  check right before `hc send`). Then it runs `hc send --if <state> --if-app <app>`, plus
   `--if-record desktop-chat=<session ID>` (Claude Code: always, Send is off without the record;
-  Pi: when it reports the record): the core types
-  only when all of them still hold as typing starts, and a shell in front refuses too. There
+  Pi: when it reports the record): after any draft or quiet wait, the core checks state, app, and
+  record title (`--if-record`) atomically as typing starts (not the record path or image bytes on
+  disk, which the app checks before dispatch), and a shell in front refuses too. There
   is no send without these conditions. Nothing is typed, and the pane says so, when a
-  condition failed (exit 10), when `hc` is too old to know the options (exit 2: update
-  herdr-core), when the core is too old (`needs_update`: restart or update it), and for the
-  other refusals that come before typing (`blocked`, `not_found`, ...). `unavailable` and
-  `cancelled` are refusals only for a terminal on this machine. For a terminal on another
+  condition failed (exit 10), when a draft is held in the terminal input (exit 12 /
+  `draft_held`), when `hc` is too old to know the options (exit 2: update herdr-core), when
+  the core is too old (`needs_update`: restart or update it), and for the other refusals that
+  come before typing (`blocked`, `not_found`, ...). `unavailable` and `cancelled` are refusals only for a terminal on this machine. For a terminal on another
   machine they also come after the call went out (the line dropped, or its reply did not come
   in time): the pane shows the unconfirmed warning, keeps the message, and shows the core's
   message and hint as the detail. A send succeeds only on exit 0 with the core's send receipt
@@ -818,13 +865,21 @@ its MIT copyright and permission notice.
   The chat does not check it against the programs of the machine, so a layout file from
   another person can name another program than the agent that the tab title says, and the
   first Send gives that program the message.
+- Known limit (draft option detection): the draft reads `--model`, `--thinking`, and `--effort` in
+  `run` by their long names; a short alias of a wrapper, or one of these words used as the value
+  of another option, is not understood.
+- Known limit (images in a remote draft): a draft of a space on another machine has no terminal
+  before its first Send, so `hc put` has no target. It shows no image tray and no picker button,
+  and Ctrl+V of an image shows a refusal line without copying a file; send the first message, then
+  add images in the running chat. Agy drafts stay without image input.
 - A draft starts no second agent after an app restart only when its claim reached
   `shared.json`. The app saves shared state after it changes it in memory, and it does not tell
   the mod when a save failed (a read-only file, for example): then the restarted draft finds
   no claim, and its Send can start another agent.
-- The first message goes as the launch task, and the app trims it (`src/window.rs`): leading
-  spaces and trailing newlines of the first message do not reach the agent, unlike a
-  follow-up, which goes as written. When the agent program does not start (it was removed
+- The first message goes as the launch task, and the app trims Unicode whitespace from both ends of
+  the whole task (`src/window.rs`, `str::trim`): leading whitespace and trailing whitespace at the
+  end of the whole task do not reach the agent (with images, whitespace at the end of the composer
+  text stays before the appended `[image: ...]` lines), unlike a follow-up, which goes as written. When the agent program does not start (it was removed
   after the menu checked it, for example), the draft still closes when its close checks pass,
   and the terminal shows the error: the message is gone from the claim, because after a launch
   that worked the claim keeps no message text. The claim of a start whose outcome is unknown keeps the whole message
@@ -905,8 +960,10 @@ its MIT copyright and permission notice.
   **Terminal** or `flat-tabs.toggle-chat` (`ctrl-shift-m`) closes the chat pane and restores the
   tab's pane count and zoom state from before the flip.
 - Hidden tabs do not pause polling while the mod instance remains mounted.
-- Not included: chat list sidebar, outputs panel, model/provider/thinking/tool pickers,
-  message editing, or a Stop button in Desktop Chat (`Boxes`/`Classic`) or legacy themes.
+- Not included: chat list sidebar, outputs panel, model/thinking/effort pickers in a running chat,
+  provider/tool pickers, message editing, or a Stop button in Desktop Chat (`Boxes`/`Classic`) or
+  legacy themes. (New Desktop Chat drafts include model and thinking/effort pickers before the
+  first Send.)
 
 ## What the native view does not show
 

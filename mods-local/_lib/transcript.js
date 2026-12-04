@@ -792,6 +792,19 @@ function unwrapSinglePastedContent(text) {
   return afterOpen.slice(0, close.index).trim();
 }
 
+// Claude Code keeps a pasted text of more than one line (what `hc send` pastes) as
+// `<pasted_content id="...">...</pasted_content id="...">` in its transcript. The text inside,
+// when one such envelope (with its id) is the whole entry; else null. Only for Claude Code
+// entries: other harnesses keep what was sent. A candidate only: the entry has no field that
+// marks a paste (`promptSource` is "typed" for a paste and for typed text alike), so a view
+// shows it only when it sent that text itself (chat-pane image-attachments.js sentMessageText).
+function claudePastedText(text) {
+  const trimmed = String(text ?? "").trim();
+  const open = PASTED_START_RE.exec(trimmed);
+  if (!open || open[1] === undefined) return null;
+  return unwrapSinglePastedContent(trimmed);
+}
+
 export function parseHcNote(text) {
   if (typeof text !== "string") return null;
   const candidate = unwrapSinglePastedContent(text);
@@ -1095,7 +1108,9 @@ export class TranscriptParser {
     return turn;
   }
 
-  startUserTurn(text, ts) {
+  // `claude`: a user entry of Claude Code. The text inside its paste envelope goes to
+  // `pastedUser` (a candidate, see claudePastedText), apart from `user` and `rawUser`.
+  startUserTurn(text, ts, { claude = false } = {}) {
     // Claude Code writes the end of a background task as a user entry; the owner did not type it.
     if (/^\s*<task-notification>/.test(text)) return this.pushNoticeTurn("Background task ended", ts);
     const hcFrom = parseHcSender(text);
@@ -1105,6 +1120,7 @@ export class TranscriptParser {
       id: this.nextTurnId++,
       user: displayText,
       rawUser: text,
+      pastedUser: claude && !hcFrom && !hcNote ? claudePastedText(text) : null,
       hcFrom,
       hcNote,
       notice: null,
@@ -1538,7 +1554,7 @@ export class TranscriptParser {
     const ts = parseTimestamp(d.timestamp);
     const turn = this.turns[this.turns.length - 1];
     // The time stays on the queued item: a queued prompt is no work of the turn.
-    turn.queued.push({ at: ts, text });
+    turn.queued.push({ at: ts, text, pasted: claudePastedText(text) });
   }
 
   consumeClaudeUser(d) {
@@ -1563,7 +1579,7 @@ export class TranscriptParser {
         return;
       }
       this.contextEstimates.prompt += estimateTextTokens(text);
-      this.startUserTurn(text, ts);
+      this.startUserTurn(text, ts, { claude: true });
       return;
     }
     if (!Array.isArray(content)) return;
@@ -1611,7 +1627,7 @@ export class TranscriptParser {
       return;
     }
     this.contextEstimates.prompt += estimateContentTokens(content);
-    this.startUserTurn(text, ts);
+    this.startUserTurn(text, ts, { claude: true });
   }
 
   consumeClaudeAssistant(d) {

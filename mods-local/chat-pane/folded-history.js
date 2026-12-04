@@ -6,6 +6,7 @@
 import { CONTEXT_THRESHOLDS } from "../_lib/ops-footer.js";
 import { formatDuration } from "../_lib/transcript.js";
 import { buildToolChips, noteSender, oneLine } from "./boxes.js";
+import { imageDisplayName, sentMessageText, splitMessageImages } from "./image-attachments.js";
 
 export const DEFAULT_VISIBLE_TURNS = 60;
 
@@ -124,15 +125,48 @@ export function senderChipInfo(turn) {
   };
 }
 
-export function promptPreview(turn) {
+// `pastedUser` / `pasted`: the text inside a Claude Code paste envelope (_lib/transcript.js).
+// Claude Code's entry has no field that marks a paste (its `promptSource` is "typed" for both).
+// `sent`: the sent record of the thread's terminal (image-attachments.js sentRecordView). An
+// entry whose whole text is a message of it is not unwrapped; else an envelope around such a
+// message shows as the text inside; else the entry shows as the parser shows it (sentMessageText).
+
+/** The text of a queued Claude Code entry as the thread shows it. */
+export function queuedShownText(q, sent = null) {
+  const text = String(q?.text ?? "");
+  return sentMessageText({ raw: text, pasted: q?.pasted, fallback: text }, sent).text;
+}
+
+/**
+ * The one-line form of a queued entry of an older turn: its text without the image lines of
+ * its recorded message, or the names of those images when it has no text.
+ */
+export function queuedCompactText(q, sent = null) {
+  const text = String(q?.text ?? "");
+  const shown = sentMessageText({ raw: text, pasted: q?.pasted, fallback: text }, sent);
+  const split = splitMessageImages(shown.text, shown.message?.paths);
+  if (!split) return shown.text;
+  return split.displayText.trim() ? split.displayText : split.paths.map((p) => imageDisplayName(p)).join(", ");
+}
+
+/**
+ * The text and the title line of a turn. `sent` (the sent record of the thread's terminal): an
+ * entry that is a recorded message, or a paste envelope around one, shows as that message, and
+ * only the image lines of that message are images (the title then names the first one when the
+ * message has no text). Any other `[image: ...]` line stays text.
+ */
+export function promptPreview(turn, sent = null) {
   const sender = turn?.hcNote?.from ?? turn?.hcFrom ?? null;
-  const source = turn?.hcNote
-    ? turn.hcNote.text
-    : (turn?.user ?? turn?.rawUser ?? "");
-  const normalized = String(source ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/^\n+|\n+$/g, "");
+  const shown = turn?.hcNote
+    ? { text: turn.hcNote.text, message: null }
+    : sentMessageText({ raw: turn?.rawUser, pasted: turn?.pastedUser, fallback: turn?.user ?? turn?.rawUser ?? "" }, sent);
+  const normalized = String(shown.text ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/^\n+|\n+$/g, "");
   const fullText = normalized.trim() ? normalized : "";
-  const lines = fullText ? fullText.split("\n").map((l) => l.trim()).filter(Boolean) : [];
-  const rawFirst = lines[0] ?? "";
+  // A message with images (ticket 486): its text, or the name of its first image.
+  const split = splitMessageImages(fullText, shown.message?.paths);
+  const displayText = split ? split.displayText : fullText;
+  const lines = displayText ? displayText.split("\n").map((l) => l.trim()).filter(Boolean) : [];
+  const rawFirst = lines[0] ?? (split?.paths?.length ? imageDisplayName(split.paths[0]) : "");
   const firstLine = plainLine(rawFirst) || (sender ? `Message from ${noteSender(sender)}` : "(empty prompt)");
   return { firstLine, sender, fullText };
 }

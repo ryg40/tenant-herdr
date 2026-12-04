@@ -35,7 +35,7 @@ Feedback sessions: the native part of the earlier app's Walkr section, with no w
   session is stored.
 - **A waiting session:** when the Walkr server of this home runs, a click
   opens its private Compare page in the system browser (`cx.open_url`).
-- **A Feedback session** (Walkr Feedback mode, server protocol 11): a
+- **A Feedback session** (Walkr Feedback mode, server protocol 11 or 12): a
   waiting one (`status` `open` or `partial`) of this computer is a waiting
   row when the Walkr server can read its record (see "What it reads"). A
   click opens the same private page with its ID, after the server proves
@@ -159,15 +159,16 @@ the owner of the port. The lookup reads no Linux-only file such as
 `/proc/net/tcp`.
 
 1. The reader reads `~/.human-review/server.json` with the same checks, at
-   most 64 KiB: `port`, `token`, `pid`, and `protocol` 10 or 11 (the set
-   `PROTOCOLS` of `walkr_read.py`: 11 added Feedback mode and kept these
-   routes). Another number is not valid.
+   most 64 KiB: `port`, `token`, `pid`, and `protocol` 10, 11 or 12 (the set
+   `PROTOCOLS` of `walkr_read.py`: 11 added Feedback mode, 12 switched session
+   ratings to 1–4 whole stars with `scale: 4`, and both kept these routes).
+   Another number is not valid.
 2. It asks `GET /health` without the token: the answer must name that `pid`
    and the protocol of the record. Only then, with the token, it asks for the capabilities
    (the Compare root must be `~/.local/.walkr/compare`) and for the page path,
    over the same connection. When the server closes it, the lookup is refused:
    no new connection opens. For a Feedback row (`page feedback`) the record
-   must name protocol 11, else nothing is asked. After the Compare
+   must name protocol 11 or 12, else nothing is asked. After the Compare
    capabilities come those of `/_walkr/feedback/api/capabilities`: `feedback`
    1, the root `~/.local/.walkr/feedback` (its SHA-256 as `rootId`), `schema`
    `walkr-feedback-session` and `version` 1. Both roots must be those of this
@@ -253,7 +254,11 @@ opens. Each copy looks for a request every 500 ms and after each list read.
 
 Every field is shown as text. A Markdown option shows as Markdown, with no
 HTML and no images: each `<` and each `![` is broken by a zero-width space.
-Links do nothing. An HTML option shows only its size.
+Links do nothing. An HTML option shows only its size. Ratings show as 1 to 4
+whole stars (`scale: 4`); older unscaled 1–10 half-star ratings convert on
+read. Safe-integer ratings that are out of range or use an unknown integer
+scale show `Not rated`; invalid rating types or integers outside the safe
+range cause the reader to reject the document.
 
 ## Install
 

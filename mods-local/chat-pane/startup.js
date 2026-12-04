@@ -3,6 +3,20 @@
 // "gpui-base", or "herdr", so Node tests run it directly.
 
 import { chatAgentKind } from "../_lib/chat-agent.js";
+import {
+  CLAUDE_EFFORT_LEVELS,
+  CLAUDE_MODELS,
+  PI_THINKING_LEVELS,
+  isValidModelId,
+} from "./draft-options.js";
+import {
+  CHANGED_LINE,
+  READ_FAILED_LINE,
+  REMOTE_DRAFT_IMAGE_LINE,
+  SEND_OFF_LINE,
+  composeImageMessage,
+  planImageMessage,
+} from "./image-attachments.js";
 import { STARTUP_GRACE_MS } from "./target.js";
 
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -49,12 +63,36 @@ export function draftPlace({ where, space, panes, spaces }) {
 }
 
 /**
+ * True when the agent's own command already carries `flag` (as `--flag` or `--flag=...`).
+ */
+export function hasOwnOption(run, flag) {
+  if (!Array.isArray(run) || typeof flag !== "string" || !flag) return false;
+  const prefix = `${flag}=`;
+  return run.some((a) => a === flag || (typeof a === "string" && a.startsWith(prefix)));
+}
+
+/**
+ * The value of `flag` already present in `run` (`--flag val` or `--flag=val`), or null when absent.
+ */
+export function ownOptionValue(run, flag) {
+  if (!Array.isArray(run) || typeof flag !== "string" || !flag) return null;
+  const prefix = `${flag}=`;
+  for (let i = 0; i < run.length; i += 1) {
+    const a = run[i];
+    if (typeof a !== "string") continue;
+    if (a === flag) return typeof run[i + 1] === "string" && run[i + 1].trim() ? run[i + 1].trim() : "";
+    if (a.startsWith(prefix)) return a.slice(prefix.length).trim();
+  }
+  return null;
+}
+
+/**
  * True when the agent's own command already has a `--settings` option. Claude Code keeps only the
  * last `--settings` of its command line (Step 0 of C1 round 2), so the chat adds none then: the
  * owner's settings stay as they are, and the hook must come from them or from the user settings.
  */
 export function hasOwnSettings(run) {
-  return run.some((a) => a === "--settings" || a.startsWith("--settings="));
+  return hasOwnOption(run, "--settings");
 }
 
 /**
@@ -88,13 +126,36 @@ export function claudeHookSettings(hook) {
 /**
  * The argv of the agent of a first Send: its own command, the fresh session ID, what reports the
  * session (Pi: the extension; Claude Code: the hook as `--settings`, when `session.hook` is set),
- * then `--`. The message is not in it: it goes as the task of `tab.new`, which the app puts after
- * the argv, so after `--` (a message that starts with `-` is never an option).
+ * any chosen draft options (`--model`, and `--thinking` for Pi or `--effort` for Claude Code,
+ * skipping any flag already present in `run`), then `--`. The message is not in it: it goes as the
+ * task of `tab.new`, which the app puts after the argv, so after `--` (a message that starts with
+ * `-` is never an option).
  */
-export function launchArgv(run, kind, session) {
+export function launchArgv(run, kind, session, options = {}) {
   const report = kind === "pi" ? ["--extension", session.extension]
     : session.hook ? ["--settings", claudeHookSettings(session.hook)] : [];
-  return [...run, "--session-id", session.id, ...report, "--"];
+  const chosen = [];
+  if (kind === "pi") {
+    const offeredModels = Array.isArray(options?.offeredModels) ? options.offeredModels : [];
+    const model = isValidModelId(options?.model) && offeredModels.includes(options.model) ? options.model : null;
+    if (model && !hasOwnOption(run, "--model")) {
+      chosen.push("--model", model);
+    }
+    const thinking = typeof options?.thinking === "string" && PI_THINKING_LEVELS.includes(options.thinking) ? options.thinking : null;
+    if (thinking && !hasOwnOption(run, "--thinking")) {
+      chosen.push("--thinking", thinking);
+    }
+  } else if (kind === "claude") {
+    const model = typeof options?.model === "string" && CLAUDE_MODELS.includes(options.model) ? options.model : null;
+    if (model && !hasOwnOption(run, "--model")) {
+      chosen.push("--model", model);
+    }
+    const effort = typeof options?.effort === "string" && CLAUDE_EFFORT_LEVELS.includes(options.effort) ? options.effort : null;
+    if (effort && !hasOwnOption(run, "--effort")) {
+      chosen.push("--effort", effort);
+    }
+  }
+  return [...run, "--session-id", session.id, ...report, ...chosen, "--"];
 }
 
 /**
@@ -112,8 +173,42 @@ export function launchArgv(run, kind, session) {
  * out, unless its reply proves that it started nothing (provedNoSpawn): then a terminal may run,
  * and the draft never starts another one.
  */
+// Matches Rust `str::trim` (Unicode `White_Space`, including U+0085) used by `agent_argv` in src/window.rs.
+const RUST_TRIM_RE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+
+export function trimDraftTask(text) {
+  return String(text ?? "").replace(RUST_TRIM_RE, "");
+}
+
+// Checks a draft's attached images before any claim or launch: remote drafts are refused, and
+// local images follow the exact rules of image-attachments.js (planImageMessage, composeImageMessage).
+function prepareDraftTask(text, images, space, canSend = true) {
+  const list = Array.isArray(images) ? images : [];
+  if (list.length === 0) {
+    if (typeof text !== "string" || !trimDraftTask(text)) return { ok: false, refusal: null, error: "No message to send." };
+    return { ok: true, taskText: text, paths: [], images: [] };
+  }
+  if (space?.machine) {
+    return { ok: false, refusal: REMOTE_DRAFT_IMAGE_LINE, error: REMOTE_DRAFT_IMAGE_LINE };
+  }
+  const plan = planImageMessage({ text, images: list, canSend });
+  if (!plan.ok) {
+    return { ok: false, refusal: plan.refusal, error: plan.refusal ?? SEND_OFF_LINE };
+  }
+  const paths = list.map((img) => img.path);
+  const body = typeof text === "string" && trimDraftTask(text) ? text : "";
+  const composed = composeImageMessage(body, paths);
+  const taskText = composed === null ? "" : trimDraftTask(composed);
+  if (!taskText) {
+    return { ok: false, refusal: READ_FAILED_LINE, error: READ_FAILED_LINE };
+  }
+  return { ok: true, taskText, paths, images: list };
+}
+
 export async function launchAgentChat({
-  pending, text, prepareSession, command, listPanes, listSpaces = () => [], draftTab = () => null, zoom, nowMs = Date.now(),
+  pending, text, options = {}, images = [],
+  canSend = null, verify = null, beginSent = null, endSent = null,
+  prepareSession, command, listPanes, listSpaces = () => [], draftTab = () => null, zoom, nowMs = Date.now(),
 }) {
   const kind = chatAgentKind(pending?.agent?.key);
   const run = pending?.agent?.run;
@@ -121,6 +216,13 @@ export async function launchAgentChat({
   if (!kind || !Array.isArray(run) || !run.length || !run.every((a) => typeof a === "string" && a)
       || !space?.id || !localId(space.id, space.machine ?? null)) {
     return { ok: false, opened: false, error: "No agent or space to start this chat in." };
+  }
+  const preparedTask = prepareDraftTask(text, images, space, canSend ?? true);
+  if (!preparedTask.ok) {
+    return { ok: false, opened: false, refusal: preparedTask.refusal, error: preparedTask.error };
+  }
+  if (preparedTask.images.length > 0 && typeof verify !== "function") {
+    return { ok: false, opened: false, refusal: READ_FAILED_LINE, error: READ_FAILED_LINE };
   }
   const separator = separatorRefusal(run, pending.agent);
   if (separator) return { ok: false, opened: false, error: separator, newDraft: true };
@@ -137,11 +239,29 @@ export async function launchAgentChat({
       throw new Error("Cannot prepare the chat session.");
     }
     const session = { ...prepared, hook: hook ? prepared.hook : null };
+    if (preparedTask.images.length > 0) {
+      let verified = false;
+      try { verified = Boolean(await verify(preparedTask.images)); } catch { verified = false; }
+      if (!verified) return { ok: false, opened: false, refusal: CHANGED_LINE, error: CHANGED_LINE };
+      if (typeof canSend === "function" && !canSend()) {
+        return { ok: false, opened: false, refusal: SEND_OFF_LINE, error: SEND_OFF_LINE };
+      }
+    }
+    const freshPlace = draftPlace({ where: draftTab(pending.id), space, panes: listPanes(), spaces: listSpaces() });
+    if (!freshPlace || freshPlace.tab !== place.tab || freshPlace.pane !== place.pane || freshPlace.space !== place.space) {
+      return { ok: false, opened: false, error: DRAFT_PLACE_LINE };
+    }
     const name = pending.agent.name || kind;
     opened = true;
     let result;
     try {
-      result = await command("tab.new", { name, space: place.space, ...(folder ? { folder } : {}), argv: launchArgv(run, kind, session), task: text });
+      result = await command("tab.new", {
+        name,
+        space: place.space,
+        ...(folder ? { folder } : {}),
+        argv: launchArgv(run, kind, session, options),
+        task: preparedTask.taskText,
+      });
     } catch (e) {
       if (provedNoSpawn(e)) opened = false;
       throw e;
@@ -149,6 +269,16 @@ export async function launchAgentChat({
     const tab = localId(result.tab, machine);
     const terminal = localId(result.terminal, machine);
     if (result.space !== place.space || !tab || !terminal) throw new Error("Unexpected agent tab reply.");
+    // Record the first image message for the bound chat's thread before splitting it (shared store + disk).
+    if (preparedTask.images.length > 0 && typeof beginSent === "function") {
+      let token = null;
+      try {
+        token = beginSent({ terminal: result.terminal, text: preparedTask.taskText, paths: preparedTask.paths });
+      } catch { /* the record is no condition of the launch */ }
+      if (token !== null && token !== undefined && typeof endSent === "function") {
+        try { await endSent(token, true); } catch { /* kept in memory; next write saves it */ }
+      }
+    }
     const matches = listPanes().filter((p) => p.tab === result.tab && p.terminal === result.terminal);
     const pane = matches.length === 1 && localId(matches[0].pane, machine);
     if (!pane) throw new Error("Cannot identify the terminal pane.");
@@ -208,10 +338,19 @@ export class DraftLaunch {
 
   get busy() { return this.state !== "draft" || !this.id || this.claim !== null; }
 
-  async send(text) {
-    if (this.state !== "draft" || typeof text !== "string" || !text.trim()) return { ok: false, skipped: true };
+  async send(text, options = {}, extra = {}) {
+    const images = Array.isArray(extra?.images) ? extra.images : [];
+    if (this.state !== "draft" || typeof text !== "string" || (!trimDraftTask(text) && images.length === 0)) {
+      return { ok: false, skipped: true };
+    }
     if (!this.id) return { ok: false, skipped: false, error: "This draft has no ID. Open a new Desktop Chat." };
     if (this.claim) return { ok: false, skipped: false, claimed: true };
+    const preparedTask = prepareDraftTask(text, images, this.io.pending?.space, extra?.canSend ?? true);
+    if (!preparedTask.ok) {
+      this.error = null;
+      this.newDraft = false;
+      return { ok: false, opened: false, refusal: preparedTask.refusal, error: preparedTask.error };
+    }
     const separator = separatorRefusal(this.io.pending?.agent?.run, this.io.pending?.agent ?? {});
     if (separator) {
       this.error = separator;
@@ -229,7 +368,16 @@ export class DraftLaunch {
     this.state = "launching";
     this.error = null;
     this.newDraft = false;
-    const result = await launchAgentChat({ ...this.io, text });
+    const result = await launchAgentChat({
+      ...this.io,
+      text,
+      options,
+      images,
+      canSend: extra?.canSend ?? null,
+      verify: extra?.verify ?? null,
+      beginSent: extra?.beginSent ?? null,
+      endSent: extra?.endSent ?? null,
+    });
     if (result.ok) {
       // Only what blocks a second launch stays in shared state: no message text.
       this.claims.set(this.id, { nonce: claim.nonce, state: "launched" });
@@ -239,7 +387,7 @@ export class DraftLaunch {
       // Nothing started: the owner may send again.
       this.claims.clear(this.id);
       this.state = "draft";
-      this.error = result.error;
+      this.error = result.refusal ? null : result.error;
       this.newDraft = Boolean(result.newDraft);
     } else {
       this.claims.set(this.id, { ...claim, state: "unknown" });

@@ -66,17 +66,19 @@ export function safeComposerText(composer) {
  * Runs the guarded send callback for a submit action/key.
  * Always marks a non-composing submit attempt as handled so no stray newline is added
  * even when send is disabled or the composer is empty/whitespace.
+ * `hasImages`: the composer holds images (ticket 486), so a message without text may go.
  */
 export function handleComposerSubmit({
   canSend = false,
   text = "",
+  hasImages = false,
   composing = false,
   onSend = null,
   cx = null,
 } = {}) {
   if (composing) return { handled: false, sent: false };
   const allowed = typeof canSend === "function" ? Boolean(canSend()) : Boolean(canSend);
-  const hasText = typeof text === "string" && text.trim().length > 0;
+  const hasText = (typeof text === "string" && text.trim().length > 0) || Boolean(hasImages);
   if (!allowed || !hasText || typeof onSend !== "function") {
     return { handled: true, sent: false };
   }
@@ -88,11 +90,11 @@ export function handleComposerSubmit({
  * Fallback `on_key_down` handler for environments or events that do not route through `on_action`.
  * Stops propagation only for submit chords so Shift+Enter and IME composition pass through untouched.
  */
-export function handleComposerKeyDown(event, cx, { canSend = false, getText = null, onSend = null } = {}) {
+export function handleComposerKeyDown(event, cx, { canSend = false, getText = null, hasImages = false, onSend = null } = {}) {
   if (classifyComposerKey(event) !== "submit") {
     return { handled: false, sent: false };
   }
   cx?.stop_propagation?.();
   const text = typeof getText === "function" ? getText() : "";
-  return handleComposerSubmit({ canSend, text, composing: false, onSend, cx });
+  return handleComposerSubmit({ canSend, text, hasImages, composing: false, onSend, cx });
 }

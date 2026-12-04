@@ -13,6 +13,7 @@ import {
   withAlpha,
 } from "../_lib/transcript.js";
 import { chatTokens } from "./chat-theme.js";
+import { sentMessageText, splitSentImages } from "./image-attachments.js";
 
 export { imagesAsLinks, isOpenableUrl, openExternalUrl };
 
@@ -497,11 +498,23 @@ export function renderThreadDescriptor(t, mono, m, desc, {
   expandedTools = null,
   onToggleTool = null,
   generation = 0,
+  sent = null,
+  resolveImage = null,
+  renderImages = null,
 } = {}) {
   const { kind, turn } = desc;
   if (kind === "notice") return renderNoticeRow(t, m, turn.notice, `chat-notice-${turn.id}`);
   if (kind === "hc") return renderNoticeRow(t, m, `Message from ${formatHcSender(turn.hcFrom)}`, `chat-hc-${turn.id}`);
-  if (kind === "user") return renderOwnerBand(t, m, turn.user, `chat-user-${turn.id}`);
+  if (kind === "user") {
+    const rowId = `chat-user-${turn.id}`;
+    const userText = sentMessageText({ raw: turn.rawUser, pasted: turn.pastedUser, fallback: turn.user || turn.rawUser }, sent).text;
+    const { shownText, images } = splitSentImages(userText, resolveImage);
+    const imagesNode = typeof renderImages === "function" ? renderImages(images, rowId) : null;
+    if (!imagesNode) return renderOwnerBand(t, m, shownText || userText, rowId);
+    return v_flex().id(rowId).w_full().min_w(0).gap(4)
+      .when(Boolean(shownText), (el) => el.child(renderOwnerBand(t, m, shownText, `${rowId}-text`)))
+      .child(imagesNode);
+  }
   if (kind === "tool") {
     return renderToolBlock(t, mono, m, desc.item, {
       expanded: Boolean(expandedTools?.has(desc.item.itemKey)),

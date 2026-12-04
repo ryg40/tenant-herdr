@@ -4,6 +4,7 @@
 import { appHome, exec, hc, readTextFile, runResult, window } from "herdr";
 import { randomUUID } from "crypto";
 import { sendMessage } from "../_lib/send.js";
+import { PI_PROFILE_READER_SCRIPT, isRelativePathCommand, parsePiProfile } from "./draft-options.js";
 
 export { readTranscript } from "../_lib/chat-read.js";
 
@@ -69,4 +70,21 @@ print(json.dumps(str(p)))`;
   const path = JSON.parse(res.stdout);
   if (typeof path !== "string") throw new Error("Cannot prepare the chat session.");
   return path;
+}
+
+/**
+ * Reads the Pi profile's enabled models and defaults on `machine` (null: this machine) without
+ * writing files or running any launcher. Returns empty defaults on any failure so the draft still
+ * offers Default and starts normally.
+ */
+export async function readPiProfile(machine, run) {
+  const cmd = Array.isArray(run) && typeof run[0] === "string" ? run[0] : "";
+  if (isRelativePathCommand(cmd)) return parsePiProfile(null);
+  try {
+    const res = await exec("python3", ["-I", "-c", PI_PROFILE_READER_SCRIPT, cmd], { on: machine ?? null, timeout: 5000 });
+    if (!res || res.code !== 0) return parsePiProfile(null);
+    return parsePiProfile(res.stdout);
+  } catch {
+    return parsePiProfile(null);
+  }
 }

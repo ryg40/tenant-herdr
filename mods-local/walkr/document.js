@@ -75,15 +75,27 @@ function marked(mark, text) {
   return trimmed ? `${mark}${plain(trimmed)}${mark}` : "";
 }
 
-/** Half stars (1 to 10) as stars of five: "4" or "4.5". */
-export function stars(value) {
-  const whole = Math.floor(value / 2);
-  return value % 2 === 0 ? String(whole) : `${whole}.5`;
+const RATING_MIN = 1;
+const RATING_MAX = 4;
+// Older entries have no scale field. Their values count half stars from 1 to 10 (tenant-pi compare-stars.js).
+const LEGACY_STARS = [null, 1, 1, 2, 2, 3, 3, 3, 3, 3, 4];
+
+/** Whole stars (1 to 4) for a rating entry, or null for an out-of-range value or unknown scale. */
+export function ratingStars(value, scale) {
+  if (scale === RATING_MAX) {
+    return Number.isInteger(value) && value >= RATING_MIN && value <= RATING_MAX ? value : null;
+  }
+  if ((scale === undefined || scale === null) && Number.isInteger(value)) {
+    return value >= 1 && value < LEGACY_STARS.length ? LEGACY_STARS[value] : null;
+  }
+  return null;
 }
 
-function starLine(value) {
-  const halves = Math.max(0, Math.min(10, value));
-  return "★".repeat(Math.floor(halves / 2)) + (halves % 2 ? "½" : "") + "☆".repeat(Math.floor((10 - halves) / 2));
+/** Rating text for one entry: "★★★☆ 3 of 4 stars", or "Not rated" when out of range or unknown scale. */
+export function formatRating(value, scale) {
+  const count = ratingStars(value, scale);
+  if (count === null) return "Not rated";
+  return `${"★".repeat(count)}${"☆".repeat(RATING_MAX - count)} ${count} of ${RATING_MAX} stars`;
 }
 
 /** The Markdown of a detail of the reader's `detail` command. */
@@ -136,8 +148,8 @@ export function sessionDocument(detail) {
     out.push("## Ratings");
     // Newest first.
     for (const rating of [...detail.ratings].reverse()) {
-      out.push(`${starLine(rating.value)} ${stars(rating.value)} of 5 stars`);
-      if (rating.note) out.push(plain(rating.note));
+      out.push(formatRating(rating?.value, rating?.scale));
+      if (rating?.note) out.push(plain(rating.note));
     }
     const earlier = detail.ratingsTotal - detail.ratings.length;
     if (earlier > 0) out.push(`*Earlier ratings not shown: ${earlier}.*`);

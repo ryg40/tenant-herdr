@@ -16,7 +16,10 @@ records the draft's tab and pane by its ID in shared state (`chat-pane.draft-tab
 Send finds the draft's space by that record, so another window, which has no record, starts
 nothing. The first Send of the draft starts the agent with that message as its first prompt, opens the bound chat
 beside it, and closes the draft when it is unchanged (`chat-pane` README, prop
-`pendingLaunch`). Send a draft from the window that made it. Each Desktop Chat agent gets a fresh
+`pendingLaunch`). Before the first Send, the draft offers a model picker (for Pi, from the profile's
+`enabledModels` on the space's machine; for Claude Code, a fixed list) and a fixed thinking (Pi) or
+effort (Claude Code) picker, both starting at `Default`; any non-default choice is passed before
+`--` unless `run` already sets that flag. Send a draft from the window that made it. Each Desktop Chat agent gets a fresh
 `--session-id` and the file of the installed `chat-pane` (on the space's machine) that reports
 the live session ID and path: Pi the `pi-session.js` extension, Claude Code the
 `claude-session.py` hook as `--settings` JSON text. So a menu chat of Claude Code sends

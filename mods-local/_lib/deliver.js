@@ -38,6 +38,42 @@ async function checkOnce({ target, expect, verify, current }) {
       || now.instanceKey !== target?.instanceKey || now.address !== target.address) {
     return null;
   }
+  if (expect?.noFileYet === true) {
+    // Explicit "record, no file yet" path for the first message to a Pi terminal whose
+    // desktop-chat record names a path under the Pi session roots that Pi has not written yet.
+    // Never weakens checks for a session whose file exists (fileId is required otherwise).
+    if (
+      expect.fileId
+      || typeof expect.piMissingPath !== "string" || !expect.piMissingPath
+      || target?.agent !== "pi" || now.agent !== "pi"
+      || target.pinnedPi || now.pinnedPi
+      || typeof target.recordTitle !== "string" || !target.recordTitle
+      || target.sessionId !== target.recordTitle
+      || typeof target.piPath !== "string" || !target.piPath
+      || now.recordTitle !== target.recordTitle
+      || now.sessionId !== target.sessionId
+      || now.piPath !== target.piPath
+    ) {
+      return null;
+    }
+    const boundFileId = typeof expect.boundFileId === "function"
+      ? expect.boundFileId()
+      : (typeof expect.boundFileId === "string" && expect.boundFileId ? expect.boundFileId : null);
+    if (boundFileId) {
+      const matchesBound = check.path === expect.piMissingPath
+        && check.file_id === boundFileId
+        && check.reason === null;
+      return matchesBound ? now : null;
+    }
+    const stillMissing = check.path === null
+      && check.file_id === null
+      && check.reason === "no_pi_session"
+      && check.pi_missing_path === expect.piMissingPath;
+    const appearedVerified = check.path === expect.piMissingPath
+      && typeof check.file_id === "string" && check.file_id.length > 0
+      && check.reason === null;
+    return stillMissing || appearedVerified ? now : null;
+  }
   if (!expect?.fileId || check.path !== expect.path || check.file_id !== expect.fileId) return null;
   return now;
 }
@@ -48,7 +84,8 @@ async function checkOnce({ target, expect, verify, current }) {
  * - current(): the bound target now, or null when the chat's own session state changed meanwhile.
  * - send(address, text, condition): `hc send` with the conditions of deliveryPlan; the core
  *   types only while they all still hold.
- * - expect: { path, fileId } of the verified session file.
+ * - expect: { path, fileId } of the verified session file, or { noFileYet: true, piMissingPath }
+ *   for the first message to a Pi terminal with a session record whose file does not exist yet.
  * Returns { sent: false } when a check fails (nothing was sent), else { sent: true, result }.
  */
 export async function deliverChecked({ target, text, expect, verify, current, send }) {
