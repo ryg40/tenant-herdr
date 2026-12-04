@@ -397,6 +397,7 @@ export function resolveBoundTarget(binding, {
     return {
       kind: "none",
       address,
+      ended: true,
       message: `Terminal ${address} is not live.`,
       instanceKey: null,
     };

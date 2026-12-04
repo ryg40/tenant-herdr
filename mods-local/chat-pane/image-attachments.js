@@ -34,11 +34,14 @@ export const SEND_OFF_LINE = "Send is off. Message not sent.";
 export const PUT_FAILED_LINE = "Cannot copy the image to the agent's machine. Message not sent.";
 export const FOLDER_LINE = "Cannot use the image folder safely. No image added.";
 export const PICK_FAILED_LINE = "The file picker failed. No image added.";
-export const DECODER_LINE = "Install python3-pillow or ImageMagick to add images.";
+export const DECODER_LINE = "Install Pillow for python3 (python3-pil or python3-pillow) or ImageMagick 7 (magick) to add images.";
 export const HIDDEN_IMAGES_LINE = "This chat cannot show the images of the draft. Message not sent.";
 export const WINDOWS_LINE = "Images cannot go to a terminal on Windows. Message not sent.";
 export const UNKNOWN_SYSTEM_LINE = "Images go only to a terminal whose machine shows a Linux or macOS folder. Message not sent.";
 export const CHANGED_LINE = "An image of the message changed or is gone. Message not sent.";
+export const IMAGE_SESSION_UNVERIFIED_LINE = "Cannot verify the image's chat now. Retry when the terminal is available.";
+export const PI_IMAGE_RECORD_LINE = "Pi images need a live desktop-chat record. Load pi-session.js in this terminal.";
+export const SESSION_CHANGED_IMAGE_LINE = "Cannot confirm the same chat. Add the removed images again.";
 export const REMOTE_DRAFT_IMAGE_LINE = "Images in a new chat work only on this computer. Send the first message, then add the image.";
 
 /** The four types, by the first bytes of the file. */

@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { DraftLaunch, draftTabToClose, launchAgentChat, launchArgv } from "../startup.js";
 import { createSentRecord, beginSentMessage, endSentMessage, findSentMessage } from "../image-attachments.js";
+import { createImageStore } from "../image-files.js";
 import { PI_PROFILE_READER_SCRIPT, parsePiProfile } from "../draft-options.js";
 import { bindTarget, resolveBoundTarget } from "../target.js";
 import { deliveryPlan } from "../../_lib/deliver.js";
@@ -596,6 +597,93 @@ test("a draft with images starts no agent when a kept copy fails its check, plac
     }),
   });
   assert.deepEqual(noVerifyCalls.filter((c) => c === "tab.new"), []);
+});
+
+test("an image draft opens during a save and preserves both sends after the old pane closes", async (t) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "draft-save-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const run = (bin, args) => ({ code: 0, stdout: execFileSync(bin, args, { encoding: "utf8" }) });
+  const abandoned = Promise.withResolvers();
+  const next = Promise.withResolvers();
+  let pane = "old";
+  const images = createImageStore({ exec: (bin, args) => {
+    if (args[4] === "sent" && args.length > 5) {
+      if (pane === "old") {
+        abandoned.resolve(() => run(bin, args));
+        return new Promise(() => {}); // Closing the pane cancels the reply, not necessarily the command.
+      }
+      return next.promise.then(() => run(bin, args));
+    }
+    return run(bin, args);
+  } });
+  await images.open(home);
+  images.endSent(images.beginSent({ terminal: "t1", text: "earlier" }), true);
+  const finishOldWrite = await abandoned.promise;
+  pane = "new";
+  const img = { path: `${images.store.dir}/img-1-aaaaaa.png`, bytes: 20, type: "png" };
+  const commands = [];
+  let save;
+  const launch = await launchAgentChat({
+    ...io(), pending: pending("pi", ["pi"]), text: "later", images: [img], verify: async () => true,
+    beginSent: images.beginSent,
+    endSent: (...args) => (save = images.endSent(...args)),
+    command: (name, args) => { commands.push(name); return io().command(name, args); },
+  });
+  assert.ok(launch.ok && commands.includes("pane.split"));
+  next.resolve();
+  assert.ok(await save);
+  finishOldWrite(); // A late host rename must not overwrite the new file.
+  const disk = await createImageStore({ exec: run }).open(home);
+  assert.ok(findSentMessage(disk.sent, "t1", "earlier"));
+  assert.deepEqual(findSentMessage(disk.sent, opened.terminal, `later\n\n[image: ${img.path}]`)?.paths, [img.path]);
+});
+
+test("the bound view saves the first image after the draft and the shared refresh owner close", async (t) => {
+  const home = mkdtempSync(path.join(os.tmpdir(), "draft-reopen-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const run = (bin, args) => ({ code: 0, stdout: execFileSync(bin, args, { encoding: "utf8" }) });
+  let owner = null;
+  let now = Date.now();
+  const replies = { A: [], B: [], draft: [] };
+  const timers = { A: [], B: [] };
+  const images = createImageStore({ now: () => now, exec: (bin, args) => owner === null ? run(bin, args)
+    : new Promise((resolve) => replies[owner].push(() => resolve(run(bin, args)))) });
+  // QuickJS drains promise jobs under the owner of each host callback, not the owner of each waiter.
+  const event = async (view, callback) => {
+    owner = view;
+    callback();
+    await new Promise((resolve) => setImmediate(resolve));
+    owner = null;
+  };
+  const openView = (view) => event(view, () => {
+    void images.open(home, now, (save) => { timers[view].push(save); });
+  });
+  const tick = (view) => event(view, () => { for (const save of timers[view].splice(0)) save(); });
+
+  await images.open(home);
+  now += 61_000;
+  await openView("A"); // Start a new folder refresh, then leave its first reply pending.
+  const img = { path: `${images.store.dir}/img-1-aaaaaa.png`, bytes: 20, type: "png" };
+  const draft = new DraftLaunch({ ...io(), pending: pending("pi", ["pi"]) });
+  let launch;
+  await event("draft", () => {
+    launch = draft.send("first", {}, {
+      images: [img], verify: async () => true, beginSent: images.beginSent, endSent: images.endSent,
+    });
+  });
+  assert.ok((await launch).ok); // Close the draft without settling any of its disk replies.
+  await openView("B");
+  let ready = false;
+  images.ready(home).then(() => { ready = true; });
+  for (let i = 0; !ready && replies.A.length && i < 20; i++) await event("A", replies.A.shift());
+  assert.ok(ready, "the shared folder refresh finished");
+  await tick("A");
+  assert.ok(replies.A[0], "A closes with a save in progress");
+  // Never deliver another reply to A. B stays open and gets its ordinary timer and disk replies.
+  await tick("B");
+  for (let i = 0; replies.B.length && i < 20; i++) await event("B", replies.B.shift());
+  const disk = await createImageStore({ exec: run }).open(home);
+  assert.deepEqual(findSentMessage(disk.sent, opened.terminal, `first\n\n[image: ${img.path}]`)?.paths, [img.path]);
 });
 
 test("a draft first Send with images puts the message, an empty line, and [image: <path>] lines in task and records them", async () => {

@@ -101,7 +101,7 @@ The rest stays in `chat-pane`: the default `Boxes` view (`boxes.js`, `boxes-view
 the shared composer key rules (`composer-keys.js`), the target binding (`target.js`), the host bridge
 (`host.js`), the draft launch, and the two files that report a session (`pi-session.js` and
 `claude-session.py`): a launch finds them in the installed `chat-pane` of the space's machine.
-The icons `arrow-up.svg`, `arrow-down.svg`, and `copy.svg` use Lucide shapes (ISC License).
+The icons `arrow-up.svg`, `arrow-down.svg`, `copy.svg`, and `image.svg` use Lucide shapes (ISC License).
 The tests of the shared modules are in `mods-local/_lib/test/` (`chat-read.test.js`,
 `chat-readers.test.js`, `transcript.test.js`, `send-safety.test.js`, `question-keys.test.js`,
 `agy-reader.test.js`, `stop.test.js`).
@@ -323,18 +323,21 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   launcher of `run[0]`, then the environment, then `~/.pi/agent`, read-only and never running the
   launcher) to list `enabledModels` with the profile default first and show the default model and
   thinking level as hints on `Default`; if unreadable, `Default` alone is offered and the draft
-  still starts. For Claude Code, the lists are `fable`, `opus`, `sonnet`, `haiku` and `low`,
+  still starts. The picker offers concrete model IDs only: an `enabledModels` entry that is a pattern (for example `*sonnet*`) is left out, because `--model` does not take it. A profile folder given as a relative path offers `Default` only. For Claude Code, the lists are `fable`, `opus`, `sonnet`, `haiku` and `low`,
   `medium`, `high`, `xhigh`, `max`. Any flag already present in `run` (`--model`, `--thinking`, or
   `--effort`) is shown as fixed and is not added a second time. Running chats keep their existing
   read-only model display and have no model picker. On Linux, a local Claude Code or Pi draft and a
   running Claude Code or Pi Desktop Chat also take images (Ctrl+V or the picker button, the same
-  Look C tray, limits, and kept copies under `<appHome>/data/chat-pane/images/`): directly before
+  image tray, limits, and kept copies under `<appHome>/data/chat-pane/images/`): directly before
   `tab.new` in a draft, each kept copy is hash-checked and placement is rechecked, the first
   message goes as `task` with an empty line and `[image: <path>]` lines (trimmed on both ends with
   the same Unicode whitespace rule as `src/window.rs`), and the sent record is saved for the new
   terminal so the bound chat renders the images in the thread (a text-only draft writes no sent
   record, and the shared draft claim keeps only the composer text). Closing an unsent draft deletes
-  its kept copies; a failed check starts no agent and keeps the draft and its images. An agent command that holds
+  its kept copies; a failed check starts no agent and keeps the draft and its images. In a running
+  chat, the picker and paste bind each image to the conversation at the start of input.
+  A conversation change can discard an open pick or remove a staged image. The composer keeps its text.
+  See [Image input](#image-input) for the checks and their limits. An agent command that holds
   the word `--` starts nothing: the chat puts its own options after the words of the command,
   and after a `--` they would be prompt text. The card says so: remove `--` and the words after
   it from the agent's `run` in `programs.json`, then open a new Desktop Chat (the draft keeps the
@@ -608,7 +611,7 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   and restores the tab's pre-flip pane count and zoom state while keeping unsent draft text and
   opened turn/thinking state in `chat-pane.mode-state`. If the bound terminal exits while chat mode
   is open, chat mode never closes the only pane of a tab and offers **Close chat** when sibling
-  panes remain. The picker offers concrete model IDs only: an `enabledModels` entry that is a pattern (for example `*sonnet*`) is left out, because `--model` does not take it. A profile folder given as a relative path offers `Default` only.
+  panes remain.
 
 ## Composer keys
 
@@ -620,10 +623,56 @@ In both chat mode and Desktop Chat composers:
 - Limit: a reload of `keys.json` drops these keys in an open chat view (Enter then adds a
   line; the Send button still sends). A chat view that opens after the reload has them again.
 - **Enter** while an input method (IME) composition is active does not send.
-- **Enter** when the composer is empty/whitespace or when sending is disabled (for example a
+- **Enter** when the composer is empty/whitespace and the image tray is empty, or when sending is disabled (for example a
   `blocked` or read-only agent) sends nothing and adds no new line.
 - **Esc** in the composer does not stop the agent; only the **Stop** button (in the picked
   chat-mode composer) does.
+
+## Image input
+
+On Linux, a running Claude Code or Pi chat (Desktop Chat and chat mode) and a local Claude Code or
+Pi draft accept images. Paste an image with Ctrl+V or add files with the picker button. A remote
+draft has no terminal yet and accepts no images. `agy` stays read-only and accepts no images.
+
+A live `desktop-chat` record identifies the conversation, including before Pi creates its first file.
+Running Pi image input requires the live record from `pi-session.js`. A verified saved pane record allows manual text-only sends, not images.
+The chat checks the live identity before and after image input and before each remote copy.
+If it cannot check the identity, it keeps the unsent copy for a retry in the original conversation.
+If the conversation changes, it removes the old images from the tray. A folder guess allows neither text nor images.
+
+What it needs:
+
+- Pillow for `python3` (`python3-pil` or `python3-pillow`) or ImageMagick 7 (`magick`) to decode
+  and verify images.
+- `flock` (from `util-linux`) to read and write the sent record and the remote image path map.
+- `wl-paste` (from `wl-clipboard`) on Wayland or `xclip` on X11 to paste from the clipboard.
+- `zenity` or `kdialog` for the file picker (`kdialog` first on KDE, `zenity` first elsewhere).
+
+Limits:
+
+- At most 3 images per message.
+- At most 5 MB per image.
+- Formats: PNG, JPEG, WebP, or GIF. Each image is checked by its first bytes, by `file` MIME type
+  when present, and by a full decode (at most 64 MP; ImageMagick also limits width and height to
+  16 KP).
+- A sent message appends an empty line and one `[image: <path>]` line per image, or sends only the
+  image lines when the composer text is empty.
+
+Kept data:
+
+- Local copies stay under `<appHome>/data/chat-pane/images/` (folder mode `0700`, files `0600`) for
+  7 days. Startup cleanup deletes only this mod's own files (`img-*`) older than 7 days. Removing
+  an image from the tray or closing an unsent draft deletes its copy unless a sent or in-flight
+  record names it.
+- `sent-record.json` in that folder (at most 768 KiB) stores hashes of delivered messages per
+  terminal and their image paths, with no message text. Entries stay for 7 days or 2,000 messages,
+  whichever ends first. Only recorded messages render their `[image: <path>]` lines as image cards.
+- `remote-paths.json` in that folder (at most 768 KiB) maps each remote path back to its live local
+  copy so the thread can show the image card.
+- For a running terminal on another Linux or macOS machine (shown by a POSIX folder; Windows and
+  unknown systems are refused), `hc put --json` copies each image to the terminal's machine before
+  sending, and the `[image: <path>]` lines name those remote paths. This mod does not delete remote
+  copies that `hc put` placed.
 
 ## Header, view switch, Terminal button, and live status
 
@@ -786,7 +835,9 @@ its MIT copyright and permission notice.
   missing until the session file appears and verifies, the terminal instance is proven to have
   ended, or the attempt is known to have refused before typing (including pre-send check
   failures, exit 10 `status_mismatch`, and exit 12 `draft_held`, which release the lock for a
-  safe retry). Each follow-up names the session (`--if-record`); a new record clears the shown
+  safe retry). The lock belongs to the pane that sends: when that pane closes before `hc send`
+  started, the lock is freed (nothing went out) and a new pane may send; when it closes after
+  `hc send` started with no receipt, the lock becomes unconfirmed. Each follow-up names the session (`--if-record`); a new record clears the shown
   thread.
 - **Manually attached Pi**: without the extension, the shown thread
   is a best match, not proof. The reader checks a saved Herdr-skill pane record only
@@ -804,7 +855,8 @@ its MIT copyright and permission notice.
   with more than one match it fails closed immediately with `"ambiguous_pi_session"`
   (`"Chat cannot tell which Pi session belongs to this terminal."`). A thread found by this
   folder and time fallback is a guess (`"guessed": true` in the reader's answer): the chat
-  shows it but sends nothing to it. A thread from a valid saved record is not a guess.
+  shows it but sends nothing to it. A valid saved record allows text-only sends.
+  [Image input](#image-input) requires a matching live record.
 - **Sending**: Send is enabled only when the bound terminal is live for the current
   instance, the last poll of this instance found a session path that it did not guess (or,
   for one first message only, a hand-started Pi — never a pinned menu binding — with a

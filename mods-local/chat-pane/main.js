@@ -38,7 +38,9 @@ import {
 } from "../_lib/chat-mode.js";
 import {
   acceptedPiMissingPath,
+  appTerminal,
   bindTarget,
+  chatTarget,
   deliverFirstPiMessage,
   isPiRecordNoFileYet,
   isStartingSession,
@@ -68,6 +70,7 @@ import { chatAgentKind } from "../_lib/chat-agent.js";
 import { parsePiProfile } from "./draft-options.js";
 import { DELIVERY_UNCONFIRMED_LINE } from "../_lib/send.js";
 import { deliverChecked, deliveryPlan } from "../_lib/deliver.js";
+import { readTerminal } from "../_lib/stop.js";
 import {
   STOPPED_MID_SEQUENCE_LINE,
   classifyQuestionCard,
@@ -150,7 +153,10 @@ import { harnessColors } from "../_lib/harness-colors.js";
 import { chatTokens, hasChatTokens } from "./chat-theme.js";
 import {
   CHANGED_LINE,
+  IMAGE_SESSION_UNVERIFIED_LINE,
+  PI_IMAGE_RECORD_LINE,
   REMOTE_DRAFT_IMAGE_LINE,
+  SESSION_CHANGED_IMAGE_LINE,
   imageSendGate,
   imagesDir,
   keptNameOf,
@@ -304,6 +310,18 @@ function setPiFirstSendLock(instanceKey, entry, terminalList = null) {
 function clearPiFirstSendLock(instanceKey) {
   if (!instanceKey) return;
   piFirstSendLocks.delete(instanceKey);
+}
+
+// A closed pane's first sends never settle (the host drops its pending calls). A lock whose
+// `hc send` did not start is freed: no message went out. A dispatched one with no receipt is
+// `unconfirmed`, as a send with no receipt is.
+function releasePiFirstSendLocksOf(owner) {
+  for (const [k, item] of [...piFirstSendLocks.entries()]) {
+    if (item?.owner !== owner || item.phase !== "sending") continue;
+    item.owner = null;
+    if (item.dispatched) item.phase = "unconfirmed";
+    else piFirstSendLocks.delete(k);
+  }
 }
 
 function saveTranscriptCache(instanceKey, entry) {
@@ -605,15 +623,24 @@ export default class ChatPane extends View {
     if (claim && typeof claim.text === "string") {
       try { this.composer.set_value(claim.text); } catch { /* the card still shows it */ }
     }
+    let queuedSave = null;
+    const retryImageSave = () => {
+      const save = queuedSave;
+      queuedSave = null;
+      if (save) void save();
+    };
+    if (this.imageInput) {
+      cx.spawn(async (storeCx) => {
+        await openImageStore(this.appHomeDir, (save) => { queuedSave = save; });
+        if (!this.closed) storeCx.notify();
+      });
+    }
     if (this.draft) {
       if (this.imageInput) {
-        cx.spawn(async (storeCx) => {
-          await openImageStore(this.appHomeDir);
-          if (!this.closed) storeCx.notify();
-        });
         this.pollLoopStarted = true;
         cx.spawn(async (pollCx) => {
           while (!this.closed) {
+            retryImageSave();
             if (this.composerImages.length > 0) {
               this.startImageChecks(pollCx);
               if (this.imageViewVersion(null) !== this.seenImageVersion) {
@@ -648,12 +675,6 @@ export default class ChatPane extends View {
       || this.isStartingTarget(initialTarget, true, Date.now());
 
     if (this.isCheck) return;
-    if (this.imageInput) {
-      cx.spawn(async (storeCx) => {
-        await openImageStore(this.appHomeDir);
-        if (!this.closed) storeCx.notify();
-      });
-    }
     if (this.chatMode) {
       this.ensureKeysConditionsProbe(cx);
       this.syncChatModeMeta(initialTarget);
@@ -670,6 +691,7 @@ export default class ChatPane extends View {
 
     cx.timer.every(1000, (cx) => {
       if (this.closed) return;
+      retryImageSave();
       const nowMs = Date.now();
       const target = this.resolveCurrentTarget();
       const changed = this.syncTargetState(target, nowMs);
@@ -744,6 +766,7 @@ export default class ChatPane extends View {
       this.clearChatModeMetaOnClose();
     }
     this.closed = true;
+    releasePiFirstSendLocksOf(this);
     this.stopTranscriptWatch();
     this.wakePoll();
     try { this.composer?.release(); } catch { /* ignore */ }
@@ -1597,6 +1620,13 @@ export default class ChatPane extends View {
     }
 
     const nextKey = target?.instanceKey ?? null;
+    if (!this.draft && this.composerImages?.length) {
+      const session = this.imageSession(target);
+      if (session.status !== "unknown" && this.dropOtherSessionImages(session.key)) {
+        this.imageRefusal = session.refusal ?? SESSION_CHANGED_IMAGE_LINE;
+        changed = true;
+      }
+    }
     if (nextKey !== this.activeInstanceKey) {
       this.observeStopTurn(target);
       this.activeInstanceKey = nextKey;
@@ -1945,7 +1975,7 @@ export default class ChatPane extends View {
 
   // The image tray shows on Linux across all themes for running Claude/Pi chats (chat mode and
   // Desktop Chat) and local Claude/Pi drafts; remote drafts, agy, and startup cards stay without it.
-  imageTrayShown() {
+  imageTrayShown(live) {
     if (!this.imageInput) return false;
     if (this.draft) {
       return Boolean(this.draft.id)
@@ -1955,7 +1985,7 @@ export default class ChatPane extends View {
         && (this.draft.state === "draft" || this.draft.state === "launching");
     }
     if (this.phase) return false;
-    const target = this.resolveCurrentTarget();
+    const target = live === undefined ? this.resolveCurrentTarget() : live;
     return target?.kind === "ready" && (target.agent === "claude" || target.agent === "pi");
   }
 
@@ -2047,15 +2077,60 @@ export default class ChatPane extends View {
     return `${this.composerImages.length}|${this.imageRefusal ? 1 : 0}`;
   }
 
-  addKeptImages(result, cx) {
+  // Only a local draft has a null key. Absence from a terminal list does not prove exit.
+  imageSession(live) {
+    if (live?.kind === "ready" && live.instanceKey && live.recordTitle && live.recordTitle === live.sessionId
+        && (live.agent === "pi" || live.agent === "claude")) return { status: "match", key: live.instanceKey };
+    if (live?.kind === "ready" || live?.kind === "unsupported" || live?.ended) {
+      return { status: "mismatch", refusal: live.agent === "pi" ? PI_IMAGE_RECORD_LINE : SESSION_CHANGED_IMAGE_LINE };
+    }
+    return { status: "unknown", refusal: IMAGE_SESSION_UNVERIFIED_LINE };
+  }
+
+  currentImageSession(expectedKey) {
+    try {
+      if (!this.closed) {
+        const live = this.draft ? null : this.resolveCurrentTarget();
+        const session = this.draft ? { status: "match", key: null } : this.imageSession(live);
+        if (session.status !== "match") return session;
+        if (expectedKey !== undefined && expectedKey !== session.key) {
+          return { status: "mismatch", refusal: SESSION_CHANGED_IMAGE_LINE };
+        }
+        if (this.draft || (session.key === this.activeInstanceKey && !this.readError)) return { ...session, live };
+      }
+    } catch { /* An unavailable host cannot prove a session switch. */ }
+    return { status: "unknown", refusal: IMAGE_SESSION_UNVERIFIED_LINE };
+  }
+
+  async verifyImageSession(key) {
+    const current = this.currentImageSession(key);
+    if (current.status !== "match" || !current.live) return current;
+    const raw = await readTerminal(runHc, current.live.address);
+    if (!raw || ((!raw.state || raw.state === "live") && !raw.status && !raw.foreground)) {
+      return { status: "unknown", refusal: IMAGE_SESSION_UNVERIFIED_LINE };
+    }
+    const fresh = this.imageSession(chatTarget(appTerminal(raw)));
+    if (fresh.status !== "match") return fresh;
+    if (fresh.key !== key) return { status: "mismatch", refusal: SESSION_CHANGED_IMAGE_LINE };
+    return this.currentImageSession(key);
+  }
+
+  addKeptImages(result, cx, sessionKey, check) {
     if (this.closed) {
       if (result?.images || result?.image) removeKeptImages((result.images ?? [result.image]).map((img) => img.path));
       return;
     }
     const added = result?.images ?? (result?.image ? [result.image] : []);
-    if (added.length > 0) {
-      this.composerImages = [...this.composerImages, ...added];
-      this.imageRefusal = null;
+    if (check.status === "mismatch") {
+      this.removeSessionImages((img) => img.sessionKey === sessionKey, cx);
+      if (added.length) this.discardTrayImages(added, cx);
+      this.imageRefusal = check.refusal;
+    } else if (added.length > 0) {
+      // Input started with proof. Keep its original key even if the second check timed out.
+      this.composerImages = [...this.composerImages, ...added.map((img) => ({ ...img, sessionKey }))];
+      this.imageRefusal = check.refusal ?? null;
+    } else if (check.status === "unknown") {
+      this.imageRefusal = check.refusal;
     } else if (result?.refusal) {
       this.imageRefusal = result.refusal;
     }
@@ -2086,37 +2161,67 @@ export default class ChatPane extends View {
       });
       return;
     }
-    if (!this.imageTrayShown() || this.imageBusy || this.sending || this.imageSending || this.draft?.busy) return;
-    this.imageBusy = true;
-    cx.notify();
-    const count = this.composerImages.length;
-    cx.spawn(async (pasteCx) => {
-      let result = null;
-      try {
-        await readyImageStore(this.appHomeDir);
-        result = await keepClipboardImage(count);
-      } finally {
-        this.imageBusy = false;
-      }
-      this.addKeptImages(result, pasteCx);
-    });
+    this.startImageInput(cx, keepClipboardImage);
   }
 
   handlePickImages(cx) {
-    if (!this.imageTrayShown() || this.imageBusy || this.sending || this.imageSending || this.draft?.busy) return;
+    this.startImageInput(cx, pickAndKeepImages);
+  }
+
+  startImageInput(cx, keep) {
+    if (!this.imageInput || this.imageBusy || this.sending || this.imageSending || this.draft?.busy) return;
+    const session = this.currentImageSession();
+    if (session.status !== "match") {
+      this.imageRefusal = session.refusal;
+      cx.notify();
+      return;
+    }
+    if (!this.imageTrayShown(session.live)) return;
     this.imageBusy = true;
     cx.notify();
     const count = this.composerImages.length;
-    cx.spawn(async (pickCx) => {
+    cx.spawn(async (imageCx) => {
       let result = null;
+      let check;
       try {
         await readyImageStore(this.appHomeDir);
-        result = await pickAndKeepImages(count);
+        check = await this.verifyImageSession(session.key);
+        if (check.status === "match") {
+          result = await keep(count);
+          check = await this.verifyImageSession(session.key);
+          const now = this.currentImageSession(session.key);
+          if (check.status === "match" || now.status === "mismatch") check = now;
+        }
+      } catch {
+        check = { status: "unknown", refusal: IMAGE_SESSION_UNVERIFIED_LINE };
       } finally {
         this.imageBusy = false;
       }
-      this.addKeptImages(result, pickCx);
+      this.addKeptImages(result, imageCx, session.key, check);
     });
+  }
+
+  // Deletes the kept copies of `images` that no sent record or in-flight delivery names
+  // (removeKeptImages keeps those).
+  discardTrayImages(images, cx = null) {
+    const paths = images.map((img) => img.path);
+    if (cx) cx.spawn(async () => { await removeKeptImages(paths); });
+    else removeKeptImages(paths)?.catch?.(() => {});
+  }
+
+  removeSessionImages(matches, cx) {
+    const gone = this.composerImages.filter(matches);
+    if (gone.length === 0) return false;
+    this.composerImages = this.composerImages.filter((img) => !gone.includes(img));
+    this.discardTrayImages(gone, cx);
+    return true;
+  }
+
+  // A running chat keeps only its own session's entries, even before the next poll.
+  dropOtherSessionImages(sessionKey, cx) {
+    if (!this.removeSessionImages((img) => sessionKey === undefined || img.sessionKey !== sessionKey, cx)) return false;
+    this.imageRefusal = SESSION_CHANGED_IMAGE_LINE;
+    return true;
   }
 
   // A removed image is deleted at once unless a sent record or in-flight delivery still names it.
@@ -2308,11 +2413,19 @@ export default class ChatPane extends View {
     // One gate for the button and the keys (ticket 486): nothing goes while an image is checked
     // or a message with images is on its way, and a draft with images that this view does not
     // show (another theme, agent or a draft chat) is refused with one line.
+    const session = !this.draft && !this.imageBusy && !this.imageSending && this.composerImages.length
+      ? this.currentImageSession() : null;
+    if (session && session.status !== "match") {
+      if (session.status === "mismatch") this.dropOtherSessionImages(undefined, cx);
+      this.imageRefusal = session.refusal;
+      cx.notify();
+      return;
+    }
     const gate = imageSendGate({
       imageBusy: this.imageBusy,
       imageSending: this.imageSending,
       images: this.composerImages,
-      trayShown: this.imageTrayShown(),
+      trayShown: this.imageTrayShown(session?.live),
     });
     if (!gate.ok) {
       if (gate.refusal) {
@@ -2326,7 +2439,11 @@ export default class ChatPane extends View {
       this.handleDraftSend(cx);
       return;
     }
-    const target = this.resolveCurrentTarget();
+    if (session && this.dropOtherSessionImages(session.key, cx)) {
+      cx.notify();
+      return;
+    }
+    const target = session?.live ?? this.resolveCurrentTarget();
     if (!this.canSend(target)) return;
     const bindKey = target.instanceKey;
     const sessionPath = this.transcriptPath;
@@ -2341,7 +2458,7 @@ export default class ChatPane extends View {
     } catch {
       return;
     }
-    const images = this.imageTrayShown() ? this.composerImages.slice() : [];
+    const images = this.composerImages.slice();
     const sendArgs = { target, bindKey, sessionPath, fileId, piMissingPath, composerText, sentImages: images };
     if (images.length === 0) {
       if (!composerText.trim()) return;
@@ -2354,10 +2471,10 @@ export default class ChatPane extends View {
     // text (canSend); each kept copy is checked again; for a terminal on another machine (not
     // Windows), `hc put` copies each image first.
     this.imageRefusal = null;
+    let check = session;
     const stillSendable = () => {
-      if (this.closed) return false;
-      const live = this.resolveCurrentTarget();
-      return live.kind === "ready" && live.instanceKey === bindKey && this.canSend(live)
+      check = this.currentImageSession(session.key);
+      return check.status === "match" && this.canSend(check.live)
         && this.transcriptPath === sessionPath && this.transcriptFileId === fileId
         && (!piMissingPath || (this.piMissingPath === piMissingPath && this.piMissingInstanceKey === bindKey));
     };
@@ -2369,7 +2486,12 @@ export default class ChatPane extends View {
       canSend: stillSendable,
       // The live terminal, asked again right before each copy to its machine.
       destination: () => (this.closed ? null : this.resolveCurrentTarget()),
-      verify: verifyKeptImages,
+      // Check the bytes, then fetch the live record before each remote copy.
+      verify: async (list) => {
+        if (!await verifyKeptImages(list)) return false;
+        check = await this.verifyImageSession(session.key);
+        return check.status === "match";
+      },
       put: putImage,
       onRemote: (entries) => { recordRemoteImages(entries); },
       onSending: ({ paths }) => { sentPaths = paths; },
@@ -2394,7 +2516,10 @@ export default class ChatPane extends View {
         this.imageSending = false;
       }
       if (this.closed) return;
-      if (!done.sent && done.refusal) this.imageRefusal = done.refusal;
+      if (check.status === "mismatch") {
+        this.removeSessionImages((img) => images.includes(img), remoteCx);
+      }
+      if (!done.sent) this.imageRefusal = check.refusal ?? done.refusal ?? IMAGE_SESSION_UNVERIFIED_LINE;
       remoteCx.notify();
     });
   }
@@ -2416,18 +2541,20 @@ export default class ChatPane extends View {
     beforeDeliver = null,
   }) {
     const isFirstPiSend = Boolean(piMissingPath && !sessionPath && !fileId);
+    // The lock names its pane (`owner`) and whether `hc send` started (`dispatched`): close()
+    // frees a lock whose message never went out (releasePiFirstSendLocksOf).
+    let lockEntry = null;
     if (isFirstPiSend) {
       if (piFirstSendLocks.has(bindKey)) return;
-      setPiFirstSendLock(
-        bindKey,
-        {
-          address: target?.address ?? null,
-          terminalKey: terminalKeyFromInstanceKey(bindKey),
-          piMissingPath,
-          phase: "sending",
-        },
-        typeof terminals === "function" ? terminals() : null,
-      );
+      lockEntry = {
+        address: target?.address ?? null,
+        terminalKey: terminalKeyFromInstanceKey(bindKey),
+        piMissingPath,
+        phase: "sending",
+        owner: this,
+        dispatched: false,
+      };
+      setPiFirstSendLock(bindKey, lockEntry, typeof terminals === "function" ? terminals() : null);
     }
     const sendId = ++this.sendSeq;
     let sendStarted = false;
@@ -2446,13 +2573,14 @@ export default class ChatPane extends View {
     const settleFirstSendLock = (outcome) => {
       if (!isFirstPiSend || lockSettled) return;
       lockSettled = true;
+      lockEntry.owner = null;
+      // A lock that close() freed may since belong to another pane's send.
+      if (piFirstSendLocks.get(bindKey) !== lockEntry) return;
       if (!sendStarted || piFirstSendKnownFailed(outcome)) {
         clearPiFirstSendLock(bindKey);
         return;
       }
-      const existing = piFirstSendLocks.get(bindKey);
-      if (!existing) return;
-      existing.phase = outcome?.sent && outcome.result?.ok === true ? "sent" : "unconfirmed";
+      lockEntry.phase = outcome?.sent && outcome.result?.ok === true ? "sent" : "unconfirmed";
     };
     this.sending = true;
     this.sendError = null;
@@ -2478,6 +2606,7 @@ export default class ChatPane extends View {
     };
     const trackedSend = (address, text, condition) => {
       sendStarted = true;
+      if (lockEntry) lockEntry.dispatched = true;
       return sendToTerminal(address, text, condition);
     };
     // A local message with images:

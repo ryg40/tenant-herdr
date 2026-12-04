@@ -186,7 +186,9 @@ test("a refusal sends nothing: wrong type, over 5 MB, a fourth image, a blocked 
     fs.writeFileSync(path.join(pics, n), PNG);
     env.STUB_PICK = path.join(pics, n);
     env.STUB_RC = "0";
-    kept.push(...(await store.pickAndKeepImages(kept.length)).images);
+    const picked = await store.pickAndKeepImages(kept.length);
+    assert.ok(Array.isArray(picked.images), `pickAndKeepImages failed: ${picked.refusal ?? "no images"}`);
+    kept.push(...picked.images);
   }
   const other = Buffer.from(PNG);
   other[other.length - 20] ^= 0xff;
@@ -247,7 +249,9 @@ test("a kept copy that is gone, or has other bytes of the same length, before Se
     fs.writeFileSync(path.join(pics, n), PNG);
     env.STUB_PICK = path.join(pics, n);
     env.STUB_RC = "0";
-    kept.push(...(await store.pickAndKeepImages(kept.length)).images);
+    const picked = await store.pickAndKeepImages(kept.length);
+    assert.ok(Array.isArray(picked.images), `pickAndKeepImages failed: ${picked.refusal ?? "no images"}`);
+    kept.push(...picked.images);
   }
   assert.equal(kept.length, 2);
   const send = async () => {

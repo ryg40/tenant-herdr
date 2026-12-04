@@ -205,26 +205,29 @@ for n in "$@"; do
 done
 `;
 
-// $1 home, $2 the file ("map" or "sent"). Prints "unsafe", "link" (no regular file at the
-// name), "none", or "data" and the text.
-const DATA_READ_SCRIPT = `${FOLDER_CHECK}
-open_dir "$1" || { echo unsafe; exit 0; }
-case "$2" in map) f=$dir/${REMOTE_MAP_NAME} ;; sent) f=$dir/${SENT_RECORD_NAME} ;; *) echo fail; exit 0 ;; esac
-if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then echo link; exit 0; fi
-[ -f "$f" ] || { echo none; exit 0; }
-echo data
-head -c 1048576 -- "$f"
+// The shell owns the lock, not a pane's promise. Closing a pane cannot strand later writes.
+const DATA_FILE = `${FOLDER_CHECK}
+open_dir "$1" || exit 1
+case "$2" in map) f=$dir/${REMOTE_MAP_NAME} ;; sent) f=$dir/${SENT_RECORD_NAME} ;; *) exit 1 ;; esac
+exec 9<"$dir" || exit 1
+flock -x 9 || exit 1
+version=none
+if regular "$f"; then version=$(ident "$f") || exit 1; fi
 `;
 
-// $1 home, $2 the file ("map" or "sent"), $3 ms of the part name, then the text in parts (each
+const DATA_READ_SCRIPT = `${DATA_FILE}
+echo "$version"
+if regular "$f"; then head -c 1048576 -- "$f"; fi
+`;
+
+// $1 home, $2 the file ("map" or "sent"), $3 ms of the part name, $4 version, then text parts (each
 // at most MAX_ARG_BYTES). Writes a part file, then renames it in the folder (a link at the name
 // is replaced, never followed). Prints "ok" only when both steps passed.
-const DATA_WRITE_SCRIPT = `${FOLDER_CHECK}
-open_dir "$1" || { echo unsafe; exit 0; }
-case "$2" in map) f=$dir/${REMOTE_MAP_NAME} ;; sent) f=$dir/${SENT_RECORD_NAME} ;; *) echo fail; exit 0 ;; esac
+const DATA_WRITE_SCRIPT = `${DATA_FILE}
+[ "$version" = "$4" ] || { echo changed; exit 0; }
 case "$3" in '' | *[!0-9]*) echo fail; exit 0 ;; esac
 ms=$3
-shift 3
+shift 4
 tmp=$(mktemp --suffix=.part "$dir/img-$ms-XXXXXX" 2>/dev/null) || { echo fail; exit 0; }
 printf '%s' "$@" > "$tmp" || { rm -f -- "$tmp"; echo fail; exit 0; }
 mv -fT -- "$tmp" "$f" 2>/dev/null || { rm -f -- "$tmp"; echo fail; exit 0; }
@@ -383,8 +386,10 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
     version: 0, // changes when a copy may be drawn, or no longer
     opened: null,
     openedAt: 0,
-    writeQueue: Promise.resolve(),
   };
+
+  let sentRevision = 0;
+  let savedRevision = 0;
 
   async function sh(script, args, timeout = 30_000) {
     if (typeof exec !== "function") return null;
@@ -398,26 +403,28 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
   async function readData(kind) {
     const out = await sh(DATA_READ_SCRIPT, [store.home, kind]);
     const text = String(out?.stdout ?? "");
-    if (!out || out.code !== 0 || !text.startsWith("data\n")) return null;
-    return text.slice(5);
+    const nl = text.indexOf("\n");
+    const version = text.slice(0, nl);
+    if (out?.code !== 0 || nl < 0 || !(version === "none" || IDENT_RE.test(version))) return null;
+    return { version, text: text.slice(nl + 1) };
   }
 
   async function readMap() {
-    const text = await readData("map");
-    return text === null ? new Map() : parseRemoteMap(text, store.dir);
+    const file = await readData("map");
+    return parseRemoteMap(file?.text, store.dir);
   }
 
-  // Writes go one after another; each reads the file again and merges, so two views lose nothing.
-  function queueWrite(job) {
-    store.writeQueue = store.writeQueue.then(job).catch(() => {});
-    return store.writeQueue;
-  }
-
-  // The text goes in arguments of at most MAX_ARG_BYTES each. True when the file was written; a
-  // failed write leaves the text in memory, and the next change writes it again. No path is logged.
-  async function writeData(kind, text) {
-    const out = await sh(DATA_WRITE_SCRIPT, [store.home, kind, String(Math.max(0, Math.floor(now()))), ...argParts(text)]);
-    return Boolean(out && out.code === 0 && lastLine(out) === "ok");
+  // Each caller merges independently. If another write wins the rename, reread before retrying.
+  async function updateData(kind, merge) {
+    for (;;) {
+      const file = await readData(kind);
+      if (!file) return false;
+      const text = merge(file.text);
+      if (text === file.text) return true;
+      const out = await sh(DATA_WRITE_SCRIPT, [store.home, kind, String(Math.max(0, Math.floor(now()))), file.version, ...argParts(text)]);
+      if (out?.code !== 0) return false;
+      if (lastLine(out) !== "changed") return lastLine(out) === "ok";
+    }
   }
 
   function forget(name) {
@@ -439,7 +446,17 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
    * record. Both files are written again when the open dropped an entry. Runs at the start of a
    * chat view; two views that start within a minute share one run.
    */
-  function open(homeDir, nowMs = now()) {
+  async function open(homeDir, nowMs = now(), scheduleSave = (save) => save()) {
+    const opened = await openFolder(homeDir, nowMs);
+    // The shared folder reply can belong to another view. Each view queues at most one
+    // repair on its own timer or poll. Recheck there: a different save may have finished.
+    if (opened?.dir && savedRevision < sentRevision) {
+      await scheduleSave(() => savedRevision < sentRevision && saveSent());
+    }
+    return opened;
+  }
+
+  function openFolder(homeDir, nowMs) {
     if (!imagesDir(homeDir)) return Promise.resolve(null);
     if (store.opened && store.home === homeDir && nowMs - store.openedAt < 60_000) return store.opened;
     store.home = homeDir;
@@ -478,13 +495,14 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
       store.remote = new Map([...map].filter(([, localPath]) => kept.has(keptNameOf(localPath, dir))));
       const mapPruned = [...onDisk.keys()].some((k) => !store.remote.has(k));
 
-      const sentText = await readData("sent");
+      const sentFile = await readData("sent");
+      const sentText = sentFile && sentFile.version !== "none" ? sentFile.text : null;
       if (sentText !== null) mergeSentRecordText(store.sent, sentText, nowMs);
       pruneSentRecord(store.sent, nowMs);
-      if (mapPruned) queueWrite(() => writeData("map", remoteMapText(store.remote, store.kept, dir)));
+      if (mapPruned) recordRemoteImages([]);
       // The file held an entry that the record no longer keeps (older than 7 days, over the cap,
       // or an unknown form): it is written again.
-      if (sentText !== null && sentText !== sentRecordText(store.sent)) saveSent();
+      if (sentText !== null && sentText !== sentRecordText(store.sent)) sentRevision += 1;
       store.version += 1;
       return store;
     })();
@@ -494,7 +512,7 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
   /** The store, opened once for this home (no new cleanup run). */
   function ready(homeDir) {
     if (store.opened && store.home === homeDir) return store.opened;
-    return open(homeDir);
+    return openFolder(homeDir, now());
   }
 
   async function keep(how, stem, count, src = "") {
@@ -802,10 +820,11 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
     for (const { remotePath, localPath } of Array.isArray(entries) ? entries : []) {
       if (keptNameOf(localPath, dir)) store.remote.set(remotePath, localPath);
     }
-    return queueWrite(async () => {
-      const onDisk = await readMap();
-      for (const [k, v] of onDisk) if (!store.remote.has(k)) store.remote.set(k, v);
-      return writeData("map", remoteMapText(store.remote, store.kept, dir));
+    return updateData("map", (text) => {
+      for (const [k, v] of parseRemoteMap(text, dir)) {
+        if (store.kept.has(keptNameOf(v, dir)) && !store.remote.has(k)) store.remote.set(k, v);
+      }
+      return remoteMapText(store.remote, store.kept, dir);
     });
   }
 
@@ -824,18 +843,21 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
    */
   function endSent(token, delivered) {
     if (!endSentMessage(store.sent, token, Boolean(delivered), now())) return Promise.resolve(false);
+    sentRevision += 1;
     return saveSent();
   }
 
   // The record file: merged with what another view wrote, pruned, then written.
-  function saveSent() {
-    if (!store.dir) return Promise.resolve(false);
-    return queueWrite(async () => {
-      const onDisk = await readData("sent");
-      if (onDisk !== null) mergeSentRecordText(store.sent, onDisk, now());
+  async function saveSent() {
+    if (!store.dir) return false;
+    const revision = sentRevision;
+    const saved = await updateData("sent", (text) => {
+      mergeSentRecordText(store.sent, text, now());
       pruneSentRecord(store.sent, now());
-      return writeData("sent", sentRecordText(store.sent));
+      return sentRecordText(store.sent);
     });
+    if (saved) savedRevision = Math.max(savedRevision, revision);
+    return saved;
   }
 
   return {

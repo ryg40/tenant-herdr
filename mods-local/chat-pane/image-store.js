@@ -13,8 +13,8 @@ export function imageStore() {
 }
 
 /** At the start of a chat view: checks the folder, runs the 7-day cleanup, reads the names. */
-export function openImageStore(appHomeDir) {
-  return images.open(appHomeDir);
+export function openImageStore(appHomeDir, scheduleSave) {
+  return images.open(appHomeDir, undefined, scheduleSave);
 }
 
 /** Before a paste or a pick: the store, opened once (no new cleanup run). */

@@ -175,9 +175,8 @@ function makeCx() {
     sleep: async () => {},
     spawn(fn) { tasks.push(() => fn(cx)); },
     async drain() {
-      while (tasks.length > 0) {
-        await tasks.shift()();
-      }
+      for (let i = 0; i < 1000 && tasks.length > 0; i += 1) await tasks.shift()();
+      assert.equal(tasks.length, 0, "mock host tasks did not settle");
     },
   };
   return cx;
@@ -747,6 +746,425 @@ test("real ChatPane lock lifecycle: retention past cap and partial snapshots, dr
     remoteView.handleSend(cx);
     await cx.drain();
     assert.equal(h.sendsTo("otherbox/t99"), 1);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+function installImageHost({ picker, removed = [], savedRecord, onKeep, onRemove } = {}) {
+  const hash = "a".repeat(64);
+  const magic = "89504e470d0a1a0a";
+  viewHost.exec = async (cmd, args) => {
+    if (cmd === "python3" && savedRecord) {
+      return { code: 0, stdout: JSON.stringify(savedRecord()) };
+    }
+    const script = args[1];
+    const rest = args.slice(3);
+    if (script.includes("--file-selection")) return picker();
+    if (["map", "sent"].includes(rest[1])) return { code: 0, stdout: rest.length === 2 ? "none\n" : "ok\n" };
+    if (script.includes("echo \"kept")) {
+      onKeep?.(rest[1], `${rest[2]}.png`);
+      return { code: 0, stdout: `kept 20 ${magic} ${rest[2]}.png 1 1 ${hash} 1:1:20:1:1\n` };
+    }
+    if (rest[1] === "send") return { code: 0, stdout: rest.slice(4).map((name) => `ok ${name} 20 ${magic} ${hash} 1:1:20:1:1\n`).join("") };
+    if (script.includes("rm -f --")) {
+      removed.push(...rest.slice(1));
+      for (const name of rest.slice(1)) onRemove?.(name);
+    }
+    return { code: 0, stdout: "ok\n" };
+  };
+}
+
+test("an image picked while one session is active never goes to the next session", async () => {
+  const ChatPane = await loadChatPane();
+  const rawA = rawPiTerminal({ address: "t35", sid: SID_A, piPath: "/example/a.jsonl" });
+  const rawB = rawPiTerminal({ address: "t35", sid: SID_B, piPath: "/example/b.jsonl" });
+  const removed = [];
+  async function run(changeDuringPick) {
+    const { view } = makeView(ChatPane, rawA);
+    let live = chatTarget(appTerminal(rawA));
+    view.resolveCurrentTarget = () => live;
+    delete view.syncTargetState;
+    delete view.imageTrayShown;
+    Object.assign(view, {
+      imageInput: true,
+      appHomeDir: "/example",
+      expandedTools: new Set(),
+      observeStopTurn: () => false,
+      parser: { turns: [], reset() {} },
+      draft: null,
+    });
+    const toB = () => {
+      live = chatTarget(appTerminal(rawB));
+      view.syncTargetState(live);
+    };
+    viewHost.hc = fakeHc({ getTerminal: () => live.sessionId === SID_A ? rawA : rawB }).hcFn;
+    installImageHost({ removed, picker: () => {
+      if (changeDuringPick) toB();
+      return { code: 0, stdout: "/fixtures/note.png\n", stderr: "picker zenity 0" };
+    } });
+    const cx = makeCx();
+    view.handlePickImages(cx);
+    await cx.drain();
+    if (!changeDuringPick) {
+      assert.equal(view.composerImages.length, 1, "picked in A, kept while A is active");
+      toB();
+    }
+    Object.assign(view, { verifiedInstanceKey: live.instanceKey, transcriptPath: "/example/b.jsonl", transcriptFileId: "2:2" });
+    const dispatched = [];
+    view.dispatchSend = (_cx, { target, sentText, sentImages }) => dispatched.push([target.sessionId, sentText, sentImages]);
+    view.handleSend(cx);
+    await cx.drain();
+    assert.equal(view.composerImages.length, 0, `changeDuringPick=${changeDuringPick}`);
+    assert.ok(view.imageRefusal, `changeDuringPick=${changeDuringPick}`);
+    assert.deepEqual(dispatched, [[SID_B, "first", []]], `changeDuringPick=${changeDuringPick}`);
+    for (let i = 0; i < 100 && removed.length === 0; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(removed.length, 1, `kept copy deleted, changeDuringPick=${changeDuringPick}`);
+    removed.length = 0;
+  }
+
+  await run(true);
+  await run(false);
+});
+
+test("saved-only Pi refuses image input and staged delivery but can still send text", async () => {
+  const ChatPane = await loadChatPane();
+  const raw = { ...rawPiTerminal({ address: "otherbox/t35", withRecord: false }), cwd: "/example/repo" };
+  const { view, target } = makeView(ChatPane, raw);
+  const saved = { ok: true, guessed: false, path: "/example/a.jsonl", file_id: "1:1" };
+  Object.assign(view, { imageInput: true, appHomeDir: "/example", verifiedInstanceKey: target.instanceKey,
+    transcriptPath: saved.path, transcriptFileId: saved.file_id });
+  delete view.imageTrayShown;
+  const inputs = [];
+  const transport = fakeHc({ getTerminal: raw });
+  viewHost.hc = transport.hcFn;
+  installImageHost({ savedRecord: () => saved, picker: () => { inputs.push("picker"); },
+    onKeep: (kind) => inputs.push(kind) });
+  const cx = makeCx();
+  for (const input of ["handlePickImages", "handlePasteImage"]) {
+    view.imageRefusal = null;
+    view[input](cx);
+    await cx.drain();
+    assert.match(view.imageRefusal ?? "", /pi-session\.js/);
+  }
+  assert.deepEqual(inputs, []);
+  assert.deepEqual(view.composerImages, []);
+  // A tray from before the live-record requirement must not send or copy remotely.
+  view.composerImages = [{ path: "/example/old.png", sessionKey: JSON.stringify([target.instanceKey, saved.path, saved.file_id]) }];
+  view.imageRefusal = null;
+  view.handleSend(cx);
+  await cx.drain();
+  assert.match(view.imageRefusal ?? "", /pi-session\.js/);
+  assert.deepEqual(transport.calls.filter(([cmd]) => ["put", "send"].includes(cmd)), []);
+  assert.deepEqual(view.composerImages, []);
+  assert.equal(view.text, "first");
+  view.handleSend(cx);
+  await cx.drain();
+  const calls = transport.calls.filter(([cmd]) => cmd === "send");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].at(-1), "first");
+  assert.ok(!calls[0].includes("--if-record"));
+});
+
+test("a clipboard copy survives unavailable identity proof and retries only in its original conversation", async (t) => {
+  const ChatPane = await loadChatPane();
+  for (const same of [true, false]) {
+    await t.test(same ? "same record" : "different record", async (t) => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "image-session-"));
+      t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+      const dir = path.join(home, "data/chat-pane/images");
+      fs.mkdirSync(dir, { recursive: true });
+      const a = rawPiTerminal({ piPath: "/example/a.jsonl" });
+      const b = rawPiTerminal({ sid: SID_B, piPath: "/example/b.jsonl" });
+      const saved = { ok: true, guessed: false, path: "/example/a.jsonl", file_id: "1:1" };
+      const { view, target } = makeView(ChatPane, a);
+      Object.assign(view, { imageInput: true, appHomeDir: home, verifiedInstanceKey: target.instanceKey,
+        transcriptPath: saved.path, transcriptFileId: saved.file_id });
+      delete view.imageTrayShown;
+      const bytes = Buffer.alloc(20, 42);
+      const removed = [];
+      let live = a;
+      let unavailable = false;
+      const transport = fakeHc({ getTerminal: () => live, onGet: () => {
+        if (unavailable) throw new Error("fixture: terminal check timed out");
+      } });
+      viewHost.hc = transport.hcFn;
+      installImageHost({ savedRecord: () => saved, removed,
+        onKeep: (_kind, name) => fs.writeFileSync(path.join(dir, name), bytes),
+        onRemove: (name) => fs.rmSync(path.join(dir, name)),
+      });
+      const cx = makeCx();
+      view.handlePasteImage(cx);
+      await cx.drain();
+      const [kept] = view.composerImages;
+      assert.equal(kept?.sessionKey, target.instanceKey);
+      unavailable = true;
+      view.handleSend(cx);
+      await cx.drain();
+      assert.ok(view.imageRefusal);
+      assert.deepEqual(view.composerImages, [kept]);
+      assert.deepEqual(removed, []);
+      assert.deepEqual(fs.readFileSync(kept.path), bytes);
+      assert.deepEqual(transport.calls.filter(([cmd]) => ["put", "send"].includes(cmd)), []);
+
+      // The app snapshot still says A. The fresh core response decides the retry.
+      live = same ? a : b;
+      unavailable = false;
+      view.handleSend(cx);
+      await cx.drain();
+      const sent = transport.calls.filter(([cmd]) => cmd === "send");
+      assert.deepEqual(view.composerImages, []);
+      if (same) {
+        assert.equal(sent.length, 1);
+        assert.ok(sent[0].includes(`desktop-chat=${SID_A}`));
+        assert.ok(sent[0].at(-1).includes(kept.path));
+        assert.deepEqual(removed, []);
+        assert.deepEqual(fs.readFileSync(kept.path), bytes);
+      } else {
+        assert.deepEqual(sent, []);
+        assert.deepEqual(removed, [path.basename(kept.path)]);
+        assert.ok(!fs.existsSync(kept.path));
+      }
+    });
+  }
+});
+
+test("a timeout after paste and an unavailable transcript poll preserve the original tray entry", async () => {
+  const ChatPane = await loadChatPane();
+  const raw = rawPiTerminal({ piPath: "/example/a.jsonl" });
+  const { view, target } = makeView(ChatPane, raw);
+  Object.assign(view, { imageInput: true, appHomeDir: "/example" });
+  delete view.imageTrayShown;
+  delete view.pollOnce;
+  const removed = [];
+  let unavailable = false;
+  const transport = fakeHc({ getTerminal: () => unavailable ? null : raw });
+  viewHost.hc = transport.hcFn;
+  installImageHost({ removed, onKeep: () => { unavailable = true; },
+    savedRecord: () => ({ ok: false, error: "fixture: reader unavailable" }) });
+  const cx = makeCx();
+  view.handlePasteImage(cx);
+  await cx.drain();
+  const [copy] = view.composerImages;
+  assert.equal(copy?.sessionKey, target.instanceKey);
+  assert.ok(view.imageRefusal);
+  await view.pollOnce(target, cx);
+  assert.ok(view.readError);
+  view.handleSend(cx);
+  await cx.drain();
+  assert.deepEqual(view.composerImages, [copy]);
+  assert.deepEqual(removed, []);
+  assert.ok(!transport.calls.some(([cmd]) => ["put", "send"].includes(cmd)));
+});
+
+test("a changed core record stops the next remote copy even while the app still shows the old session", async () => {
+  const ChatPane = await loadChatPane();
+  const raw = { ...rawPiTerminal({ address: "otherbox/t36", piPath: "/example/a.jsonl" }), cwd: "/example" };
+  const other = rawPiTerminal({ address: raw.address, sid: SID_B, piPath: "/example/b.jsonl" });
+  const { view, target } = makeView(ChatPane, raw);
+  Object.assign(view, { imageInput: true, appHomeDir: "/example", transcriptPath: target.piPath,
+    transcriptFileId: "1:1", verifiedInstanceKey: target.instanceKey });
+  delete view.imageTrayShown;
+  const removed = [], puts = [];
+  const transport = fakeHc({ getTerminal: () => puts.length ? other : raw });
+  viewHost.hc = (args) => {
+    if (args[0] !== "put") return transport.hcFn(args);
+    puts.push(args.at(-1));
+    return { code: 0, stdout: JSON.stringify({ path: `/remote/${path.basename(args.at(-1))}` }) };
+  };
+  installImageHost({ removed });
+  const cx = makeCx();
+  view.handlePasteImage(cx);
+  await cx.drain();
+  view.handlePasteImage(cx);
+  await cx.drain();
+  const names = view.composerImages.map((img) => img.path);
+  assert.equal(names.length, 2);
+  view.handleSend(cx);
+  await cx.drain();
+  assert.deepEqual(puts, names.slice(0, 1));
+  assert.deepEqual(view.composerImages, []);
+  assert.deepEqual(removed, names.map((p) => path.basename(p)));
+  assert.ok(!transport.calls.some(([cmd]) => cmd === "send"));
+});
+
+test("live Claude and first-message Pi send images with a conversation guard", async (t) => {
+  const ChatPane = await loadChatPane();
+  for (const agent of ["claude", "pi"]) {
+    await t.test(agent, async () => {
+      const file = `/example/${agent}.jsonl`;
+      const raw = rawPiTerminal({ address: "t80", piPath: file });
+      if (agent === "claude") {
+        raw.foreground = { pid: 401, name: "claude", argv: ["claude"] };
+        raw.status.app = raw.records["desktop-chat"].app = "claude-code";
+      }
+      const { view, target } = makeView(ChatPane, raw);
+      const record = agent === "pi"
+        ? { ok: true, guessed: false, reason: "no_pi_session", path: null, file_id: null, pi_missing_path: file }
+        : { ok: true, guessed: false, path: file, file_id: "1:1" };
+      Object.assign(view, { imageInput: true, appHomeDir: "/example", transcriptPath: record.path,
+        transcriptFileId: record.file_id, verifiedInstanceKey: record.path ? target.instanceKey : null });
+      delete view.imageTrayShown;
+      const transport = fakeHc({ getTerminal: raw });
+      viewHost.hc = transport.hcFn;
+      installImageHost({ savedRecord: () => record });
+      const cx = makeCx();
+      view.handlePasteImage(cx);
+      await cx.drain();
+      const [copy] = view.composerImages;
+      assert.ok(copy);
+      view.handleSend(cx);
+      await cx.drain();
+      const sends = transport.calls.filter(([cmd]) => cmd === "send");
+      assert.equal(sends.length, 1);
+      assert.ok(sends[0].includes(`desktop-chat=${SID_A}`));
+      assert.ok(sends[0].at(-1).includes(copy.path));
+      assert.deepEqual(view.composerImages, []);
+      if (agent === "pi") assert.equal(view.canSend(), false, "no duplicate first send before Pi writes its file");
+    });
+  }
+});
+
+test("an absent terminal keeps the copy, a confirmed exit removes it, and a local draft needs no terminal", async () => {
+  const ChatPane = await loadChatPane();
+  const raw = rawPiTerminal({ piPath: "/example/a.jsonl" });
+  const { view } = makeView(ChatPane, raw);
+  delete view.syncTargetState;
+  delete view.imageTrayShown;
+  Object.assign(view, { imageInput: true, appHomeDir: "/example", expandedTools: new Set(),
+    observeStopTurn: () => false, parser: { turns: [], reset() {} } });
+  const removed = [];
+  installImageHost({ removed });
+  const transport = fakeHc({ getTerminal: raw });
+  viewHost.hc = transport.hcFn;
+  const cx = makeCx();
+  view.handlePasteImage(cx);
+  await cx.drain();
+  const [copy] = view.composerImages;
+  assert.ok(copy);
+  const absent = resolveBoundTarget(view.binding, { terminals: [] });
+  view.syncTargetState(absent);
+  assert.deepEqual(view.composerImages, [copy]);
+  assert.deepEqual(removed, []);
+  const ended = chatTarget(appTerminal({ ...raw, state: "exited" }));
+  view.syncTargetState(ended);
+  assert.deepEqual(view.composerImages, []);
+  assert.deepEqual(removed, [path.basename(copy.path)]);
+
+  const { view: draft } = makeView(ChatPane, raw);
+  Object.assign(draft, { draft: { id: "draft-a", state: "draft" }, draftKind: "pi", activeInstanceKey: null,
+    imageInput: true, appHomeDir: "/example", observeStopTurn: () => false });
+  delete draft.syncTargetState;
+  delete draft.imageTrayShown;
+  transport.calls.length = 0;
+  draft.handlePasteImage(cx);
+  await cx.drain();
+  draft.syncTargetState(absent);
+  assert.equal(draft.composerImages.length, 1);
+  assert.equal(draft.composerImages[0].sessionKey, null);
+  assert.deepEqual(transport.calls, []);
+});
+
+test("a paste with a missing cached session key cannot reach a later session", async () => {
+  const ChatPane = await loadChatPane();
+  const { view } = makeView(ChatPane, rawPiTerminal({ piPath: "/example/a.jsonl" }));
+  const next = chatTarget(appTerminal(rawPiTerminal({ sid: SID_B, piPath: "/example/b.jsonl" })));
+  installImageHost();
+  delete view.imageTrayShown;
+  Object.assign(view, { activeInstanceKey: null, imageInput: true, appHomeDir: "/example" });
+  const cx = makeCx();
+  view.handlePasteImage(cx);
+  await cx.drain();
+
+  // B is now verified in the same terminal. Send must still deliver the original text alone.
+  Object.assign(view, { resolveCurrentTarget: () => next, activeInstanceKey: next.instanceKey,
+    verifiedInstanceKey: next.instanceKey, transcriptPath: next.piPath, transcriptFileId: "2:2" });
+  const messages = [];
+  view.dispatchSend = (_cx, { target, sentText }) => messages.push([target.sessionId, sentText]);
+  view.handleSend(cx);
+  await cx.drain();
+  assert.deepEqual(messages, [[SID_B, "first"]]);
+});
+
+test("Send drops stale and unbound tray entries without a session sync", async () => {
+  const ChatPane = await loadChatPane();
+  const { view, target } = makeView(ChatPane, rawPiTerminal({ sid: SID_B, piPath: "/example/b.jsonl" }));
+  const previous = chatTarget(appTerminal(rawPiTerminal({ piPath: "/example/a.jsonl" })));
+  delete view.imageTrayShown;
+  Object.assign(view, { imageInput: true, verifiedInstanceKey: target.instanceKey,
+    transcriptPath: target.piPath, transcriptFileId: "2:2" });
+  const messages = [];
+  view.dispatchSend = (_cx, message) => messages.push(message);
+  for (const sessionKey of [previous.instanceKey, null]) {
+    view.composerImages = [{ path: "/example/note.png", sessionKey }];
+    const cx = makeCx();
+    view.handleSend(cx);
+    await cx.drain();
+    assert.deepEqual(view.composerImages, [], `stale tray entry: ${sessionKey}`);
+    assert.deepEqual(messages, []);
+    assert.equal(view.composer.value(), "first");
+  }
+});
+
+test("closing a pane frees its first-send lock before dispatch and keeps it unconfirmed after dispatch", async () => {
+  const ChatPane = await loadChatPane();
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-first-send-close-"));
+  const never = () => new Promise(() => {});
+  const waitFor = async (cond) => {
+    for (let i = 0; i < 1000 && !cond(); i += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(cond());
+  };
+  try {
+    const sessionsDir = path.join(tmpHome, ".pi", "agent", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const env = piEnv(tmpHome);
+    const before = rawPiTerminal({ address: "t61", piPath: path.join(sessionsDir, "before.jsonl"), id: 610, pid: 610, fgPid: 611 });
+    const after = rawPiTerminal({ address: "t62", piPath: path.join(sessionsDir, "after.jsonl"), id: 620, pid: 620, fgPid: 621 });
+    let holdGet = false;
+    let holdSend = false;
+    let gets = 0;
+    const h = installViewHost({
+      terminalList: [before, after],
+      env,
+      onGet: () => { gets += 1; return holdGet ? never() : undefined; },
+      onSend: () => (holdSend ? never() : OK_RECEIPT),
+      // The image store of the test before is open: its record writes are not under test here.
+      onExec: (args) => (args.includes("--pi-id") ? undefined : { code: 1, stdout: "", stderr: "" }),
+    });
+
+    // Closed while its first `hc get` is pending: nothing went out, so a new pane may send.
+    holdGet = true;
+    const { view: first } = makeView(ChatPane, before);
+    first.stopTranscriptWatch = () => {};
+    const firstCx = makeCx();
+    first.handleSend(firstCx);
+    firstCx.drain();
+    await waitFor(() => gets > 0);
+    first.close();
+    holdGet = false;
+    const { view: next } = makeView(ChatPane, before);
+    assert.equal(next.piFirstSendLockPhase(), null);
+    assert.equal(next.canSend(), true);
+    const nextCx = makeCx();
+    next.handleSend(nextCx);
+    await nextCx.drain();
+    assert.equal(h.sendsTo("t61"), 1);
+
+    // Closed while its `hc send` is pending: the message may have gone, so no second send.
+    holdSend = true;
+    const { view: sender } = makeView(ChatPane, after);
+    sender.stopTranscriptWatch = () => {};
+    const senderCx = makeCx();
+    sender.handleSend(senderCx);
+    senderCx.drain();
+    await waitFor(() => h.sendsTo("t62") > 0);
+    sender.close();
+    holdSend = false;
+    const { view: again } = makeView(ChatPane, after);
+    assert.equal(again.piFirstSendLockPhase(), "unconfirmed");
+    assert.equal(again.canSend(), false);
+    again.handleSend(makeCx());
+    assert.equal(h.sendsTo("t62"), 1);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

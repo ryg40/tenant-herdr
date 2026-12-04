@@ -269,14 +269,14 @@ export async function launchAgentChat({
     const tab = localId(result.tab, machine);
     const terminal = localId(result.terminal, machine);
     if (result.space !== place.space || !tab || !terminal) throw new Error("Unexpected agent tab reply.");
-    // Record the first image message for the bound chat's thread before splitting it (shared store + disk).
+    // The bound chat reads the shared record immediately. Disk persistence must not delay the split.
     if (preparedTask.images.length > 0 && typeof beginSent === "function") {
       let token = null;
       try {
         token = beginSent({ terminal: result.terminal, text: preparedTask.taskText, paths: preparedTask.paths });
       } catch { /* the record is no condition of the launch */ }
       if (token !== null && token !== undefined && typeof endSent === "function") {
-        try { await endSent(token, true); } catch { /* kept in memory; next write saves it */ }
+        try { Promise.resolve(endSent(token, true)).catch(() => {}); } catch { /* kept in memory; next write saves it */ }
       }
     }
     const matches = listPanes().filter((p) => p.tab === result.tab && p.terminal === result.terminal);
