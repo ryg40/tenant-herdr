@@ -29,9 +29,9 @@
 // So that a later sync is a diff, the source lines stand here in their order, unchanged:
 //   Part 1: source lines 1-581 (the check and the data model helpers), without the lines that
 //           no mod uses: 524-534 (serial, getData), 555 (valid) and 575-581 (pass). One line is
-//           changed, marked "a2ui-mod:": byteLength, because QuickJS here has no TextEncoder. Its
-//           import of "./compare-stars.js" is unchanged: compare-stars.js beside this file is that
-//           source file, unchanged.
+//           changed, marked "a2ui-mod:": byteLength, because QuickJS here has no TextEncoder. The
+//           removed walkr_stars extension and compare-stars.js import are omitted, matching
+//           packages/walkr/src/a2ui.js (commit 23bf54ab).
 // Added: the structuredClone below (QuickJS here has none) and the export list at the end.
 // Not copied: the DOM host (createA2uiHost and the rest of source lines 583-1277). Its @checks
 // conditions, value reads, formatString, action message and walkr_readOnly (source lines 787-876
@@ -50,8 +50,6 @@ const structuredClone = (value) => JSON.parse(JSON.stringify(value));
 // The renderer draws with createElement and textContent only. It sets no style attribute and no event attribute, and it
 // sends nothing to a server: a Button action goes to the onAction callback of the page. The only request is the load
 // of a sandboxed frame of this origin (WalkrFrame or a preview in walkr_optionDetails).
-
-import { isRating, RATING_MIN, RATING_MAX, starsLabel, stepRating } from "./compare-stars.js";
 
 export const A2UI_VERSION = "1.0";
 export const A2UI_BASIC_CATALOG = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
@@ -83,6 +81,11 @@ export const A2UI_READ_ONLY = "walkr_readOnly";
  * the variant `number`: a browser does not apply the limit to a number input.
  */
 export const A2UI_MAX_LENGTH = "walkr_maxLength";
+/**
+ * The Walkr extension of a TextField, in `@metadata.extensions`: the identity of the question whose unsent text the
+ * field holds across redraws and replacements. 1 to 128 visible ASCII characters; not for the variant `number`.
+ */
+export const A2UI_DRAFT_KEY = "walkr_draftKey";
 
 const JUSTIFY = ["start", "center", "end", "spaceBetween", "spaceAround", "spaceEvenly", "stretch"];
 const ALIGN = ["start", "center", "end", "stretch"];
@@ -131,6 +134,7 @@ const PATH = /^(?:(?:[^~/]|~[01])+)?(?:\/(?:[^~/]|~[01])*)*$/;
 const EXTENSION_KEY = /^[\p{XID_Start}_][\p{XID_Continue}]*$/u;
 // The frame of a preview: a path of the origin of the page. No scheme, no host, no "//", no backslash, no query.
 const FRAME_PATH = /^\/[A-Za-z0-9._~-][A-Za-z0-9._~%/-]{0,2046}$/;
+const DRAFT_KEY = /^[!-~]{1,128}$/;
 // A data model write never names these steps: a page object or prototype stays as it is.
 const UNSAFE_STEPS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -270,12 +274,12 @@ function checkPreview(preview, where) {
   }
 }
 
-/** The extensions walkr_readOnly (a TextField or a ChoicePicker) and walkr_maxLength (a TextField that is not a number field). */
+/** The extensions walkr_readOnly (a TextField or a ChoicePicker), walkr_maxLength and walkr_draftKey (a TextField that is not a number field). */
 function checkInputExtensions(raw, extensions, at) {
   const where = (key) => `${at}.@metadata.extensions.${key}`;
   if (Object.hasOwn(extensions, A2UI_READ_ONLY)) {
     const value = extensions[A2UI_READ_ONLY];
-    if (raw.component !== "TextField" && raw.component !== "ChoicePicker" && !(raw.component === "Slider" && extensions.walkr_stars === true)) refuse(`${where(A2UI_READ_ONLY)}: this extension needs a text field, picker or star rating.`);
+    if (raw.component !== "TextField" && raw.component !== "ChoicePicker") refuse(`${where(A2UI_READ_ONLY)}: this extension needs a text field or picker.`);
     if (typeof value !== "boolean" && !(isObject(value) && Object.hasOwn(value, "@path"))) refuse(`${where(A2UI_READ_ONLY)}: give true, false or a {"@path"} binding.`);
     checkValue(value, where(A2UI_READ_ONLY));
   }
@@ -285,6 +289,12 @@ function checkInputExtensions(raw, extensions, at) {
     // A browser does not apply an entry limit to a number input.
     if (raw.variant === "number") refuse(`${where(A2UI_MAX_LENGTH)}: a TextField of the variant "number" takes no entry limit. Use another variant, or leave the extension out.`);
     if (!Number.isInteger(value) || value < 1 || value > A2UI_DRAW.text) refuse(`${where(A2UI_MAX_LENGTH)}: give a whole number from 1 to ${A2UI_DRAW.text}.`);
+  }
+  if (Object.hasOwn(extensions, A2UI_DRAFT_KEY)) {
+    const value = extensions[A2UI_DRAFT_KEY];
+    if (raw.component !== "TextField") refuse(`${where(A2UI_DRAFT_KEY)}: this extension is for a TextField only.`);
+    if (raw.variant === "number") refuse(`${where(A2UI_DRAFT_KEY)}: a TextField of the variant "number" takes no draft key. Use another variant, or leave the extension out.`);
+    if (typeof value !== "string" || !DRAFT_KEY.test(value)) refuse(`${where(A2UI_DRAFT_KEY)}: give 1 to 128 visible ASCII characters.`);
   }
 }
 
@@ -350,7 +360,6 @@ function checkComponent(raw, where) {
   }
   const { walkr_fold: fold, walkr_marks: marks, walkr_activeTab: tab } = extensions;
   if (fold !== undefined && (name !== "Column" || !(short(fold) || binding(fold)))) refuse(`${at}: walkr_fold needs a Column and a short summary or binding.`);
-  if (extensions.walkr_stars !== undefined && (extensions.walkr_stars !== true || name !== "Slider" || !short(raw.label) || !binding(raw.value) || raw.min !== RATING_MIN || raw.max !== RATING_MAX || raw.steps !== RATING_MAX - RATING_MIN)) refuse(`${at}: walkr_stars needs a labelled, bound Slider with min 1, max 10 and 9 steps.`);
   if (tab !== undefined && (name !== "Tabs" || !binding(tab))) refuse(`${at}: walkr_activeTab needs Tabs and a path binding.`);
   if (marks !== undefined) {
     if (name !== "Text" || typeof raw.text !== "string" || !Array.isArray(marks) || marks.length > 200) refuse(`${at}: walkr_marks needs literal Text and at most 200 ranges.`);

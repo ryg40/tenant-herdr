@@ -93,8 +93,9 @@ block's `props.view`:
   sub-agent without a pane (as the shipped `agents` mod ranks them: error
   counts as blocked, a sub-agent's done as idle). An agent's own error ranks
   as blocked too, so it stays in Needs you. A sub-agent with a pane has
-  its own row and never moves its parent. So the badge equals the rows in
-  Needs you.
+  its own row and never moves its parent. A child started with `--no-notify`
+  is driven by its parent and does not move it either. So the badge equals
+  the rows in Needs you.
 - A row's title is what the agent says it does (its terminal title, cleaned
   as the agents list cleans it), else its name. The name is the pane's name,
   else the tab's name when someone named the tab, else the program.

@@ -13,9 +13,23 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EXEC_LIMIT = 30_000;
 const EXEC_MAX = 600_000;
 const EXEC_OUTPUT = 8 * 1024 * 1024;
+// The JSON wrapper of `hc exec --json` base64-encodes stdout and stderr (4/3 expansion).
+const REMOTE_OUTPUT = 12 * 1024 * 1024;
+const REMOTE_GRACE_MS = 5_000;
 const TEXT_LIMIT = 1024 * 1024;
-// The programs that run now.
-const children = new Set();
+// The programs that run now, each with a promise that settles when it has ended.
+const children = new Map();
+
+/**
+ * The environment for `hc` so it never starts a core on its own (hc.mjs).
+ */
+export function hcEnv() {
+  // A folder can be made there when it is not the null device, as on Windows.
+  if (!statSync("/dev/null", { throwIfNoEntry: false })?.isCharacterDevice()) {
+    throw new BridgeError("unsupported", "The chat bridge cannot keep hc from starting a core on this system.");
+  }
+  return { ...process.env, XDG_STATE_HOME: "/dev/null" };
+}
 
 /** From here on, `import ... from "herdr"` gives this file. Call it before an import of _lib. */
 export function supplyHost() {
@@ -56,16 +70,32 @@ function execTimeout(value) {
   throw new Error("timeout must be a positive number of milliseconds");
 }
 
-// The first 8 MiB of a stream, as in the app: the rest is read and dropped.
-function collect(stream) {
+// The first `maxBytes` of a stream, as in the app: the rest is read and dropped. `cut()` is true when
+// bytes were dropped.
+function collect(stream, maxBytes = EXEC_OUTPUT) {
   const chunks = [];
-  let room = EXEC_OUTPUT;
+  let room = maxBytes;
   stream.on("data", (chunk) => {
-    if (room <= 0) return;
+    if (room <= 0) {
+      room -= chunk.length;
+      return;
+    }
     chunks.push(chunk.subarray(0, room));
     room -= chunk.length;
   });
-  return () => Buffer.concat(chunks).toString("utf8");
+  const text = () => Buffer.concat(chunks).toString("utf8");
+  text.cut = () => room < 0;
+  return text;
+}
+
+/**
+ * Settles when `child` has ended (then Node has reaped it), or when it never started. Only `exit`
+ * counts: an `error` of a started child (as ABORT_ERR when its signal aborts) comes before it has
+ * ended. The caller bounds the wait: it ends the child with SIGKILL.
+ */
+export function ended(child) {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => child.once("exit", resolve));
 }
 
 function stopProgram(child) {
@@ -75,20 +105,14 @@ function stopProgram(child) {
   child.stderr.destroy();
 }
 
-/**
- * Runs a program on this machine: { code, stdout, stderr }. Rejects on a timeout and when it cannot
- * start. `env`: the environment of the program (only the bridge sets it), else that of the bridge.
- */
-export async function exec(command, args = [], { cwd = null, on = null, timeout = null, env = null } = {}) {
-  if (on) throw new Error("The chat bridge runs nothing on another machine.");
-  const limit = execTimeout(timeout);
+function runLocal(command, args, { cwd = null, limit, env = null, maxBytes = EXEC_OUTPUT }) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       cwd: cwd ?? homedir(), env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"],
     });
-    children.add(child);
-    const stdout = collect(child.stdout);
-    const stderr = collect(child.stderr);
+    children.set(child, ended(child));
+    const stdout = collect(child.stdout, maxBytes);
+    const stderr = collect(child.stderr, maxBytes);
     const timer = setTimeout(() => {
       stopProgram(child);
       reject(new Error(`${command} took longer than ${limit / 1000} s and was stopped`));
@@ -101,14 +125,66 @@ export async function exec(command, args = [], { cwd = null, on = null, timeout 
     child.on("close", (code) => {
       children.delete(child);
       clearTimeout(timer);
-      resolve({ code: code ?? -1, stdout: stdout(), stderr: stderr() });
+      resolve({ code: code ?? -1, stdout: stdout(), stderr: stderr(), stdoutCut: stdout.cut() });
     });
   });
 }
 
-/** Ends each program that exec() runs now. */
+function parseJsonObject(text) {
+  if (!text) return null;
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function runRemote(machine, command, args, { cwd = null, limit }) {
+  const hcArgs = ["exec", "--json", "--on", machine, "--timeout", String(limit / 1000)];
+  if (cwd) hcArgs.push("--cwd", cwd);
+  hcArgs.push("--", command, ...args);
+  const env = hcEnv();
+  delete env.HC_TERMINAL_ID;
+  // Let the remote timeout end the program and deliver its result before the local wrapper expires.
+  const res = await runLocal("hc", hcArgs, { limit: limit + REMOTE_GRACE_MS, env, maxBytes: REMOTE_OUTPUT });
+  const data = parseJsonObject(res.stdout.trim()) ?? parseJsonObject(res.stderr.trim());
+  if (!data) throw new Error(`hc exec: ${res.stderr.trim() || `exited ${res.code}`}`);
+  if (data.error) {
+    const message = typeof data.error === "object" ? data.error.message : String(data.error);
+    throw new Error(message || "hc exec failed");
+  }
+  if (data.timed_out === true) {
+    throw new Error(`${command} took longer than ${limit / 1000} s on ${machine} and was stopped`);
+  }
+  const decode = (raw) => (typeof raw === "string" ? Buffer.from(raw, "base64") : Buffer.alloc(0));
+  const outBuf = decode(data.stdout);
+  const errBuf = decode(data.stderr);
+  return {
+    code: typeof data.code === "number" ? data.code : -1,
+    stdout: outBuf.subarray(0, EXEC_OUTPUT).toString("utf8"),
+    stderr: errBuf.subarray(0, EXEC_OUTPUT).toString("utf8"),
+    stdoutCut: outBuf.length > EXEC_OUTPUT,
+  };
+}
+
+/**
+ * Runs a program on this machine, or on another machine through `hc exec --on <machine>`:
+ * { code, stdout, stderr, stdoutCut }. Rejects on a timeout and when it cannot start.
+ * `env`: the environment of the program (only the bridge sets it for local runs), else that of the bridge.
+ */
+export async function exec(command, args = [], { cwd = null, on = null, timeout = null, env = null } = {}) {
+  const limit = execTimeout(timeout);
+  if (typeof on === "string" && on) return runRemote(on, command, args, { cwd, limit });
+  if (on) throw new Error("The chat bridge runs on another machine only with a machine name.");
+  return runLocal(command, args, { cwd, limit, env });
+}
+
+/** Ends each program that exec() runs now. Settles when each one has ended. */
 export function stopPrograms() {
-  children.forEach(stopProgram);
+  const ends = [...children.values()];
+  children.forEach((_, child) => stopProgram(child));
+  return Promise.all(ends);
 }
 
 /** The UTF-8 text of a file on this machine (up to 1 MiB), or null when it is absent. */

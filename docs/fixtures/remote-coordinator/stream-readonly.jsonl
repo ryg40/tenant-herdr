@@ -1,0 +1,6 @@
+{"type":"hello","seq":1,"v":1,"address":"otherhost/t2b","agent":"claude-code","can_send":false,"read_only_reason":"other_machine","limits":{"line_bytes":262144,"command_bytes":65536}}
+{"type":"session.snapshot","seq":2,"session":"8a4c2d1f-9e3b-4c7a-8f1d-2b6e5a9c0e02","state":"idle","kind":null,"model":"demo-model-1","thinking":null,"cwd":"/work/remote-demo","turns_total":1,"turns_sent":1,"first_turn":1}
+{"type":"turn.start","seq":3,"turn":1,"at":1768467604000,"user":{"text":"Check the demo status.","from":"owner","hc_from":null,"hc_note":null},"notice":null}
+{"type":"message","seq":4,"turn":1,"item":"text:1:1","role":"assistant","text":"The demo check passed.","at":1768467606000}
+{"type":"turn.end","seq":5,"turn":1,"at":1768467606000,"reason":"idle"}
+{"type":"session.ready","seq":6,"session":"8a4c2d1f-9e3b-4c7a-8f1d-2b6e5a9c0e02"}

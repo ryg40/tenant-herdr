@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "terminals": [
+    {
+      "address": "t1",
+      "name": "demo-coordinator-1",
+      "machine": null,
+      "space": "demo",
+      "role": "coordinator",
+      "agent": "claude-code",
+      "state": "idle",
+      "kind": null,
+      "chat": "record",
+      "can_send": true,
+      "title": "Demo coordinator",
+      "cwd": "/work/demo"
+    },
+    {
+      "address": "otherhost/t2a",
+      "name": "remote-demo-coordinator-1",
+      "machine": "otherhost",
+      "space": "remote-demo",
+      "role": "coordinator",
+      "agent": "claude-code",
+      "state": "blocked",
+      "kind": "question",
+      "chat": "record",
+      "can_send": true,
+      "title": "Remote demo coordinator",
+      "cwd": "/work/remote-demo"
+    }
+  ]
+}

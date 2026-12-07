@@ -1,15 +1,13 @@
 // node --test mods-local/_lib/test/a2ui-controls.test.js
 // Moved from mods-local/a2ui/test/compare-parts.test.js: tests of Slider (Controls.slide and
-// sliderRange/At/Value/Holds), Tabs (selectTab), and star ratings (walkr_stars / walkr_readOnly)
-// wired by owner-rail through _lib/a2ui.
+// sliderRange/At/Value/Holds) and Tabs (selectTab) wired by owner-rail through _lib/a2ui.
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as panel from "../a2ui/surfaces.js";
-import { A2UI_BASIC_CATALOG } from "../a2ui/a2ui-core.js";
 import { Controls } from "../a2ui/controls.js";
 import { surfaceTree, nodes } from "../a2ui/tree.js";
 
-const { Surfaces, writeInput } = panel;
+const { Surfaces } = panel;
 const send = (kind, surfaceId, body = {}) => ({ version: "1.0", [kind]: { surfaceId, ...body } });
 const frame = (...messages) => JSON.stringify(messages.length === 1 ? messages[0] : messages);
 const create = (id, components, dataModel = {}) => send("createSurface", id, { components, dataModel });
@@ -19,7 +17,6 @@ const ext = (extensions) => ({ "@metadata": { extensions } });
 const text = (id, value) => ({ id, component: "Text", text: value });
 const column = (...children) => ({ id: "root", component: "Column", children });
 const find = (surface, id) => [...nodes(surfaceTree(surface))].find((item) => item.id === id);
-const stars = (id, value, extra = {}) => ({ id, component: "Slider", label: "Rating", value: at(value), min: 1, max: 10, steps: 9, ...ext({ walkr_stars: true, ...extra }) });
 
 // Stand-ins of gpui-kit's InputState and SliderState: a slider holds a 32-bit float, as the native one does. A pointer
 // at fraction `p` of its track (point) gives the native value as SliderState.update_value_by_position does
@@ -83,31 +80,6 @@ test("Tabs with walkr_activeTab: a redraw and an agent update leave the active t
   assert.equal(panel.selectTab(t, "root", 1), true);
   assert.deepEqual({ ...t.data }, { tab: 1, second: "Zwei" }, "one index at the bound path");
   assert.equal(find(t, "root").selected, 1);
-});
-
-test("a star rating takes walkr_readOnly: while it is true the rating takes no write, and else one click writes one rating", () => {
-  const surfaces = new Surfaces(), controls = new Controls(surfaces, natives().make);
-  assert.equal(controls.frame(frame(create("R", [
-    column("mine", "locked"), stars("mine", "/mine"), stars("locked", "/rating", { walkr_readOnly: at("/locked") }),
-  ], { mine: 11, rating: 4, locked: true }))).ok, true);
-  const r = surfaces.get("R");
-  controls.sync();
-  assert.equal(find(r, "locked").readOnly, true, "no control while read-only");
-  assert.equal(writeInput(r, "locked", 7), false);
-  assert.deepEqual({ ...r.data }, { mine: 11, rating: 4, locked: true }, "a read-only rating takes no write, and a redraw writes none");
-  assert.equal(writeInput(r, "mine", 7), true);
-  assert.deepEqual({ ...r.data }, { mine: 7, rating: 4, locked: true }, "one rating at the bound path");
-});
-
-const surfaceOf = (component) => [{ version: "1.0", createSurface: { surfaceId: "C", catalogId: A2UI_BASIC_CATALOG, components: [component] } }];
-const takes = (component) => new Surfaces().apply(JSON.stringify(surfaceOf(component))).ok;
-
-test("the synced check takes walkr_stars only on a bound, labelled slider from 1 to 10 with 9 steps", () => {
-  assert.equal(takes({ ...stars("root", "/rating") }), true);
-  for (const patch of [{ min: 0 }, { max: 11 }, { steps: 10 }, { steps: undefined }, { value: 7 }, { label: "" }]) {
-    assert.equal(takes({ ...stars("root", "/rating"), ...patch }), false, JSON.stringify(patch));
-  }
-  assert.equal(takes({ id: "root", component: "TextField", label: "Rating", value: at("/rating"), ...ext({ walkr_stars: true }) }), false, "a TextField");
 });
 
 // A user move of a native slider: a pointer at fraction `p` of its track, then its change event.
@@ -224,7 +196,7 @@ test("Tabs with walkr_activeTab: a click on the tab that the panel shows writes 
   assert.deepEqual({ ...d.data }, { tab: 1, title: "x".repeat(23000) }, "a click on the tab that the second occurrence shows");
 });
 
-test("the stream refuses walkr_readOnly on a plain slider: only a star rating takes it", () => {
+test("the stream refuses walkr_readOnly on a slider", () => {
   const surfaces = new Surfaces(), controls = new Controls(surfaces, natives().make);
   const locked = slider("root", "/level", { min: 0, max: 10, ...ext({ walkr_readOnly: true }) });
   assert.equal(controls.frame(frame(create("P", [locked], { level: 2 }))).ok, false, "a create");

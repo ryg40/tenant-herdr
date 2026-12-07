@@ -4,6 +4,7 @@
 
 const HC_FROM_RE = /^<hc\s+from="([^"]+)"[^>]*>/;
 const INTERRUPT_RE = /^\s*\[Request interrupted by user\b[^\]]*\]\s*$/i;
+const INTERRUPTED_NOTICE = "Request interrupted";
 const COMMAND_NAME_RE = /<command-name>([\s\S]*?)<\/command-name>/;
 const COMMAND_MESSAGE_RE = /<command-message>([\s\S]*?)<\/command-message>/;
 const COMMAND_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/;
@@ -307,14 +308,25 @@ function applyQuestionResult(question, { toolUseResult = null, details = null, i
 }
 
 /**
- * The newest unanswered tool call in the active (last) turn of `turns`, or null.
- * A finished turn (with a final reply), a notice turn (such as "Request interrupted"),
- * or an earlier turn never yields a live unanswered tool call.
+ * The active (last) turn of `turns` when it is still open for live tool calls and questions,
+ * or null. A finished turn (with a final reply) or an interrupted notice turn ("Request interrupted")
+ * is closed. Notice turns that the agent continued (such as "Background task ended", "Conversation
+ * compacted", or "one long entry skipped") are open only for their own items; this never walks back
+ * to an earlier turn.
  */
-export function newestUnansweredToolCall(turns) {
+export function activeOpenTurn(turns) {
   if (!Array.isArray(turns) || turns.length === 0) return null;
   const lastTurn = turns[turns.length - 1];
-  if (!lastTurn || lastTurn.notice || lastTurn.reply) return null;
+  if (!lastTurn || lastTurn.reply || lastTurn.notice === INTERRUPTED_NOTICE) return null;
+  return lastTurn;
+}
+
+/**
+ * The newest unanswered tool call in `activeOpenTurn(turns)`, or null.
+ */
+export function newestUnansweredToolCall(turns) {
+  const lastTurn = activeOpenTurn(turns);
+  if (!lastTurn) return null;
   const items = Array.isArray(lastTurn.items) ? lastTurn.items : [];
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
@@ -1575,7 +1587,7 @@ export class TranscriptParser {
       const text = content.trim();
       if (!text) return;
       if (isInterruptMessage(text)) {
-        this.pushNoticeTurn("Request interrupted", ts);
+        this.pushNoticeTurn(INTERRUPTED_NOTICE, ts);
         return;
       }
       this.contextEstimates.prompt += estimateTextTokens(text);
@@ -1615,7 +1627,7 @@ export class TranscriptParser {
       }
       const trailing = extractText(content);
       if (trailing && isInterruptMessage(trailing)) {
-        this.pushNoticeTurn("Request interrupted", ts);
+        this.pushNoticeTurn(INTERRUPTED_NOTICE, ts);
       }
       return;
     }
@@ -1623,7 +1635,7 @@ export class TranscriptParser {
     const text = extractText(content);
     if (!text) return;
     if (isInterruptMessage(text)) {
-      this.pushNoticeTurn("Request interrupted", ts);
+      this.pushNoticeTurn(INTERRUPTED_NOTICE, ts);
       return;
     }
     this.contextEstimates.prompt += estimateContentTokens(content);

@@ -7,7 +7,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, TextView } from "gpui-base";
 import { checking, layout, props, run, settings, setShared, shared, theme } from "herdr";
 import * as host from "./host.js";
-import { Lookup } from "./page.js";
+import { Lookup, forwardOf } from "./page.js";
 import { age, sessionDocument } from "./document.js";
 import { openPlan, rowKey, visibleSessions, waitingCountToPublish } from "./sessions.js";
 import { lanOf } from "./site.js";
@@ -145,6 +145,22 @@ const PAGE_ERRORS = {
   "timed-out": "The page was not found in time.",
 };
 
+const REMOTE_PAGE_ERRORS = {
+  "no-route": (m) => `Waits on ${m}: no public page is configured and no forward is set.`,
+  "forward-invalid": (m) => `The forward for ${m} is not a loopback http:// origin with a port.`,
+  "forward-stopped": (m) => `The forward for ${m} does not answer.`,
+  "forward-other": (m) => `The forward for ${m} reaches another server.`,
+  "public-invalid": (m) => `The public origin in ${m}'s servr config is not valid.`,
+  "public-refused": (m) => `The servr config on ${m} is a link, not a file, too large or not readable, so it is refused.`,
+  "not-running": (m) => `The Walkr server is not running on ${m}.`,
+  "other-server": (m) => `The Walkr server on ${m} does not serve this session's folder, or gave no page.`,
+};
+
+function pageErrorText(code, machine) {
+  if (machine !== null && Object.hasOwn(REMOTE_PAGE_ERRORS, code)) return REMOTE_PAGE_ERRORS[code](machine);
+  return PAGE_ERRORS[code] ?? PAGE_ERRORS.lost;
+}
+
 export default class Walkr extends View {
   init(_props, cx) {
     // "loading", "ok", "failed" (never read), "absent" (no sessions folder),
@@ -162,7 +178,7 @@ export default class Walkr extends View {
     this.inFlight = new Map();
     this.lists = new Queue((cx, current) => this.readList(cx, current));
     this.status = new Queue((cx, current) => this.readSite(cx, current));
-    // The waiting session whose page is being found, { id, lookup }, and a line under one row.
+    // The waiting session whose page is being found, { id, machine, lookup }, and a line under one row.
     this.opening = null;
     this.note = null;
     // The saved session shown: { id, title, markdown } or { id, error }.
@@ -299,13 +315,7 @@ export default class Walkr extends View {
   pick(row, waiting, cx) {
     this.refresh(cx);
     const machine = row.machine ?? null;
-    if (waiting && machine !== null) {
-      // The page of that session is on the loopback address of the other machine.
-      this.note = { id: row.id, machine, text: `Waits on ${machine}: open its page there (servr walkr-url).` };
-      cx.notify();
-      return;
-    }
-    if (waiting) return this.openPage(row.id, cx, row.feedback === true);
+    if (waiting) return this.openPage(row.id, cx, row.feedback === true, machine);
     this.note = null;
     this.shown = { id: row.id, machine, title: row.title };
     this.wanted = { id: row.id, machine };
@@ -349,18 +359,22 @@ export default class Walkr extends View {
 
   /** The page holds a secret: it goes to the system browser and nowhere else.
    *  One lookup has one deadline; at it, the lookup is cancelled. `feedback`:
-   *  a Feedback session, whose lookup proves the Feedback folder. */
-  openPage(id, cx, feedback = false) {
+   *  a Feedback session, whose lookup proves the Feedback folder. `machine`:
+   *  null for this computer, else another machine (public origin or proven forward). */
+  openPage(id, cx, feedback = false, machine = null) {
     if (this.opening) return;
     const lookup = new Lookup(PAGE_DEADLINE);
-    this.opening = { id, lookup };
+    this.opening = { id, machine, lookup };
     this.note = null;
     cx.notify();
     const expire = cx.timer.after(PAGE_DEADLINE, (cx) => this.endPage(lookup, { error: "timed-out" }, cx));
+    const forward = machine === null ? null : forwardOf(props(), machine);
     cx.spawn(async (cx) => {
       let found;
       try {
-        found = await host.page(id, lookup, feedback);
+        found = machine === null
+          ? await host.page(id, lookup, feedback)
+          : await host.remotePage(id, lookup, { machine, feedback, forward });
       } catch {
         found = { error: "lost" };
       }
@@ -373,7 +387,7 @@ export default class Walkr extends View {
    *  sends the token: the lookup is cancelled first. */
   endPage(lookup, found, cx) {
     if (this.opening?.lookup !== lookup) return;
-    const { id } = this.opening;
+    const { id, machine } = this.opening;
     const url = found.url && lookup.live() ? found.url : null;
     lookup.cancel();
     this.opening = null;
@@ -381,12 +395,12 @@ export default class Walkr extends View {
       try {
         cx.open_url(url);
         this.soonUntil = Date.now() + SOON_FOR;
-        this.note = { id, text: "Opened in the browser." };
+        this.note = { id, machine, text: "Opened in the browser." };
       } catch {
-        this.note = { id, text: "The browser could not be opened." };
+        this.note = { id, machine, text: "The browser could not be opened." };
       }
     } else {
-      this.note = { id, text: PAGE_ERRORS[found.url ? "timed-out" : found.error] ?? PAGE_ERRORS.lost };
+      this.note = { id, machine, text: pageErrorText(found.url ? "timed-out" : found.error, machine) };
     }
     cx.notify();
   }
@@ -547,8 +561,7 @@ export default class Walkr extends View {
     const { row, waiting } = item;
     const note = this.note?.id === row.id && (this.note.machine ?? null) === (row.machine ?? null) ? this.note.text : null;
     const where = row.machine ? `${row.repo ?? "No repository"} · ${row.machine}` : row.repo ?? "No repository";
-    // Only a waiting row of this computer opens a page.
-    const finding = waiting && (row.machine ?? null) === null && this.opening?.id === row.id;
+    const finding = waiting && (row.machine ?? null) === (this.opening?.machine ?? null) && this.opening?.id === row.id;
     const sub = finding ? "Finding the page…" : note ?? `${where} · ${age(waiting ? row.created : row.updated ?? row.created, now)}`;
     if (hairline) {
       return v_flex().id(`walkr-row-${rowKey(row.machine, row.id)}`).h(HAIRLINE_ROW).flex_none().w_full().px(S.padX).justify_center().gap(1)

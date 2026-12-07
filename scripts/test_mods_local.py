@@ -371,7 +371,6 @@ class ModsLocal(unittest.TestCase):
         data = json.loads(settings.read_text(encoding="utf-8"))
         for key in ("model", "env", "permissions"):
             self.assertEqual(data[key], other[key])
-        self.assertEqual(data["hooks"]["PreToolUse"], other["hooks"]["PreToolUse"])
         # The text of the + menu (chat-pane startup.js claudeHookSettings): the same text runs once.
         hook = str(self.home / "mods/chat-pane/claude-session.py")
         command = "python3 -I '" + hook.replace("'", "'\\''") + "'"
@@ -379,6 +378,11 @@ class ModsLocal(unittest.TestCase):
             commands = [h["command"] for group in data["hooks"][event] for h in group["hooks"]]
             self.assertEqual(commands.count(command), 1, event)
         self.assertIn(other["hooks"]["SessionStart"][0], data["hooks"]["SessionStart"])
+        pre_matches = [g for g in data["hooks"]["PreToolUse"]
+                       if g.get("matcher") == "AskUserQuestion"
+                       and any(h.get("command") == command for h in g.get("hooks", []))]
+        self.assertEqual(len(pre_matches), 1)
+        self.assertIn(other["hooks"]["PreToolUse"][0], data["hooks"]["PreToolUse"])
         written = settings.read_bytes()
         self.ok("claude-hook", "--config", str(self.config), "--apply")
         self.assertEqual(settings.read_bytes(), written)
@@ -387,6 +391,39 @@ class ModsLocal(unittest.TestCase):
         self.ok("rollback")
         self.assertEqual(settings.read_bytes(), first)
         self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+
+    def test_claude_hook_adds_only_ask_user_question_and_keeps_foreign_pretooluse(self):
+        self.ok("install")
+        settings = self.config / "settings.json"
+        hook = str(self.home / "mods/chat-pane/claude-session.py")
+        command = "python3 -I '" + hook.replace("'", "'\\''") + "'"
+        foreign = {"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash",
+                   "hooks": [{"type": "command", "command": "echo guard", "timeout": 10}]}
+        existing = {
+            "model": "x",
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": command}]},
+                                 {"matcher": "*", "hooks": [{"type": "command", "command": "other"}]}],
+                "SessionEnd": [{"hooks": [{"type": "command", "command": command}]}],
+                "PreToolUse": [foreign],
+            },
+        }
+        self.write(settings, json.dumps(existing, indent=2) + "\n")
+        before = settings.read_bytes()
+        self.ok("claude-hook", "--config", str(self.config), "--apply")
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        self.assertEqual(data["hooks"]["SessionStart"], existing["hooks"]["SessionStart"])
+        self.assertEqual(data["hooks"]["SessionEnd"], existing["hooks"]["SessionEnd"])
+        pre = data["hooks"]["PreToolUse"]
+        ours = [g for g in pre if g.get("matcher") == "AskUserQuestion"
+                and any(h.get("command") == command for h in g.get("hooks", []))]
+        self.assertEqual(len(ours), 1)
+        self.assertIn(foreign, pre)
+        written = settings.read_bytes()
+        self.ok("claude-hook", "--config", str(self.config), "--apply")
+        self.assertEqual(settings.read_bytes(), written)
+        self.ok("rollback")
+        self.assertEqual(settings.read_bytes(), before)
 
     def test_rollback_in_a_copy_of_the_home_leaves_the_settings_of_the_first_home(self):
         self.ok("install")

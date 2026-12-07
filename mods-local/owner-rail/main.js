@@ -1321,7 +1321,6 @@ export default class OwnerRail extends View {
       },
       onCheck: (componentId, checked, generation, cx) => base.onCheck(componentId, checked, generation, wrapCx(cx)),
       onPick: (componentId, value, generation, cx) => base.onPick(componentId, value, generation, wrapCx(cx)),
-      onRate: (componentId, point, generation, cx) => base.onRate(componentId, point, generation, wrapCx(cx)),
       onTab: (componentId, key, index, generation, cx) => base.onTab(componentId, key, index, wrapCx(cx)),
     };
     return {

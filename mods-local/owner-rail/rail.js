@@ -5,7 +5,7 @@
 // tracks per-surface pending sends with owner-initiated Reconnect, guards view dispatch against
 // hidden/stale/pending surfaces, and drives layout.resize bounded by both MAX_OPEN_PX and the
 // window viewport height. No import from "herdr" or "gpui-kit", so `node --test` tests it directly.
-import { Surfaces, clipLine, press, selectTab, writeInput } from "../_lib/a2ui/surfaces.js";
+import { STREAM_LIMITS, Surfaces, clipLine, press, selectTab, writeInput } from "../_lib/a2ui/surfaces.js";
 import { Controls } from "../_lib/a2ui/controls.js";
 import { CLOSE_DEADLINE, checkAddress } from "../_lib/a2ui/transport.js";
 
@@ -588,7 +588,7 @@ export class Rail {
     this.onEditorEvent = typeof onEditorEvent === "function" ? onEditorEvent : null;
     this.run = run;
     this.readContext = typeof readContext === "function" ? readContext : () => null;
-    this.surfaces = new Surfaces();
+    this.surfaces = new Surfaces(STREAM_LIMITS, { keepUnsent: true });
     this.controls = new Controls(this.surfaces, makeEditor);
 
     this.link = null;
@@ -1312,7 +1312,7 @@ export class Rail {
     return state;
   }
 
-  /** Local-only input change (ChoicePicker, CheckBox, star rating): never sends. */
+  /** Local-only input change (ChoicePicker, CheckBox): never sends. */
   choose(surface, componentId, value, generation, cx) {
     if (!this.isShownSurface(surface.id, surface.token)) return false;
     const live = this.surfaces.current(surface.id, surface.token, generation);
@@ -1430,7 +1430,6 @@ export class Rail {
       }),
       onCheck: (componentId, checked, generation, cx) => this.choose(surface, componentId, checked, generation, cx),
       onPick: (componentId, value, generation, cx) => this.choose(surface, componentId, [value], generation, cx),
-      onRate: (componentId, point, generation, cx) => this.choose(surface, componentId, point, generation, cx),
       onTab: (componentId, key, index, generation, cx) => this.tab(surface, componentId, key, index, generation, cx),
       onFocusInput: (controlKey, generation) => this.focusInput(surface, controlKey, generation),
     };

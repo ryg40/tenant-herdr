@@ -111,6 +111,24 @@ test("a blocked sub-agent without a pane puts its parent in Needs you; one with 
   assert.equal(s3.counts.idle, 1);
 });
 
+test("a blocked live child with notify false leaves an idle parent out of Needs you", () => {
+  const parent = agent("idle");
+  const driven = [{ address: "t903", parent: parent.address, state: "live", status: "blocked", notify: false }];
+  const s = sections(rowsOf({ agents: [parent], terminals: driven }));
+  assert.deepEqual(s.needs, []);
+  assert.equal(s.badge, 0);
+  assert.equal(s.counts.idle, 1);
+  // Without notify (or with notify: true), a blocked live child still puts its parent in Needs you.
+  const normal = [{ address: "t904", parent: parent.address, state: "live", status: "blocked" }];
+  const s2 = sections(rowsOf({ agents: [parent], terminals: normal }));
+  assert.deepEqual(s2.needs.map((r) => r.address), [parent.address]);
+  assert.equal(s2.badge, 1);
+  const explicit = [{ address: "t905", parent: parent.address, state: "live", status: "blocked", notify: true }];
+  const s3 = sections(rowsOf({ agents: [parent], terminals: explicit }));
+  assert.deepEqual(s3.needs.map((r) => r.address), [parent.address]);
+  assert.equal(s3.badge, 1);
+});
+
 test("an agent with an error stays the one Needs-you row while its sub-agent without a pane works", () => {
   const parent = agent("error");
   const terminals = [{ address: "t960", parent: parent.address, state: "live", status: "working" }];

@@ -251,13 +251,20 @@ function verifyQuestionBody({
   }
 
   const isMulti = Boolean(q.multiSelect);
-  const selectedSet = mode === "pi_single_multi_submit" && Array.isArray(selectedIndices)
+  // "toggled": a multi-select question between two keys of an answer. The boxes of `selectedIndices`
+  // are checked and no other; the cursor is on one authored option row (a digit names its row).
+  const toggled = mode === "toggled";
+  if (toggled && (!isMulti || !Array.isArray(selectedIndices))) {
+    return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+  }
+  const selectedSet = (mode === "pi_single_multi_submit" || toggled) && Array.isArray(selectedIndices)
     ? new Set(selectedIndices)
     : null;
   let cursor = firstOptIdx;
   let sawCheckedBox = false;
   let sawAnsweredMark = false;
   let sawMovedCursor = false;
+  let optionPointers = 0;
 
   // Walk authored options 1..N in exact order.
   for (let oi = 0; oi < n; oi += 1) {
@@ -286,6 +293,11 @@ function verifyQuestionBody({
         if (wantChecked ? box !== "✔" : box !== " ") {
           return fail("screen_checkbox_mismatch", SCREEN_UNRECOGNIZED_LINE);
         }
+      } else if (toggled) {
+        if (selectedSet.has(oi) ? box === " " : box !== " ") {
+          return fail("screen_checkbox_mismatch", SCREEN_UNRECOGNIZED_LINE);
+        }
+        if (hasPointer) optionPointers += 1;
       } else {
         if (box !== " ") sawCheckedBox = true;
         if (oi === 0 ? !hasPointer : hasPointer) sawMovedCursor = true;
@@ -365,13 +377,17 @@ function verifyQuestionBody({
   }
   cursor += 1;
 
-  // Multi-select questions also render a commit row: "Submit" (1Q) or "Next" (2+Q).
+  // Multi-select questions also render a commit row: "Submit" (1Q) or "Next" (2+Q). Claude Code
+  // 2.1.337 shows "Submit" on the last question of 2+Q too (`last ? "Submit" : "Next"`).
   if (isMulti) {
     while (cursor < slice.length && slice[cursor].trim() === "") cursor += 1;
     if (cursor >= slice.length) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
     const cm = COMMIT_ROW_RE.exec(slice[cursor]);
-    const wantCommit = questions.length === 1 ? "Submit" : "Next";
-    if (!cm || cm[3] !== wantCommit) {
+    const wantCommit = questions.length === 1 ? ["Submit"] : ["Next"];
+    if (harness === "claude" && questions.length > 1 && questionIndex === questions.length - 1) {
+      wantCommit.push("Submit");
+    }
+    if (!cm || !wantCommit.includes(cm[3])) {
       return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
     }
     const hasPointer = Boolean(cm[2]);
@@ -392,6 +408,8 @@ function verifyQuestionBody({
   if (sawCheckedBox) return fail("screen_checked_box", SCREEN_CHECKED_BOX_LINE);
   if (sawAnsweredMark) return fail("screen_question_answered", SCREEN_PAST_START_LINE);
   if (sawMovedCursor) return fail("screen_cursor_moved", SCREEN_CURSOR_MOVED_LINE);
+  // The cursor on the Type something row is an open text field: a digit would go into it.
+  if (toggled && optionPointers !== 1) return fail("screen_cursor_moved", SCREEN_CURSOR_MOVED_LINE);
 
   return { ok: true };
 }
@@ -474,6 +492,9 @@ function verifyReviewSummaryLines({ lines, questions, picks, labelOf, claudeGutt
  * - `step = { kind: "question", questionIndex }`: verifies active question `questionIndex`
  *   (all earlier tabs `☒`, current and later tabs `☐`, question text + options + untouched
  *   `Type something`, cursor `❯` on option `1.`, no box checked, no `✔` answer mark).
+ * - `step = { kind: "toggled", questionIndex, checked }`: as "question" for a multi-select question
+ *   between two keys of an answer: exactly the boxes of `checked` (0-based) are checked, and the
+ *   cursor is on one authored option row.
  * - `step = { kind: "review", picks }`: verifies Review tab (`☒` on every tab, `Review your
  *   answers`, exact summary of `picks`, and `❯ 1. Submit answers` focused).
  */
@@ -524,7 +545,7 @@ export function verifyClaudeQuestionScreen({ question, screenText, step = { kind
     });
   }
 
-  if (step?.kind !== "question") {
+  if (step?.kind !== "question" && step?.kind !== "toggled") {
     return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
   }
   const qi = step.questionIndex ?? 0;
@@ -571,21 +592,29 @@ export function verifyClaudeQuestionScreen({ question, screenText, step = { kind
   if (tabIdx < 0) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
 
   // Check body first when tab bar has answered marks so a checked box or active later question gets its exact reason.
-  const tabCheck = verifyTabBar({
-    line: lines[tabIdx],
-    questions: qs,
-    answeredCount: qi,
-    uncheckedMark: "☐",
-    checkedMark: "☒",
-    submitToken: "✔ Submit",
-    labelOf: (item) => normText(item?.header),
-  });
+  // One single-select question (seen on v2.1.337): a header line `☐ <header>` with no Submit tab.
+  const singleHeader = qs.length === 1 && !qs[0]?.multiSelect;
+  const tabCheck = singleHeader
+    ? (normText(qs[0]?.header) && normText(lines[tabIdx]) === `☐ ${normText(qs[0].header)}`
+      ? { ok: true }
+      : fail("screen_tab_mismatch", SCREEN_UNRECOGNIZED_LINE))
+    : verifyTabBar({
+      line: lines[tabIdx],
+      questions: qs,
+      // A checked box marks its own tab too (seen on v2.1.337).
+      answeredCount: step.kind === "toggled" ? qi + 1 : qi,
+      uncheckedMark: "☐",
+      checkedMark: "☒",
+      submitToken: "✔ Submit",
+      labelOf: (item) => normText(item?.header),
+    });
   const bodyCheck = verifyQuestionBody({
     bodyLines: lines.slice(tabIdx + 1, bottomRuleIdx),
     questions: qs,
     questionIndex: qi,
     harness: "claude",
-    mode: "question",
+    mode: step.kind === "toggled" ? "toggled" : "question",
+    selectedIndices: step.kind === "toggled" ? step.checked : null,
   });
   if (!bodyCheck.ok) {
     if (bodyCheck.reason === "screen_checked_box" || bodyCheck.reason === "screen_wrong_question"

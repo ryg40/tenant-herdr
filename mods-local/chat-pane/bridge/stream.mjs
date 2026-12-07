@@ -2,6 +2,7 @@
 // a signal ends the bridge, or the terminal ends.
 import { setTimeout as sleep } from "node:timers/promises";
 import { liveTerminalKind, splitAddress } from "../../_lib/chat-target.js";
+import { acquireRemoteSlot } from "./claim.mjs";
 import { Commands } from "./commands.mjs";
 import { lineId } from "./fit.mjs";
 import { bindCommand, streamHandlers } from "./handlers.mjs";
@@ -9,7 +10,7 @@ import { hcTimeout, runHc, SNAPSHOT_MS } from "./hc.mjs";
 import { stopPrograms } from "./host.mjs";
 import { BridgeError } from "./output.mjs";
 import { SessionReader } from "./session.mjs";
-import { agentName, chatState, followTerminal, liveTerminal } from "./terminals.mjs";
+import { agentName, chatState, followTerminal, liveTerminal, remoteCanSend } from "./terminals.mjs";
 import { Thread } from "./thread.mjs";
 
 // The times of the read loop of chat-pane/main.js, and its most parts of one read.
@@ -28,6 +29,7 @@ const TURN_OVER = new Set(["idle", "done", "error"]);
 class Chat {
   #output;
   #thread;
+  #remote;
   #terminal = null;
   #target = null;
   // What runs in the terminal as the stream saw it last (liveTerminal of terminals.mjs), with the
@@ -36,6 +38,8 @@ class Chat {
   #status = null;
   // When the state changed, or the agent came or went.
   #since = -Infinity;
+  // When the last remote session read ended: a remote stream polls at most once every POLL_IDLE_MS.
+  #lastReadAt = -Infinity;
   // { key, id, target, reader, shown, live, ready, problem }: `shown` when a line named it, `live` after
   // its snapshot, `ready` the count of its session.ready lines (one more after its file starts again).
   #session = null;
@@ -50,14 +54,15 @@ class Chat {
   // binds a session with another ID.
   #waitsForFile = null;
 
-  constructor(output) {
+  constructor(output, { remote = false } = {}) {
     this.#output = output;
     this.#thread = new Thread(output);
+    this.#remote = remote;
   }
 
   /** The stream now, for the commands (handlers.mjs). */
   now() {
-    return { canSend: this.#canSend, session: this.#session, live: this.#live };
+    return { canSend: this.#canSend, session: this.#session, live: this.#live, thread: this.#thread };
   }
 
   /** Takes the terminal as it is now. */
@@ -65,7 +70,11 @@ class Chat {
     this.#terminal = terminal;
     this.#live = liveTerminal(terminal, this.#live);
     this.#target = this.#live.target;
-    if (!this.#output.opened && !this.#agent()) this.#refuseAgent();
+    if (!this.#output.opened) {
+      const kind = this.#agent();
+      if (this.#remote && kind !== "claude") this.#refuseRemote();
+      if (!kind) this.#refuseAgent();
+    }
     this.#bind();
     this.#noteStatus();
   }
@@ -80,11 +89,18 @@ class Chat {
     throw new BridgeError("unsupported_agent", "No agent with a chat runs in this terminal.");
   }
 
+  #refuseRemote() {
+    const agent = agentName(this.#terminal, this.#target);
+    this.#output.hello({ agent, can_send: false, read_only_reason: "other_machine" });
+    throw new BridgeError("other_machine", "This terminal is on another machine. The chat bridge reads only Claude Code terminals of another machine.");
+  }
+
   // The session that the terminal names. A terminal that names none any more keeps its session: /clear
   // and /new clear the record before the next one comes, and an agent that ends clears it too.
   #bind() {
     const target = this.#target;
-    const chat = chatState(target);
+    const allowed = !this.#remote || target.agent === "claude";
+    const chat = allowed ? chatState(target) : "none";
     const known = this.#session;
     let key = "none";
     if (chat === "record") {
@@ -136,7 +152,7 @@ class Chat {
       const more = await this.#readOnce(this.#session, signal, last);
       if (more) continue;
       if (last) return;
-      await this.#pause();
+      await this.#pause(signal);
     }
   }
 
@@ -153,7 +169,22 @@ class Chat {
     this.#resolve?.();
   }
 
-  async #pause() {
+  async #pause(signal) {
+    if (this.#remote) {
+      if (signal.aborted || this.#ended) return;
+      const wait = POLL_IDLE_MS - (performance.now() - this.#lastReadAt);
+      if (wait <= 0) return;
+      let timer;
+      await new Promise((resolve) => {
+        this.#resolve = () => {
+          if (signal.aborted || this.#ended) resolve();
+        };
+        timer = setTimeout(resolve, wait);
+      });
+      clearTimeout(timer);
+      this.#resolve = null;
+      return;
+    }
     if (this.#woken) return;
     const { state } = this.#status;
     const fast = state === "working" || state === "blocked" || performance.now() - this.#since < FAST_MS;
@@ -175,10 +206,13 @@ class Chat {
     const readable = session.target && (session.id !== null || this.#target.kind === "ready" || last);
     if (session.target && !readable) {
       if (!this.#output.opened) this.#hello(session, part);
+      if (this.#remote) this.#lastReadAt = performance.now();
       return false;
     }
+    if (!session.target && this.#remote) this.#lastReadAt = performance.now();
     for (let count = 0; readable && count < POLL_PARTS; count += 1) {
       const res = await session.reader.read(session.target, last);
+      if (this.#remote) this.#lastReadAt = performance.now();
       if (signal.aborted || session !== this.#session || last !== this.#ended) return false;
       part = session.reader.take(res);
       if (!this.#output.opened) this.#hello(session, part);
@@ -205,16 +239,22 @@ class Chat {
     return false;
   }
 
+  #remoteReadOnly() {
+    return this.#remote && !remoteCanSend(this.#terminal, this.#target);
+  }
+
   #hello(session, part) {
+    const remoteReadOnly = this.#remoteReadOnly();
     let reason = null;
-    if (session.id === null) reason = part.found ? "guessed" : "no_record";
+    if (remoteReadOnly) reason = "other_machine";
+    else if (session.id === null) reason = part.found ? "guessed" : "no_record";
     // A record names the session, but its agent writes the file only at the first prompt, and a send
     // needs the file. The first read can also fail.
     else if (!part.found) reason = "no_session_file";
     // A record names the session, so the reader must not have guessed it.
     else if (part.guessed) reason = "guessed";
-    this.#canSend = reason === null && !this.#ended;
-    this.#waitsForFile = reason === "no_session_file" ? session.id : null;
+    this.#canSend = !remoteReadOnly && reason === null && !this.#ended;
+    this.#waitsForFile = !remoteReadOnly && reason === "no_session_file" ? session.id : null;
     this.#output.hello({
       agent: agentName(this.#terminal, this.#target),
       can_send: this.#canSend,
@@ -228,6 +268,7 @@ class Chat {
   // first one again later.
   #fileFound(session, part) {
     if (this.#waitsForFile === null || session.id !== this.#waitsForFile || this.#ended) return;
+    if (this.#remoteReadOnly()) return;
     if (!part.found || part.guessed) return;
     this.#waitsForFile = null;
     this.#canSend = true;
@@ -286,26 +327,41 @@ async function follow(address, chat, commands, signal, failed) {
 
 /** Runs to the end of the stream and ends the process. Throws the error that ends the stream. */
 export async function runStream(address, output) {
-  if (splitAddress(address).machine !== null) {
-    output.hello({ read_only_reason: "other_machine" });
-    throw new BridgeError("other_machine", "This terminal is on another machine. The chat bridge reads only its own machine.");
+  const remote = splitAddress(address).machine !== null;
+  let slot = null;
+  if (remote) {
+    const acquired = acquireRemoteSlot();
+    if (!acquired.slot) {
+      output.hello({ can_send: false, read_only_reason: "other_machine" });
+      if (acquired.reason === "busy") {
+        throw new BridgeError("busy", "At most 2 remote chat streams can run at once.");
+      }
+      throw new BridgeError("internal", "The chat bridge cannot open its remote stream slot folder.");
+    }
+    slot = acquired.slot;
   }
-  const stop = new AbortController();
-  const failed = (error) => stop.abort(error);
-  const chat = new Chat(output);
-  const handlers = streamHandlers({ stream: () => chat.now(), hcFn: runHc });
-  const commands = new Commands(output, handlers, { bind: () => bindCommand(chat.now()) });
-  const stopped = new Promise((resolve) => stop.signal.addEventListener("abort", resolve));
-  stop.signal.addEventListener("abort", () => commands.close());
-  for (const name of STOP_SIGNALS) process.once(name, () => stop.abort("signal"));
-  process.stdout.on("error", () => stop.abort("stdout_closed"));
-  commands.read(process.stdin).then(() => stop.abort("stdin_closed"), () => stop.abort("stdin_closed"));
-  follow(address, chat, commands, stop.signal, failed).then(() => stop.abort("terminal_ended"), failed);
-  await stopped;
-  stopPrograms();
-  if (!output.opened) output.hello();
-  commands.finish();
-  const { reason } = stop.signal;
-  if (typeof reason !== "string") throw reason;
-  await output.exit(reason);
+  try {
+    const stop = new AbortController();
+    const failed = (error) => stop.abort(error);
+    const chat = new Chat(output, { remote });
+    const handlers = streamHandlers({ stream: () => chat.now(), hcFn: runHc, remote });
+    const commands = new Commands(output, handlers, { bind: () => bindCommand(chat.now()) });
+    const stopped = new Promise((resolve) => stop.signal.addEventListener("abort", resolve));
+    stop.signal.addEventListener("abort", () => commands.close());
+    for (const name of STOP_SIGNALS) process.once(name, () => stop.abort("signal"));
+    process.stdout.on("error", () => stop.abort("stdout_closed"));
+    commands.read(process.stdin).then(() => stop.abort("stdin_closed"), () => stop.abort("stdin_closed"));
+    follow(address, chat, commands, stop.signal, failed).then(() => stop.abort("terminal_ended"), failed);
+    await stopped;
+    stopPrograms();
+    if (!output.opened) output.hello(remote ? { can_send: false, read_only_reason: "other_machine" } : undefined);
+    commands.finish();
+    const { reason } = stop.signal;
+    if (typeof reason !== "string") throw reason;
+    slot?.release();
+    slot = null;
+    await output.exit(reason);
+  } finally {
+    slot?.release();
+  }
 }

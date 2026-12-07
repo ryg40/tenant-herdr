@@ -1393,7 +1393,6 @@ export function renderQuestionCard(t, m, item, { generation = 0, questionCtx = n
         questionCtx?.onSelectOption?.(item, qi, idx, cx);
       }
     },
-    onRate: () => {},
     onTab: () => {},
   };
 

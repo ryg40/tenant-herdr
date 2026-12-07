@@ -7,15 +7,22 @@ export { appTerminal, chatTarget, foregroundIdentity };
 
 /**
  * What runs in a terminal (in the app's shape), apart from the session that the stream reads:
- * { target, identity, agent, generation }. `target` is its chat target, `identity` the process in
+ * { target, identity, agent, role, generation }. `target` is its chat target, `identity` the process in
  * front (foregroundIdentity), `agent` the agent kind that this process shows itself
- * (foregroundAgentKind of _lib/chat-target.js, not the report), and `generation` counts each change
- * of `identity` since the first one: `before` is the value of the terminal before this change.
+ * (foregroundAgentKind of _lib/chat-target.js, not the report), `role` its `skill.role` label or null,
+ * and `generation` counts each change of `identity` since the first one: `before` is the value of the
+ * terminal before this change.
  */
 export function liveTerminal(terminal, before = null) {
   const identity = foregroundIdentity(terminal);
   const generation = (before?.generation ?? 0) + (before && before.identity === identity ? 0 : 1);
-  return { target: chatTarget(terminal), identity, agent: foregroundAgentKind(terminal), generation };
+  return {
+    target: chatTarget(terminal),
+    identity,
+    agent: foregroundAgentKind(terminal),
+    role: roleOf(terminal),
+    generation,
+  };
 }
 
 /**
@@ -33,20 +40,37 @@ export function agentName(terminal, target) {
   return APP_OF[target.agent] ?? terminal.report?.app ?? null;
 }
 
-/** One terminal of the list document, from a terminal in the app's shape. */
+/** The `skill.role` label of a terminal, or null. */
+export function roleOf(terminal) {
+  const labels = terminal?.labels && typeof terminal.labels === "object" ? terminal.labels : null;
+  const role = labels?.["skill.role"];
+  return typeof role === "string" && role.trim() ? role.trim() : null;
+}
+
+/** True when a terminal on another machine is eligible to send: Claude Code with `skill.role` "coordinator". */
+export function remoteCanSend(terminal, target = chatTarget(terminal)) {
+  return target?.agent === "claude" && roleOf(terminal) === "coordinator";
+}
+
+/** One terminal of the list document, from a terminal in the app's shape. The mode `list` fills in
+ *  `space` (spaceName() of spaces.mjs) when the names of the spaces have come. */
 export function listEntry(terminal) {
   const target = chatTarget(terminal);
   const chat = chatState(target);
   const { machine } = splitAddress(terminal.address);
+  const role = roleOf(terminal);
   return {
     address: terminal.address,
     name: terminal.name || null,
     machine,
+    space: null,
+    role,
     agent: agentName(terminal, target),
     state: terminal.status,
+    kind: terminal.status === "blocked" ? terminal.report?.kind ?? null : null,
     chat,
-    // The bridge sends only on this machine, and only to a session that its terminal names.
-    can_send: chat === "record" && machine === null,
+    // Local record terminals, and remote Claude Code coordinators with a record.
+    can_send: chat === "record" && (machine === null || remoteCanSend(terminal, target)),
     title: terminal.title || null,
     cwd: terminal.cwd || null,
   };
@@ -63,6 +87,7 @@ function applyEvent(terminal, type, data) {
     case "lost": return { ...terminal, pid: null, foreground: null };
     case "status": return { ...terminal, status: data.status, records: data.records };
     case "turn": return { ...terminal, turn: data.turn };
+    case "labels": return { ...terminal, labels: data.labels };
     case "foreground": return { ...terminal, foreground: data };
     default: return terminal;
   }

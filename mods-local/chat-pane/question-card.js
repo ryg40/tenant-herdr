@@ -321,7 +321,7 @@ export function preparePickedQuestionSend({
  * Picked-theme display classification built on the unchanged `_lib/question-keys.js` guard and
  * the header pill's `liveDisplayPendingQuestions` selector:
  * - Never promotes a card to `live_interactive` when `_lib/question-keys.js` cannot prove it.
- * - Keeps live cards behind non-closing notices visible as `live_terminal` ("Answer in the terminal").
+ * - Keeps other pending cards in the active open turn visible as `live_terminal` ("Answer in the terminal").
  * - After a successful picked send whose wait window ended (`sentLocked && !waiting`), shows
  *   `live_terminal` ("Answer in the terminal" only, never a second Send).
  */

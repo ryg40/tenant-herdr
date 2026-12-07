@@ -10,11 +10,11 @@
 // The page address holds a secret. It is returned to the caller and goes to
 // nothing else: no log, no file, no `shared`, no `localStorage`, no message.
 import { appHome, exec, home, machines, readTextFile } from "herdr";
-import { READER, detailOf, execFault, listOf, pageOf, readMachines, readerReply } from "./sessions.js";
-import { lookupPage } from "./page.js";
+import { READER, detailOf, execFault, listOf, pageOf, probeOf, readMachines, readerReply, routeOf } from "./sessions.js";
+import { lookupPage, lookupRemotePage } from "./page.js";
 import { missingProgram, siteOf } from "./site.js";
 
-/** The reader ends itself after 10 s (list, detail, page). */
+/** The reader ends itself after 10 s (list, detail, page, route, probe). */
 const READ_TIMEOUT = 15_000;
 const PAGE_TIMEOUT = 15_000;
 
@@ -38,7 +38,7 @@ async function readerSource() {
 /**
  * One run of the reader: what `exec` gave, `{ code, stdout }`, or `{ fault }`.
  * `machine`: null for this computer, else the name of a machine of the app; the run goes
- * through herdr-core to the home of that machine. Only `list` and `detail` run there, never `page`.
+ * through herdr-core to the home of that machine. `page` runs there only after a route is chosen.
  */
 async function run(args, timeout, machine = null) {
   try {
@@ -134,8 +134,18 @@ export function detailParse(raw, id) {
   return detailOf(raw.fault ? raw : readerReply(raw), id);
 }
 
-async function readPage(lookup, feedback) {
-  const raw = await run(feedback ? ["page", "feedback"] : ["page"], Math.min(PAGE_TIMEOUT, lookup.left()));
+async function readRoute(lookup, machine) {
+  const raw = await run(["route"], Math.min(PAGE_TIMEOUT, lookup.left()), machine);
+  return routeOf(raw.fault ? raw : readerReply(raw));
+}
+
+async function probeForward(origin, remotePort, lookup) {
+  const raw = await run(["probe", origin, String(remotePort)], Math.min(PAGE_TIMEOUT, lookup.left()));
+  return probeOf(raw.fault ? raw : readerReply(raw));
+}
+
+async function readPage(lookup, feedback, machine = null) {
+  const raw = await run(feedback ? ["page", "feedback"] : ["page"], Math.min(PAGE_TIMEOUT, lookup.left()), machine);
   return pageOf(raw.fault ? raw : readerReply(raw));
 }
 
@@ -143,4 +153,18 @@ async function readPage(lookup, feedback) {
  *  session, whose lookup proves the Feedback folder of this home (`page feedback`). */
 export function page(id, lookup, feedback = false) {
   return lookupPage({ readPage: (current) => readPage(current, feedback) }, id, lookup);
+}
+
+/** The page of waiting session `id` on `machine` within `lookup`; see `lookupRemotePage`. */
+export function remotePage(id, lookup, { machine, feedback = false, forward }) {
+  return lookupRemotePage(
+    {
+      readRoute: (current) => readRoute(current, machine),
+      probeForward: (origin, remotePort, current) => probeForward(origin, remotePort, current),
+      readPage: (current) => readPage(current, feedback, machine),
+    },
+    id,
+    lookup,
+    { forward },
+  );
 }

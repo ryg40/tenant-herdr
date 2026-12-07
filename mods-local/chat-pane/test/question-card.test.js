@@ -1,8 +1,10 @@
 // node --test mods-local/chat-pane/test/question-card.test.js
 import test from "node:test";
 import assert from "node:assert/strict";
-import { TranscriptParser } from "../../_lib/transcript.js";
-import { deliverQuestionAnswers } from "../../_lib/question-keys.js";
+import { TranscriptParser, newestUnansweredToolCall, parseTranscript } from "../../_lib/transcript.js";
+import { classifyQuestionCard, deliverQuestionAnswers } from "../../_lib/question-keys.js";
+import { foldedEntries } from "../folded-history.js";
+import { pendingQuestionsInActiveTurn } from "../thread-format.js";
 import {
   classifyPickedQuestionCard,
   classifyQuestionKey,
@@ -466,4 +468,129 @@ test("after one successful picked send, a second Send for the same question send
   });
   assert.equal(nextSend.sent, true);
   assert.equal(keyCalls.length, 2);
+});
+
+test("bridge and desktop pending-question rules agree on continued notice turns, interrupts, and trailing empty notices", () => {
+  const questionLine = (msgId, callId) => JSON.stringify({
+    type: "assistant",
+    sessionId: SID_A,
+    timestamp: "2026-12-06T15:49:00.000Z",
+    message: {
+      id: msgId,
+      role: "assistant",
+      stop_reason: "tool_use",
+      content: [{
+        type: "tool_use",
+        id: callId,
+        name: "AskUserQuestion",
+        input: {
+          questions: [{
+            question: "Which target?",
+            header: "Target",
+            multiSelect: false,
+            options: [{ label: "Local" }, { label: "Remote" }],
+          }],
+        },
+      }],
+    },
+  });
+  const donePrior = [
+    JSON.stringify({ type: "user", sessionId: SID_A, timestamp: "2026-12-06T15:48:00.000Z", message: { role: "user", content: "Run check" } }),
+    JSON.stringify({ type: "assistant", sessionId: SID_A, timestamp: "2026-12-06T15:48:10.000Z", message: { id: "m0", role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] } }),
+  ];
+
+  // Continued <task-notification> and compaction turns: bridge rule, desktop rule, and picked folded entries all expose the question.
+  const continuedCases = [
+    [
+      "bg",
+      JSON.stringify({ type: "user", sessionId: SID_A, timestamp: "2026-12-06T15:48:50.000Z", message: { role: "user", content: "<task-notification><status>completed</status></task-notification>" } }),
+      "tu_bg_shared",
+    ],
+    [
+      "compact",
+      JSON.stringify({ type: "user", sessionId: SID_A, isCompactSummary: true, timestamp: "2026-12-06T15:48:50.000Z", message: { role: "user", content: "Summary." } }),
+      "tu_cmp_shared",
+    ],
+  ];
+  for (const [label, noticeLine, callId] of continuedCases) {
+    const { turns } = parseTranscript([...donePrior, noticeLine, questionLine(`m-${label}`, callId)]);
+    const bridgeCall = newestUnansweredToolCall(turns);
+    const desktopList = pendingQuestionsInActiveTurn(turns);
+    assert.equal(bridgeCall?.id, callId, label);
+    assert.equal(desktopList.length, 1, label);
+    assert.equal(desktopList[0].item, bridgeCall, label);
+
+    const entries = foldedEntries(turns);
+    const turnEntry = entries.find((e) => e.kind === "turn" && e.turn === turns.at(-1));
+    assert.ok(turnEntry, `${label}: picked foldedEntries keeps the continued notice turn`);
+    assert.ok(turnEntry.boxItems.some((b) => b.kind === "question" && b.item === bridgeCall), `${label}: question card is in boxItems`);
+  }
+
+  // Empty notice turns keep their existing foldedEntries behavior (bg dropped, compaction stays notice-only).
+  const emptyBgEntries = foldedEntries(parseTranscript([
+    ...donePrior,
+    JSON.stringify({ type: "user", sessionId: SID_A, timestamp: "2026-12-06T15:48:50.000Z", message: { role: "user", content: "<task-notification><status>completed</status></task-notification>" } }),
+  ]).turns);
+  assert.equal(emptyBgEntries.some((e) => e.turn?.notice), false);
+  const emptyCmpTurns = parseTranscript([
+    ...donePrior,
+    JSON.stringify({ type: "user", sessionId: SID_A, isCompactSummary: true, timestamp: "2026-12-06T15:48:50.000Z", message: { role: "user", content: "Summary." } }),
+  ]).turns;
+  const emptyCmpEntries = foldedEntries(emptyCmpTurns);
+  assert.equal(emptyCmpEntries.some((e) => e.kind === "turn" && e.turn === emptyCmpTurns.at(-1)), false);
+  assert.equal(emptyCmpEntries.some((e) => e.kind === "notice" && e.turn === emptyCmpTurns.at(-1)), true);
+
+  // After [Request interrupted by user] (with or without a following tool call), both rules find none.
+  const interruptedCases = [
+    [
+      ...donePrior,
+      JSON.stringify({ type: "user", sessionId: SID_A, timestamp: "2026-12-06T15:48:50.000Z", message: { role: "user", content: "<task-notification><status>completed</status></task-notification>" } }),
+      questionLine("m-int-1", "tu_int_1"),
+      JSON.stringify({ type: "user", sessionId: SID_A, timestamp: "2026-12-06T15:49:10.000Z", message: { role: "user", content: "[Request interrupted by user]" } }),
+    ],
+    [
+      ...donePrior,
+      JSON.stringify({ type: "user", sessionId: SID_A, timestamp: "2026-12-06T15:49:10.000Z", message: { role: "user", content: "[Request interrupted by user]" } }),
+      questionLine("m-int-2", "tu_int_2"),
+    ],
+  ];
+  for (const lines of interruptedCases) {
+    const { turns } = parseTranscript(lines);
+    assert.equal(newestUnansweredToolCall(turns), null);
+    assert.deepEqual(pendingQuestionsInActiveTurn(turns), []);
+  }
+
+  // Trailing empty notices after an earlier pending question never walk back to it.
+  const target = makeTarget();
+  const earlierQuestion = [
+    JSON.stringify({ type: "user", sessionId: SID_A, timestamp: "2026-12-06T15:48:00.000Z", message: { role: "user", content: "Ask me" } }),
+    questionLine("m-old", "tu_old_1"),
+  ];
+  for (const trailing of [
+    JSON.stringify({ type: "user", sessionId: SID_A, timestamp: "2026-12-06T15:48:50.000Z", message: { role: "user", content: "<task-notification><status>completed</status></task-notification>" } }),
+    JSON.stringify({ type: "chat_pane_skipped", reason: "long_entry" }),
+  ]) {
+    const { turns } = parseTranscript([...earlierQuestion, trailing]);
+    const oldItem = turns[0].items[0];
+    assert.equal(newestUnansweredToolCall(turns), null);
+    assert.deepEqual(pendingQuestionsInActiveTurn(turns), []);
+    assert.equal(classifyQuestionCard({
+      item: oldItem,
+      target,
+      boundAddress: target.address,
+      expectedInstanceKey: target.instanceKey,
+      turns,
+      sessionVerified: true,
+      keysSupported: true,
+    }), "stale");
+    assert.equal(classifyPickedQuestionCard({
+      item: oldItem,
+      target,
+      boundAddress: target.address,
+      expectedInstanceKey: target.instanceKey,
+      turns,
+      sessionVerified: true,
+      keysSupported: true,
+    }), "stale");
+  }
 });

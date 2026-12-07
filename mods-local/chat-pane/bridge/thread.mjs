@@ -8,6 +8,9 @@ export const SNAPSHOT_TURNS = 30;
 // The notice turn that the parser starts where the owner stopped the turn before it.
 const INTERRUPTED = "Request interrupted";
 
+// The key, next to the line types of an item, of the time when its question.answered line went out.
+const ANSWERED_AT = "answered_at";
+
 function userOf(turn) {
   if (turn.rawUser === null) return null;
   return {
@@ -56,12 +59,15 @@ const same = (a, b) => a !== undefined
 
 export class Thread {
   #output;
+  #now;
   #first = null;
   // Turn ID -> { ended, items: Map(item ID -> Map(line type -> the fields that were written)) }.
   #turns = new Map();
 
-  constructor(output) {
+  /** `now()`: the clock (ms) of the time when the thread writes a question.answered line. */
+  constructor(output, { now = () => performance.now() } = {}) {
     this.#output = output;
+    this.#now = now;
   }
 
   /** Forgets what was written: from here on the thread is the last turns of `turns`. */
@@ -70,6 +76,28 @@ export class Thread {
     this.#first = sent[0]?.id ?? null;
     this.#turns.clear();
     return { turns_total: turns.length, turns_sent: sent.length, first_turn: this.#first };
+  }
+
+  /**
+   * What the stream shows of the item with the line ID `item` (lineId of its item key) now:
+   * { open, answered, answeredAt, turn }, `open` true after its question.open line, `answered` the
+   * fields of its question.answered line or null, `answeredAt` the time of now() when the thread
+   * wrote that line (or null), `turn` the ID of its turn. Null when no line named that item since
+   * start().
+   */
+  question(item) {
+    for (const [turn, seen] of this.#turns) {
+      for (const [key, written] of seen.items) {
+        if (lineId(key) !== item) continue;
+        return {
+          open: written.has("question.open"),
+          answered: written.get("question.answered") ?? null,
+          answeredAt: written.get(ANSWERED_AT) ?? null,
+          turn,
+        };
+      }
+    }
+    return null;
   }
 
   /** Writes what is new. `over(turn)` tells if the last turn is over. */
@@ -100,6 +128,7 @@ export class Thread {
       for (const [type, fields] of linesOf(item)) {
         if (same(written.get(type), fields)) continue;
         written.set(type, fields);
+        if (type === "question.answered") written.set(ANSWERED_AT, this.#now());
         // The agent went on with a turn that was over: it ends again.
         seen.ended = false;
         this.#output.write(type, { turn: turn.id, item: lineId(item.itemKey), ...fields });

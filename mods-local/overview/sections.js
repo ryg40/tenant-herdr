@@ -36,7 +36,8 @@ const kidWord = (s) => (s === "error" ? "blocked" : s === "done" ? "idle" : s);
 /**
  * The status that places an agent: its own, or a more urgent one of its live sub-agents that have
  * no row of their own (no pane, so not in agents()). A sub-agent with a pane has its own row, so it
- * never moves its parent: one blocked terminal is one row in Needs you.
+ * never moves its parent: one blocked terminal is one row in Needs you. A child started with
+ * `--no-notify` (`notify: false`) is driven by its parent and does not move it either.
  */
 export function placeStatus(agent, children, listed) {
   let best = agent.status;
@@ -55,7 +56,7 @@ export function placeStatus(agent, children, listed) {
       continue;
     }
     const kid = next.value;
-    if (listed.has(kid.address) || seen.has(kid.address)) continue;
+    if (listed.has(kid.address) || seen.has(kid.address) || kid.notify === false) continue;
     seen.add(kid.address);
     const word = kidWord(kid.status);
     if ((RANK[word] ?? 0) > rank) {

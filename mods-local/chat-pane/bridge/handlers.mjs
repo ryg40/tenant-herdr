@@ -2,13 +2,23 @@
 // keeps the rules of the chat view (deliverChecked of _lib/deliver.js, sendMessage of _lib/send.js),
 // and a stop passes the same checks of deliverChecked, then the rule of _lib/stop.js.
 // `hello.can_send` only says that the stream is eligible: each command reads the terminal again.
-import { APP_OF } from "../../_lib/chat-target.js";
+import { APP_OF, foregroundAgentKind, splitAddress } from "../../_lib/chat-target.js";
 import { AGENT_CHANGED_LINE, CORE_UPDATE_LINE, HC_UPDATE_LINE, sendMessage, sendReceipt } from "../../_lib/send.js";
 import { NO_RECEIPT_REASON, OTHER_SESSION_REASON, stopRefusal, stopTurn } from "../../_lib/stop.js";
 import {
   FILE_CHANGED_REASON, FILE_UNREAD_REASON, OTHER_PROCESS_REASON, checkTerminalRefusal, checkedTerminal,
 } from "../target.js";
+import { isDeepStrictEqual } from "node:util";
+import {
+  deliverQuestionAnswers, questionFormSupported, questionKeyCondition, questionKeysForSubmission,
+  questionScreensBeforeKeys, readQuestionScreen, verifyQuestionScreenRead,
+} from "../../_lib/question-keys.js";
+import { readTerminal } from "../../_lib/stop.js";
+import { newestUnansweredToolCall } from "../../_lib/transcript.js";
+import { claimFolder as defaultClaimFolder, claimQuestion } from "./claim.mjs";
 import { ENDING_REASON } from "./commands.mjs";
+import { lineId } from "./fit.mjs";
+import { appTerminal, chatTarget, foregroundIdentity, remoteCanSend, roleOf } from "./terminals.mjs";
 
 export { FILE_CHANGED_REASON, FILE_UNREAD_REASON, OTHER_PROCESS_REASON };
 
@@ -20,6 +30,7 @@ export const EMPTY_TEXT_REASON = "empty text";
 export const LONG_TEXT_REASON = "text too long";
 export const NUL_TEXT_REASON = "text with a NUL character";
 export const READ_ONLY_REASON = "the stream is read-only";
+export const OTHER_MACHINE_REASON = "other_machine";
 export const LATE_REASON = "the command came before this session was ready";
 export const NOT_READY_REASON = "the session is not ready";
 export const BLOCKED_REASON = "the agent is blocked";
@@ -27,6 +38,42 @@ export const NO_PROMPT_REASON = "the agent takes no prompt now";
 export const DRAFT_HELD_REASON = "the agent's input holds a draft";
 export const NOT_STARTED_REASON = "the agent did not start working";
 export const CORE_REFUSED_SEND_REASON = "the core refused the send";
+
+// The refusals and the `unconfirmed` reasons of `question.answer` (docs/chat-stream.md).
+export const NO_ITEM_REASON = "no item";
+export const NO_ANSWERS_REASON = "no answers";
+export const CUSTOM_TEXT_REASON = "custom text is not supported";
+export const NO_OPEN_QUESTION_REASON = "the item is not the open question";
+export const ANSWERED_REASON = "the question is already answered";
+export const ANSWER_SENT_REASON = "an answer to this question was already sent";
+export const NO_SUCH_QUESTION_REASON = "no such question";
+export const TWO_ANSWERS_REASON = "a question has two answers";
+export const NOT_AN_OPTION_REASON = "a label is not an option of the question";
+export const ONE_LABEL_REASON = "a single-select question needs exactly one label";
+export const SOME_LABEL_REASON = "a multi-select question needs at least one label";
+export const UNANSWERED_REASON = "a question has no answer";
+export const TERMINAL_FORM_REASON = "this question must be answered in the terminal";
+export const NOT_BLOCKED_REASON = "the agent is not blocked";
+export const OTHER_BLOCK_REASON = "the agent waits for something other than a question";
+export const UNREAD_LINES_REASON = "the session has lines that the stream did not read yet";
+export const SCREEN_REASON = "the terminal does not show the question as expected";
+export const KEY_CHANGED_REASON = "the agent changed before the key went";
+export const HC_KEYS_REASON = "hc cannot check the key conditions";
+export const CORE_KEYS_REASON = "the core cannot check the key conditions";
+export const CORE_REFUSED_KEYS_REASON = "the core refused the keys";
+export const PARTWAY_REASON = "the answer stopped after some keys";
+export const NO_ANSWER_SHOWN_REASON = "the session shows no answer in time";
+export const PI_KEYS_REASON = "the bridge cannot read the key bindings of Pi";
+export const CLAIM_REASON = "the bridge cannot keep a claim for the answer";
+export const SESSION_RESET_REASON = "the session changed before the answer showed";
+// How long an answer waits for its question.answered line.
+export const ANSWER_WAIT_MS = 15_000;
+// The pause between two keys, as the chat view (QUESTION_STEP_DELAY_MS of chat-pane/main.js).
+const KEY_STEP_MS = 65;
+// The reads of the screen before one key: the terminal can draw the last key a moment late.
+const SCREEN_TRIES = 3;
+const SCREEN_RETRY_MS = 100;
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // The refusals of sendMessage (_lib/send.js) that have a reason of their own.
 const CORE_REASONS = new Map([
   [AGENT_CHANGED_LINE, "the agent changed before the text went in"],
@@ -64,11 +111,45 @@ export function bindCommand({ session, live }) {
  *   `reader.onDisk(file, head)` the check of that file on disk. `live` is what runs in the terminal
  *   as the stream saw it last (liveTerminal of terminals.mjs), apart from the session.
  * - hcFn(args): runs `hc`, { code, stdout, stderr }.
+ * - sleep(ms), now(): the wait and the clock (ms) of `question.answer`, the clock of the thread
+ *   (thread.mjs) too; claimFolder: the folder of its claims (claim.mjs).
  */
-export function streamHandlers({ stream, hcFn }) {
+function isRemoteAddress(address) {
+  return splitAddress(address).machine !== null;
+}
+
+function isRemote(stream, bound, remote) {
+  if (remote) return true;
+  const now = stream?.();
+  const address = now?.live?.target?.address ?? now?.session?.target?.address ?? bound?.target?.address ?? null;
+  return isRemoteAddress(address);
+}
+
+// Remote commands are allowed only for a Claude Code terminal whose `skill.role` is "coordinator".
+function remoteDisallowed(stream, bound, remote) {
+  if (!isRemote(stream, bound, remote)) return false;
+  const now = stream?.();
+  const live = now?.live ?? null;
+  const target = bound?.target ?? now?.session?.target ?? live?.target ?? null;
+  const role = live?.role ?? null;
+  const boundRole = bound ? (bound.live?.role ?? null) : role;
+  return target?.agent !== "claude"
+    || live?.target?.agent !== "claude"
+    || role !== "coordinator"
+    || boundRole !== "coordinator";
+}
+
+export function streamHandlers({
+  stream, hcFn, sleep = sleepMs, now = () => performance.now(), answerWaitMs = ANSWER_WAIT_MS,
+  claimFolder = defaultClaimFolder(), remote = false,
+}) {
+  const rejectRemote = (bound) => (remoteDisallowed(stream, bound, remote) ? refused(OTHER_MACHINE_REASON) : null);
   return {
-    "prompt.send": (command, signal, bound) => sendPrompt(command, { signal, stream, hcFn, bound }),
-    "turn.stop": (command, signal, bound) => stopAgent({ signal, stream, hcFn, bound }),
+    "prompt.send": (command, signal, bound) => rejectRemote(bound) ?? sendPrompt(command, { signal, stream, hcFn, bound }),
+    "turn.stop": (command, signal, bound) => rejectRemote(bound) ?? stopAgent({ signal, stream, hcFn, bound }),
+    "question.answer": (command, signal, bound) => rejectRemote(bound) ?? answerQuestion(command, {
+      signal, stream, hcFn, bound, sleep, now, answerWaitMs, claimFolder,
+    }),
   };
 }
 
@@ -84,6 +165,11 @@ function agentInFront({ live, target }) {
 // `otherProcess` is the reason of the command for another process in front.
 function boundRefusal(stream, bound, otherProcess) {
   const { canSend, session, live } = stream();
+  if (bound && isRemoteAddress(bound.target?.address)) {
+    if (bound.target.agent !== "claude" || bound.live?.role !== "coordinator" || live?.role !== "coordinator") {
+      return OTHER_MACHINE_REASON;
+    }
+  }
   if (!canSend) return READ_ONLY_REASON;
   if (!bound || session !== bound.session) return LATE_REASON;
   if (!session.live) return NOT_READY_REASON;
@@ -94,13 +180,38 @@ function boundRefusal(stream, bound, otherProcess) {
   return null;
 }
 
+const FILE_CHECK_REASONS = {
+  unread: FILE_UNREAD_REASON,
+  changed: FILE_CHANGED_REASON,
+  unread_lines: UNREAD_LINES_REASON,
+};
+
+// Checks that the bound session file is still the same file with the same head (and exact read size
+// when `exactSize` is true), on local disk or via one remote verify-only read (`SessionReader.checkFile`).
+async function sessionFileRefusal(bound, head, { exactSize = false } = {}) {
+  const { reader } = bound.session;
+  if (typeof reader.checkFile === "function") {
+    const why = await reader.checkFile(bound.target, bound.file, head, { exactSize });
+    return why ? (FILE_CHECK_REASONS[why] ?? FILE_CHANGED_REASON) : null;
+  }
+  if (!reader.onDisk(bound.file, head)) return FILE_CHANGED_REASON;
+  if (!exactSize) return null;
+  const size = reader.sizeOnDisk(bound.file);
+  if (size === null) return FILE_CHANGED_REASON;
+  return size === reader.offset ? null : UNREAD_LINES_REASON;
+}
+
 // The last check, directly before the text or the key goes: the end of the bridge, the bound
-// session with the newest terminal that the stream saw, and its file on disk with the start that
-// the verify-only read proved (`head`).
-function lastRefusal(signal, stream, bound, head, otherProcess) {
+// session with the newest terminal that the stream saw, and its file on disk (or via remote verify)
+// with the start that the verify-only read proved (`head`).
+async function lastRefusal(signal, stream, bound, head, otherProcess, { exactSize = false } = {}) {
   if (signal.aborted) return ENDING_REASON;
-  return boundRefusal(stream, bound, otherProcess)
-    ?? (bound.session.reader.onDisk(bound.file, head) ? null : FILE_CHANGED_REASON);
+  const why = boundRefusal(stream, bound, otherProcess);
+  if (why) return why;
+  const fileWhy = await sessionFileRefusal(bound, head, { exactSize });
+  if (fileWhy) return fileWhy;
+  if (signal.aborted) return ENDING_REASON;
+  return boundRefusal(stream, bound, otherProcess);
 }
 
 // Runs `act(address, text, plan)` after the checks of a send (deliverChecked): the verify-only read of
@@ -108,8 +219,8 @@ function lastRefusal(signal, stream, bound, head, otherProcess) {
 // one (the same terminal instance, foreground process and session), with the same process in front
 // as the stream showed when the line was read (its PID, name and command line), and that process
 // shows itself as the agent, while the stream still shows the bound session. `seen` gets what the
-// checks saw.
-function checked(bound, { stream, hcFn }, seen, text, otherProcess, act) {
+// checks saw. `plan` (optional) gives the conditions of `act` from the new read (deliverChecked).
+function checked(bound, { stream, hcFn }, seen, text, otherProcess, act, plan = undefined) {
   const { session, target, file, live } = bound;
   return checkedTerminal({
     target,
@@ -120,8 +231,12 @@ function checked(bound, { stream, hcFn }, seen, text, otherProcess, act) {
     requireForegroundAgent: true,
     hcFn,
     verifyFile: (t) => session.reader.verify(t),
-    checkLive: () => boundRefusal(stream, bound, otherProcess),
+    checkLive: () => boundRefusal(stream, bound, otherProcess)
+      ?? (isRemoteAddress(target.address) && seen.fresh && !remoteCanSend(seen.fresh, chatTarget(appTerminal(seen.fresh)))
+        ? OTHER_MACHINE_REASON
+        : null),
     seen,
+    plan,
     act,
   });
 }
@@ -141,8 +256,8 @@ async function sendPrompt({ text }, { signal, stream, hcFn, bound }) {
   const reason = boundRefusal(stream, bound, NO_PROMPT_REASON);
   if (reason) return refused(reason);
   const seen = {};
-  const outcome = await checked(bound, { stream, hcFn }, seen, text, NO_PROMPT_REASON, (address, words, condition) => {
-    const last = lastRefusal(signal, stream, bound, seen.checked.head, NO_PROMPT_REASON);
+  const outcome = await checked(bound, { stream, hcFn }, seen, text, NO_PROMPT_REASON, async (address, words, condition) => {
+    const last = await lastRefusal(signal, stream, bound, seen.checked.head, NO_PROMPT_REASON);
     return last ? refused(last) : sendAnswer({ address, text: words, condition, hcFn });
   });
   if (outcome.sent) return outcome.result;
@@ -200,4 +315,235 @@ async function stopAgent({ signal, stream, hcFn, bound }) {
   }));
   if (outcome.sent) return outcome.result;
   return refused(checkRefusal(seen, bound) ?? stopRefusal(seen.fresh, rule) ?? seen.moved ?? OTHER_PROCESS_REASON);
+}
+
+// The picks of question-keys.js for `answers` of a `question.answer` ({ question_index, selected,
+// custom_text }), checked against the questions of the open item: { picks } or { reason }.
+function picksOf(answers, questions) {
+  const picks = questions.map(() => undefined);
+  for (const answer of answers) {
+    if (!answer || typeof answer !== "object" || Array.isArray(answer)) return { reason: NO_SUCH_QUESTION_REASON };
+    // No custom text path is proven (KEYS.md of the ticket): text would be free keys.
+    if (answer.custom_text !== undefined && answer.custom_text !== null) return { reason: CUSTOM_TEXT_REASON };
+    const index = answer.question_index;
+    if (!Number.isSafeInteger(index) || index < 0 || index >= questions.length) return { reason: NO_SUCH_QUESTION_REASON };
+    if (picks[index] !== undefined) return { reason: TWO_ANSWERS_REASON };
+    const { multiSelect, options } = questions[index];
+    const labels = options.map((option) => option.label);
+    // Two options with one label: a label does not say which one.
+    if (new Set(labels).size !== labels.length) return { reason: TERMINAL_FORM_REASON };
+    const { selected } = answer;
+    if (!Array.isArray(selected)) return { reason: multiSelect ? SOME_LABEL_REASON : ONE_LABEL_REASON };
+    const chosen = [];
+    for (const label of selected) {
+      const at = typeof label === "string" ? labels.indexOf(label) : -1;
+      if (at < 0) return { reason: NOT_AN_OPTION_REASON };
+      if (!chosen.includes(at)) chosen.push(at);
+    }
+    if (multiSelect) {
+      if (chosen.length < 1) return { reason: SOME_LABEL_REASON };
+      picks[index] = chosen.sort((a, b) => a - b);
+    } else {
+      if (selected.length !== 1) return { reason: ONE_LABEL_REASON };
+      picks[index] = chosen[0];
+    }
+  }
+  if (picks.includes(undefined)) return { reason: UNANSWERED_REASON };
+  return { picks };
+}
+
+// The open question of the bound session with the line ID `item`, or a refusal: the newest tool call
+// of the last turn that runs is a question that waits, and the stream showed it as question.open of
+// this session with no question.answered. `turn`: the ID of the turn of that call.
+function openQuestion(item, bound, thread) {
+  const shown = thread?.question(item) ?? null;
+  if (shown?.answered) return { reason: ANSWERED_REASON };
+  const { turns } = bound.session.reader.parser;
+  const call = newestUnansweredToolCall(turns);
+  if (!shown?.open || !call?.question || call.question.state !== "pending" || lineId(call.itemKey) !== item) {
+    return { reason: NO_OPEN_QUESTION_REASON };
+  }
+  const turn = turns.find((each) => each.items.includes(call))?.id ?? null;
+  return { call, turn };
+}
+
+// The reasons of the guard of question-keys.js (guardQuestionKeySend) that have one of their own.
+const GUARD_REASONS = {
+  session_unverified: FILE_CHANGED_REASON, session_changed: FILE_CHANGED_REASON, record_missing: OTHER_SESSION_REASON,
+  not_blocked: NOT_BLOCKED_REASON, not_question_report: OTHER_BLOCK_REASON,
+  unproven_harness: TERMINAL_FORM_REASON, unproven_form: TERMINAL_FORM_REASON,
+};
+
+// The refusal for an answer that `deliverQuestionAnswers` did not send, when it proves that no key
+// went out; else null.
+function keysRefusal(outcome) {
+  if (outcome.stoppedMidSequence || (outcome.sentCount ?? 0) > 0) return null;
+  // No `hc keys` ran: the guard of question-keys.js or the screen check at the start said no.
+  if (outcome.screenCheckFailed) return SCREEN_REASON;
+  if (outcome.keys === undefined) return GUARD_REASONS[outcome.reason] ?? NO_OPEN_QUESTION_REASON;
+  // Refusals of the core before the first key (hc keys --help: no key goes out in each of them).
+  const reasons = {
+    status_mismatch: KEY_CHANGED_REASON, usage: HC_KEYS_REASON, needs_update: CORE_KEYS_REASON,
+    draft_held: DRAFT_HELD_REASON, invalid_params: CORE_REFUSED_KEYS_REASON,
+  };
+  return reasons[outcome.reason] ?? null;
+}
+
+// The receipt of one `hc keys` that went: exit 0 and the JSON object of terminal.keys of the core,
+// { status, turn }: `status` a string or null, `turn` a whole number. Anything else proves nothing.
+function keyReceipt(res) {
+  if (res?.code !== 0) return false;
+  const value = jsonObject(res.stdout);
+  return Boolean(value) && (typeof value.status === "string" || value.status === null)
+    && Number.isSafeInteger(value.turn) && value.turn >= 0;
+}
+
+// Why the terminal of a new read (readTerminal) may not take the next key of the answer, or null:
+// the same process in front as when the command was read, still the agent, the same terminal
+// instance and session, blocked on a question with the same key conditions. Not the core turn: the
+// core counts a turn each time a report leaves `working`, and Claude Code reports `working` for a
+// moment after a key of the question (seen on 2.1.337). The turn of the item in the session file
+// is checked instead (streamRefusal of answerQuestion).
+function terminalRefusal(fresh, { bound, condition }) {
+  if (!fresh || (fresh.state && fresh.state !== "live")) return KEY_CHANGED_REASON;
+  if (isRemoteAddress(bound.target.address) && roleOf(fresh) !== "coordinator") return OTHER_MACHINE_REASON;
+  if (foregroundIdentity(fresh) !== bound.live.identity || foregroundAgentKind(fresh) !== bound.target.agent) {
+    return OTHER_PROCESS_REASON;
+  }
+  const target = chatTarget(appTerminal(fresh));
+  if (target.instanceKey !== bound.target.instanceKey) return OTHER_SESSION_REASON;
+  if (target.status !== "blocked") return NOT_BLOCKED_REASON;
+  if (target.report?.kind !== "question") return OTHER_BLOCK_REASON;
+  return isDeepStrictEqual(questionKeyCondition(target), condition) ? null : KEY_CHANGED_REASON;
+}
+
+async function answerQuestion({ item, answers }, { signal, stream, hcFn, bound, sleep, now, answerWaitMs, claimFolder }) {
+  if (typeof item !== "string" || item === "") return refused(NO_ITEM_REASON);
+  if (!Array.isArray(answers) || answers.length === 0) return refused(NO_ANSWERS_REASON);
+  const reason = boundRefusal(stream, bound, OTHER_PROCESS_REASON);
+  if (reason) return refused(reason);
+  const open = openQuestion(item, bound, stream().thread);
+  if (open.reason) return refused(open.reason);
+  const { call, turn: callTurn } = open;
+  const { picks, reason: wrong } = picksOf(answers, call.question.questions);
+  if (wrong) return refused(wrong);
+  const { session, target, file } = bound;
+  // rpiv lets key bindings of Pi and its own config (notesKey, collapseKey) take a digit before its
+  // option shortcut. Pi loads them at its start from files of its own profile: not readable safely.
+  if (target.agent === "pi") return refused(PI_KEYS_REASON);
+  const form = { harness: target.agent, question: call.question, picks };
+  const keys = questionKeysForSubmission(form);
+  const screens = questionScreensBeforeKeys(form);
+  if (!questionFormSupported(form) || !keys || !screens) return refused(TERMINAL_FORM_REASON);
+  const seen = {};
+  // The reason of the last check that stopped a key: no key went out then.
+  let stoppedBy = null;
+  let claim = null;
+
+  // The checks of the session file and of the stream, directly before the claim and before each key:
+  // bound session still live, file unchanged with exact read size (one remote verify when on another
+  // machine), and the item is still the open question of its turn.
+  const streamRefusal = async () => {
+    const why = await lastRefusal(signal, stream, bound, seen.checked.head, OTHER_PROCESS_REASON, { exactSize: true });
+    if (why) return why;
+    const again = openQuestion(item, bound, stream().thread);
+    if (again.reason) return again.reason;
+    return again.call === call && again.turn === callTurn ? null : NO_OPEN_QUESTION_REASON;
+  };
+
+  const outcome = await checked(bound, { stream, hcFn }, seen, null, OTHER_PROCESS_REASON, async (address, _text, condition) => {
+    const last = await streamRefusal();
+    if (last) return refused(last);
+    // One answer per question for every stream of this user, before the first key.
+    const taken = claimQuestion(
+      { instanceKey: target.instanceKey, session: [target.recordTitle, file.path, file.fileId], item },
+      { folder: claimFolder },
+    );
+    if (taken.reason) return refused(taken.reason === "taken" ? ANSWER_SENT_REASON : CLAIM_REASON);
+    claim = taken.claim;
+    const fresh = chatTarget(appTerminal(seen.fresh));
+    let index = 0;
+    // Before each key: a new read of the terminal, the screen of that step, then the last checks.
+    const beforeKey = async (key) => {
+      if (key !== keys[index]) return SCREEN_REASON;
+      const why = terminalRefusal(await readTerminal(hcFn, address), { bound, condition });
+      if (why) return why;
+      let shown = false;
+      for (let attempt = 0; attempt < SCREEN_TRIES && !shown; attempt += 1) {
+        if (attempt > 0) await sleep(SCREEN_RETRY_MS);
+        const screenRead = await readQuestionScreen({ address, hcFn });
+        shown = verifyQuestionScreenRead({ ...form, screenRead, step: screens[index] }).ok;
+      }
+      if (!shown) return SCREEN_REASON;
+      // Another answer took the claim over (after a long pause of this one): it sends the keys.
+      if (!claim.held()) return ANSWER_SENT_REASON;
+      const last = await streamRefusal();
+      if (last) return last;
+      // The remote verify of streamRefusal waits for one `hc exec`: another answer can take the
+      // claim over in that time.
+      return claim.held() ? null : ANSWER_SENT_REASON;
+    };
+    const result = await deliverQuestionAnswers({
+      boundAddress: address,
+      expectedInstanceKey: target.instanceKey,
+      expectedSession: file,
+      cardItemKey: call.itemKey,
+      cardCallId: call.id ?? null,
+      picks,
+      readFresh: async () => ({ target: fresh, verifiedSession: seen.checked, turns: session.reader.parser.turns }),
+      sleepFn: sleep,
+      stepDelayMs: KEY_STEP_MS,
+      hcFn: async (args) => {
+        if (args[0] !== "keys") return hcFn(args);
+        // The core checks its conditions again as the key goes out.
+        stoppedBy = await beforeKey(args.at(-1));
+        if (stoppedBy) return { code: 10, stdout: "", stderr: "" };
+        index += 1;
+        const res = await hcFn(args);
+        // Exit 0 without the receipt of the core: the key may have gone; the answer stops here.
+        return res?.code === 0 && !keyReceipt(res) ? { code: 1, stdout: "", stderr: "" } : res;
+      },
+    });
+    return { delivered: result, condition };
+  }, (target) => questionKeyCondition(target));
+  if (!outcome.sent) {
+    const status = seen.fresh?.status;
+    let blocked = OTHER_PROCESS_REASON;
+    if (status?.state !== "blocked") blocked = NOT_BLOCKED_REASON;
+    else if (status.kind !== "question") blocked = OTHER_BLOCK_REASON;
+    return refused(checkRefusal(seen, bound) ?? seen.moved ?? (seen.fresh ? blocked : OTHER_PROCESS_REASON));
+  }
+  const { result } = outcome;
+  if (!result.delivered) return result;
+  const delivered = result.delivered;
+  if (!delivered.sent) {
+    const why = stoppedBy && (delivered.sentCount ?? 0) === 0 ? stoppedBy : keysRefusal(delivered);
+    if (why) {
+      // No key went out: a later answer may try again.
+      claim?.release();
+      return refused(why);
+    }
+    return { result: "unconfirmed", reason: (delivered.sentCount ?? 0) > 0 ? PARTWAY_REASON : NO_RECEIPT_REASON };
+  }
+  // Accepted only when the bound session (the same one, after the same session.ready, from the
+  // same file) shows the answer of the agent to this item in its turn, written by the thread at the
+  // deadline or before it (a late timer does not count a later answer).
+  const deadline = now() + answerWaitMs;
+  for (;;) {
+    if (signal.aborted) return { result: "unconfirmed", reason: ENDING_REASON };
+    const { session: current, thread } = stream();
+    if (current !== session || !session.live || session.ready !== bound.ready || !sameFile(session.reader.file, file)) {
+      return { result: "unconfirmed", reason: SESSION_RESET_REASON };
+    }
+    const shown = thread?.question(item);
+    if (shown?.answered && shown.turn === callTurn) {
+      const inTime = Number.isFinite(shown.answeredAt) && shown.answeredAt <= deadline;
+      return shown.answered.state === "answered" && inTime
+        ? { result: "accepted", reason: null }
+        : { result: "unconfirmed", reason: NO_ANSWER_SHOWN_REASON };
+    }
+    const left = deadline - now();
+    if (left <= 0) return { result: "unconfirmed", reason: NO_ANSWER_SHOWN_REASON };
+    await sleep(Math.min(100, left));
+  }
 }

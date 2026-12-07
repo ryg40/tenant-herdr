@@ -6,8 +6,7 @@
 // text characters and 10000 condition steps. When it runs out, the rest is blank and the surface
 // ends with one line. Every text of a node is plain text, never Markdown and never code. Each read
 // of the data model (a binding, a formatString, a check, walkr_readOnly) goes through paths.js.
-import { A2UI_MAX_LENGTH, A2UI_OPTION_DETAILS, boundPath, charge, isFormat, isObject, listOf, newBudget, take, textOf } from "./a2ui-core.js";
-import { RATING_MAX, RATING_MIN, isRating, starsLabel, starsText } from "./compare-stars.js";
+import { A2UI_DRAFT_KEY, A2UI_MAX_LENGTH, A2UI_OPTION_DETAILS, boundPath, charge, isFormat, isObject, listOf, newBudget, take, textOf } from "./a2ui-core.js";
 import { frozen, lookup, passes, pathsOf, readField } from "./paths.js";
 
 /** The longest error line of a surface or of the connection. */
@@ -130,12 +129,14 @@ function component(ctx, c, key, depth, first) {
       const variant = c.variant ?? "shortText";
       if (variant !== "shortText" && variant !== "longText") return unsupported(`TextField ${variant}`);
       const limit = c["@metadata"]?.extensions?.[A2UI_MAX_LENGTH], long = variant === "longText";
+      const rawKey = c["@metadata"]?.extensions?.[A2UI_DRAFT_KEY];
+      const draftKey = typeof rawKey === "string" && rawKey.length > 0 ? rawKey : null;
       // The native one-line editor takes out line breaks (gpui-kit InputState, normalize_input): such a text is shown
       // read-only, so no editor shows less than the model holds and none rewrites it.
       const breaks = !long && /[\n\r]/.test(textOf(readField(surface, c.value, newBudget())));
-      const readOnly = frozen(surface, c) || breaks;
+      const readOnly = frozen(surface, c) || Boolean(surface.blockedInputs?.has(id)) || breaks;
       return {
-        kind: "textField", key, id, long,
+        kind: "textField", key, id, long, draftKey,
         // Only the first occurrence of an editable field gets the retained control: the panel keeps one per
         // component and surface lifetime. `binding` is the path that it writes: a new path gets a new control.
         control: first && !readOnly ? `${surface.token}/${id}` : null, binding: boundPath(c.value, ""),
@@ -150,7 +151,7 @@ function component(ctx, c, key, depth, first) {
       return { kind: "checkBox", key, id, label: text(c.label), checked: Boolean(value), message: message() };
     }
     case "ChoicePicker": return picker(ctx, c, key, text, message);
-    case "Slider": return c["@metadata"]?.extensions?.walkr_stars ? stars(ctx, c, key, text, message) : slider(ctx, c, key, first, text, message);
+    case "Slider": return slider(ctx, c, key, first, text, message);
     case "Tabs": return tabs(ctx, c, key, depth, text);
     // The panel has no web view: the label and one line, no frame, no link (the owner's renderer: a sandboxed iframe).
     case "WalkrFrame": return { kind: "frame", key, id, label: text(c.label), text: FRAME_TEXT };
@@ -306,22 +307,6 @@ function slider(ctx, c, key, first, text, message) {
     control: first && bound !== null && sane ? `${surface.token}/${c.id}` : null, binding: bound,
     min: range.min, max: range.max, step: range.step, rounds: range.rounds, count: range.count, last: range.last, at: shown.at,
     message: message(),
-  };
-}
-
-// A star rating (walkr_stars: the check takes it on a bound, labelled Slider from 1 to 10 in 9 steps): ten half stars,
-// as in the owner's renderer, each one choice that sets that rating. Each takes one instance of the budget. While
-// walkr_readOnly is true, the rating shows as a text, with no control. Rule: the stars show a whole number from 1 to 10
-// as it is; any other bound data they cannot show.
-function stars(ctx, c, key, text, message) {
-  const { surface, budget } = ctx;
-  const { value, refused } = lookup(surface, c.value, budget), bound = boundPath(c.value, "");
-  if (bound !== null && (refused || value !== undefined)) (isRating(value) ? ctx.shown : ctx.hidden).add(bound);
-  const readOnly = frozen(surface, c), points = [];
-  if (!readOnly) for (let point = RATING_MIN; point <= RATING_MAX; point++) { if (!take(budget)) break; points.push({ point, label: starsLabel(point) }); }
-  return {
-    kind: "stars", key, id: c.id, label: text(c.label), rating: isRating(value) ? value : null,
-    text: charge(budget, readOnly ? `${starsText(value)} ${starsLabel(value)}`.trim() : starsLabel(value)), points, readOnly, message: message(),
   };
 }
 

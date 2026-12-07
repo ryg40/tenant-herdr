@@ -538,6 +538,7 @@ export function verifiedFileRefusal(check, file, read = 0, expectedHead = null) 
  * Shared pre-action check for both the chat bridge and the chat view: verifies the session file
  * with the verify-only reader and reads a fresh terminal snapshot (`hc get`), matching terminal
  * identity, foreground process, record path, optional core turn, and file ID before invoking `act`.
+ * `plan` (optional) gives the conditions of the act from the fresh target (deliverChecked).
  */
 export function checkedTerminal({
   target,
@@ -551,11 +552,13 @@ export function checkedTerminal({
   verifyFile,
   checkLive,
   seen = {},
+  plan = undefined,
   act,
 }) {
   return deliverChecked({
     target,
     text,
+    plan,
     expect: file,
     verify: async () => {
       seen.read = typeof readOffset === "function" ? readOffset() : readOffset;

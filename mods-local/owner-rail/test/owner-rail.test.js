@@ -17,6 +17,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { A2UI_BASIC_CATALOG } from "../../_lib/a2ui/a2ui-core.js";
+import { actionMessage } from "../../_lib/a2ui/surfaces.js";
 import { CLOSE_DEADLINE, Link } from "../../_lib/a2ui/transport.js";
 import { surfaceTree } from "../../_lib/a2ui/tree.js";
 import {
@@ -121,11 +122,13 @@ function makeEditors(wire = (state) => state) {
   const focused = [];
   const make = (spec, entry) => {
     let value = spec.value;
+    let range = { start: 0, end: 0 };
     const listeners = new Map();
     const editor = {
       spec,
       entry,
       released: false,
+      focusCalls: 0,
       on: (event, fn) => {
         if (!listeners.has(event)) listeners.set(event, []);
         listeners.get(event).push(fn);
@@ -137,9 +140,9 @@ function makeEditors(wire = (state) => state) {
       set_value: (next) => { value = next; },
       type: (next) => { value = next; },
       release: () => { editor.released = true; return true; },
-      selected_range: () => ({ start: 0, end: 0 }),
-      set_selected_range: () => {},
-      focus: () => { focused.push(entry.componentId); },
+      selected_range: () => range,
+      set_selected_range: (next) => { range = next; },
+      focus: () => { editor.focusCalls += 1; focused.push(entry.componentId); },
     };
     wire(editor, spec, entry);
     made.push(editor);
@@ -2410,4 +2413,255 @@ test("a legacy surface body has the same rule; drawn without the rail's area, no
   for (const control of ["Approve", "Note", "Submit"]) assert.deepEqual(pressOn(root, control, focused), LEFT_ALONE, control);
   const a2ui = drawNode(surfaceTree(surface).root, view.surfaceEnv(surface, {}, true));
   assert.equal(pathTo(a2ui, (el) => Boolean(el._onMouseDown)), null);
+});
+
+test("unsent draft survives a root model write and a same-frame replace, then clears after an action sends it", async () => {
+  let rail;
+  const { made, make, focused } = makeEditors((state, spec, entry) => rail.wireEditor(state, spec, entry));
+  const editorFor = (id) => made.findLast((e) => !e.released && e.entry.componentId === id);
+  const link = { url: DEFAULT_ADDRESS, send: async () => ({ ok: true }), stop: async () => ({ closed: true }) };
+  rail = new Rail({ block: "owner-rail", makeEditor: make });
+  rail.attachLink(link);
+  rail.onState({ kind: "connected" });
+  rail.onOpen();
+
+  const sid = "owner-tasks:t1";
+  const create = (draftKey = "q-A-1") => msg("createSurface", sid, {
+    catalogId: A2UI_BASIC_CATALOG,
+    components: [
+      { id: "root", component: "Column", children: ["other_A", "send"] },
+      {
+        id: "other_A", component: "TextField", label: "Other", value: { "@path": "/rows/A/other" },
+        "@metadata": { extensions: { walkr_draftKey: draftKey } },
+      },
+      { id: "send_lbl", component: "Text", text: "Send" },
+      { id: "send", component: "Button", child: "send_lbl", action: { event: { name: "send", context: { other_A: { "@path": "/rows/A/other" } } } } },
+    ],
+    dataModel: { rows: { A: { other: "" } } },
+  });
+
+  rail.onFrame(frame(create()));
+  const editor1 = editorFor("other_A");
+  editor1.emit("focus");
+  editor1.type("unsent draft");
+  editor1.emit("change");
+  editor1.set_selected_range({ start: 4, end: 7 });
+  const savedRange = editor1.selected_range();
+
+  rail.onFrame(frame(msg("updateDataModel", sid, { path: "/", value: { rows: { A: { other: "" } } } })));
+  assert.equal(rail.surfaces.get(sid).data.rows.A.other, "unsent draft");
+  assert.equal(editorFor("other_A").value(), "unsent draft");
+
+  rail.onFrame(frame(msg("deleteSurface", sid), create()));
+  const second = rail.surfaces.get(sid);
+  const editor2 = editorFor("other_A");
+  assert.equal(editor1.released, true);
+  assert.equal(second.data.rows.A.other, "unsent draft");
+  assert.equal(editor2.value(), "unsent draft");
+  assert.equal(focused.at(-1), "other_A");
+  assert.deepEqual(editor2.selected_range(), savedRange);
+
+  editor2.emit("focus");
+  const sent = await rail.pressButton({ surfaceId: sid, token: second.token }, "send", second.generation);
+  assert.equal(sent?.action?.context?.other_A, "unsent draft");
+  assert.equal(rail.surfaces.get(sid).data.rows.A.other, "");
+  assert.equal(editorFor("other_A").value(), "");
+  const afterSend = actionMessage(rail.surfaces.get(sid), "send", { editors: rail.controls });
+  assert.equal(afterSend.ok, true);
+  assert.equal(afterSend.message.action.context.other_A, "");
+  rail.onFrame(frame(msg("updateDataModel", sid, { path: "/", value: { rows: { A: { other: "" } } } })));
+  assert.equal(rail.surfaces.get(sid).data.rows.A.other, "");
+  assert.equal(editorFor("other_A").value(), "");
+});
+
+test("unsent draft is not restored into a field with a different walkr_draftKey at the same path", async () => {
+  let rail;
+  const { made, make } = makeEditors((state, spec, entry) => rail.wireEditor(state, spec, entry));
+  const editorFor = (id) => made.findLast((e) => !e.released && e.entry.componentId === id);
+  const link = { url: DEFAULT_ADDRESS, send: async () => ({ ok: true }), stop: async () => ({ closed: true }) };
+  rail = new Rail({ block: "owner-rail", makeEditor: make });
+  rail.attachLink(link);
+  rail.onState({ kind: "connected" });
+  rail.onOpen();
+
+  const sid = "owner-tasks:t1";
+  const components = (draftKey) => [
+    { id: "root", component: "Column", children: ["other_A", "send"] },
+    {
+      id: "other_A", component: "TextField", label: "Other", value: { "@path": "/rows/A/other" },
+      "@metadata": { extensions: { walkr_draftKey: draftKey } },
+    },
+    { id: "send_lbl", component: "Text", text: "Send" },
+    { id: "send", component: "Button", child: "send_lbl", action: { event: { name: "send", context: { other_A: { "@path": "/rows/A/other" } } } } },
+  ];
+  const create = (draftKey) => msg("createSurface", sid, {
+    catalogId: A2UI_BASIC_CATALOG,
+    components: components(draftKey),
+    dataModel: { rows: { A: { other: "" } } },
+  });
+
+  rail.onFrame(frame(create("q-A-1")));
+  const ed1 = editorFor("other_A");
+  ed1.emit("focus");
+  ed1.type("old draft");
+  ed1.emit("change");
+
+  rail.onFrame(frame(
+    msg("updateComponents", sid, { components: components("q-A-2") }),
+    msg("updateDataModel", sid, { path: "/", value: { rows: { A: { other: "" } } } }),
+  ));
+  const inPlace = rail.surfaces.get(sid);
+  assert.equal(inPlace.data.rows.A.other, "");
+  assert.equal(editorFor("other_A").value(), "");
+  const sent1 = await rail.pressButton({ surfaceId: sid, token: inPlace.token }, "send", inPlace.generation);
+  assert.equal(sent1?.action?.context?.other_A, "");
+
+  rail.onFrame(frame(msg("updateDataModel", sid, { path: "/", value: { rows: { A: { other: "" } } } })));
+  const ed2 = editorFor("other_A");
+  ed2.emit("focus");
+  ed2.type("second draft");
+  ed2.emit("change");
+
+  rail.onFrame(frame(msg("deleteSurface", sid), create("q-A-3")));
+  const replaced = rail.surfaces.get(sid);
+  assert.equal(replaced.data.rows.A.other, "");
+  assert.equal(editorFor("other_A").value(), "");
+  const sent2 = await rail.pressButton({ surfaceId: sid, token: replaced.token }, "send", replaced.generation);
+  assert.equal(sent2?.action?.context?.other_A, "");
+});
+
+test("unsent draft hidden by a view without its input comes back when an input with the same walkr_draftKey returns", () => {
+  let rail;
+  const { made, make } = makeEditors((state, spec, entry) => rail.wireEditor(state, spec, entry));
+  const editorFor = (id) => made.findLast((e) => !e.released && e.entry.componentId === id);
+  const link = { url: DEFAULT_ADDRESS, send: async () => ({ ok: true }), stop: async () => ({ closed: true }) };
+  rail = new Rail({ block: "owner-rail", makeEditor: make });
+  rail.attachLink(link);
+  rail.onState({ kind: "connected" });
+  rail.onOpen();
+
+  const sid = "owner-tasks:t1";
+  const openComponents = [
+    { id: "root", component: "Column", children: ["other_A"] },
+    {
+      id: "other_A", component: "TextField", label: "Other", value: { "@path": "/rows/A/other" },
+      "@metadata": { extensions: { walkr_draftKey: "q-A-1" } },
+    },
+  ];
+  const pendingComponents = [
+    { id: "root", component: "Column", children: ["pending"] },
+    { id: "pending", component: "Text", text: "Sending..." },
+  ];
+
+  rail.onFrame(frame(msg("createSurface", sid, {
+    catalogId: A2UI_BASIC_CATALOG,
+    components: openComponents,
+    dataModel: { rows: { A: { other: "" } } },
+  })));
+  const ed1 = editorFor("other_A");
+  ed1.type("kept through pending");
+  ed1.emit("change");
+
+  rail.onFrame(frame(
+    msg("updateComponents", sid, { components: pendingComponents }),
+    msg("updateDataModel", sid, { path: "/", value: { rows: { A: { other: "" } } } }),
+  ));
+  assert.equal(editorFor("other_A"), undefined);
+  assert.equal(rail.surfaces.get(sid).data.rows.A.other, "");
+
+  rail.onFrame(frame(msg("updateComponents", sid, { components: openComponents })));
+  assert.equal(rail.surfaces.get(sid).data.rows.A.other, "kept through pending");
+  assert.equal(editorFor("other_A").value(), "kept through pending");
+
+  rail.onFrame(frame(msg("updateComponents", sid, { components: pendingComponents })));
+  rail.onFrame(frame(msg("updateDataModel", sid, { path: "/rows/A/other", value: "" })));
+  rail.onFrame(frame(msg("updateComponents", sid, { components: openComponents })));
+  assert.equal(rail.surfaces.get(sid).data.rows.A.other, "");
+  assert.equal(editorFor("other_A").value(), "");
+});
+
+test("split frame with a root write then a new walkr_draftKey at the same path shows and sends no old text", async () => {
+  let rail;
+  const { made, make } = makeEditors((state, spec, entry) => rail.wireEditor(state, spec, entry));
+  const editorFor = (id) => made.findLast((e) => !e.released && e.entry.componentId === id);
+  const link = { url: DEFAULT_ADDRESS, send: async () => ({ ok: true }), stop: async () => ({ closed: true }) };
+  rail = new Rail({ block: "owner-rail", makeEditor: make });
+  rail.attachLink(link);
+  rail.onState({ kind: "connected" });
+  rail.onOpen();
+
+  const sid = "owner-tasks:t1";
+  const components = (draftKey) => [
+    { id: "root", component: "Column", children: ["other_A", "send"] },
+    {
+      id: "other_A", component: "TextField", label: "Other", value: { "@path": "/rows/A/other" },
+      "@metadata": { extensions: { walkr_draftKey: draftKey } },
+    },
+    { id: "send_lbl", component: "Text", text: "Send" },
+    { id: "send", component: "Button", child: "send_lbl", action: { event: { name: "send", context: { other_A: { "@path": "/rows/A/other" } } } } },
+  ];
+
+  rail.onFrame(frame(msg("createSurface", sid, {
+    catalogId: A2UI_BASIC_CATALOG,
+    components: components("q-A-1"),
+    dataModel: { rows: { A: { other: "" } } },
+  })));
+  const ed1 = editorFor("other_A");
+  ed1.emit("focus");
+  ed1.type("old answer");
+  ed1.emit("change");
+
+  rail.onFrame(frame(msg("updateDataModel", sid, { path: "/", value: { rows: { A: { other: "" } } } })));
+  assert.equal(rail.surfaces.get(sid).data.rows.A.other, "old answer");
+
+  rail.onFrame(frame(msg("updateComponents", sid, { components: components("q-A-2") })));
+  const live = rail.surfaces.get(sid);
+  assert.equal(live.data.rows.A.other, "");
+  assert.equal(editorFor("other_A").value(), "");
+  const sent = await rail.pressButton({ surfaceId: sid, token: live.token }, "send", live.generation);
+  assert.equal(sent?.action?.context?.other_A, "");
+});
+
+test("a producer write to the path of a focused field shows the producer value in the editor", () => {
+  let rail;
+  const { made, make } = makeEditors((state, spec, entry) => rail.wireEditor(state, spec, entry));
+  const editorFor = (id) => made.findLast((e) => !e.released && e.entry.componentId === id);
+  const link = { url: DEFAULT_ADDRESS, send: async () => ({ ok: true }), stop: async () => ({ closed: true }) };
+  rail = new Rail({ block: "owner-rail", makeEditor: make });
+  rail.attachLink(link);
+  rail.onState({ kind: "connected" });
+  rail.onOpen();
+
+  const sid = "owner-tasks:t1";
+  rail.onFrame(frame(msg("createSurface", sid, {
+    catalogId: A2UI_BASIC_CATALOG,
+    components: [
+      { id: "root", component: "Column", children: ["other_A", "send"] },
+      {
+        id: "other_A", component: "TextField", label: "Other", value: { "@path": "/rows/A/other" },
+        "@metadata": { extensions: { walkr_draftKey: "q-A-1" } },
+      },
+      { id: "send_lbl", component: "Text", text: "Send" },
+      { id: "send", component: "Button", child: "send_lbl", action: { event: { name: "send", context: { other_A: { "@path": "/rows/A/other" } } } } },
+    ],
+    dataModel: { rows: { A: { other: "" } } },
+  })));
+
+  const editor = editorFor("other_A");
+  editor.emit("focus");
+  editor.type("draft");
+  editor.emit("change");
+  assert.equal(rail.surfaces.get(sid).data.rows.A.other, "draft");
+
+  rail.onFrame(frame(msg("updateDataModel", sid, { path: "/rows/A/other", value: "server" })));
+  const live = rail.surfaces.get(sid);
+  assert.equal(live.data.rows.A.other, "server");
+  assert.equal(editor.value(), "server");
+  const nextAction = actionMessage(live, "send", { editors: rail.controls });
+  assert.equal(nextAction.ok, true);
+  assert.equal(nextAction.message.action.context.other_A, "server");
+
+  editor.type(`${editor.value()}!`);
+  editor.emit("change");
+  assert.equal(live.data.rows.A.other, "server!");
 });

@@ -13,6 +13,10 @@
 #               output limit)
 #   page feedback  the same for a Feedback session: the server must serve the
 #               Compare and the Feedback folder of this home
+#   route       the servr public origin config and live servr identity facts
+#               (servr /healthz); sends no token and mints no grant
+#   probe ORIGIN PORT  identity facts of a loopback forward ORIGIN using
+#               Host: 127.0.0.1:PORT; sends no token and carries no page path
 #
 # The home is the trust anchor: its real path opens as it is. Each folder
 # below it opens from the handle of its parent with O_NOFOLLOW, so a link
@@ -37,6 +41,7 @@ import select
 import signal
 import socket
 import stat
+import struct
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -61,9 +66,10 @@ SCHEMA = "walkr-compare-session"
 FEEDBACK_SCHEMA = "walkr-feedback-session"
 # The protocols of the Walkr server (SERVER_PROTOCOL of tenant-pi packages/walkr/src/paths.js) that this
 # reader knows: the record, /health, the Compare capabilities and the page answer are the same in each.
-# 11 added Feedback mode; 12 switched session ratings to 1-4 whole stars (scale 4) and kept these routes.
+# 11 added Feedback mode; 12 switched session ratings to 1-4 whole stars (scale 4); 13 removed ratings and kept these routes;
+# 14 added the optional item field `tileWidth`, which this reader does not use.
 # A record and a /health of another number are refused.
-PROTOCOLS = frozenset((10, 11, 12))
+PROTOCOLS = frozenset((10, 11, 12, 13, 14))
 FEEDBACK_PROTOCOL = 11
 SESSIONS = (".local", ".walkr", "compare", "sessions")
 # Feedback mode keeps its sessions in <root>/sessions (feedback-store.js); its page is the Compare page
@@ -77,13 +83,36 @@ FEEDBACK_REPLY_LIMIT = 4 * 1024 * 1024
 # A Feedback session waits while an open item has no response ("partial": some have one).
 FEEDBACK_WAITING = ("open", "partial")
 STATE = (".human-review",)
+SERVR_SERVICE = "tenant-servr"
+SERVR_CONFIG_FILE = "config.json"
+SERVR_DEFAULT_PORT = 6790
+SERVR_SCHEMA = 2
+MODULES_LIMIT = 64
+MODULE_NAME = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+PROC_TCP = "/proc/net/tcp"
+PROC_TCP6 = "/proc/net/tcp6"
+PROC_NET_LIMIT = 4 * 1024 * 1024
+TCP_LISTEN = "0A"
+ADDR4_RE = re.compile(r"\A([0-9A-Fa-f]{8}):([0-9A-Fa-f]{4})\Z")
+ADDR6_RE = re.compile(r"\A([0-9A-Fa-f]{32}):([0-9A-Fa-f]{4})\Z")
+STATE_RE = re.compile(r"\A[0-9A-Fa-f]{2}\Z")
+DEC_RE = re.compile(r"\A[0-9]+\Z")
+PUBLIC_KEY = "publicOrigin"
+OLD_PUBLIC_KEY = "walkrPublicOrigin"
+PUBLIC_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+PUBLIC_ORIGIN = re.compile(
+    r"\Ahttps://(?P<name>" + PUBLIC_LABEL + r"(?:\." + PUBLIC_LABEL + r")*)(?::(?P<port>[1-9][0-9]{0,4}))?\Z"
+)
+PUBLIC_IP_LAST = re.compile(r"\A(?:[0-9]+|0x[0-9a-f]*)\Z")
+LOOPBACK_ORIGIN = re.compile(r"\Ahttp://(?P<host>127\.0\.0\.1|localhost|\[::1\]):(?P<port>[1-9][0-9]{0,4})\Z")
+PORT_TEXT = re.compile(r"\A[1-9][0-9]{0,4}\Z")
 RECORD = "session.json"
 SERVER = "server.json"
 CAPABILITIES_PATH = "/_walkr/compare/api/capabilities"
 FEEDBACK_CAPABILITIES_PATH = "/_walkr/feedback/api/capabilities"
 PAGE_API_PATH = "/_walkr/compare/api/page"
 # Each command ends itself after this many seconds, wherever it waits.
-SECONDS = {"list": 10, "detail": 10, "page": 10}
+SECONDS = {"list": 10, "detail": 10, "page": 10, "route": 10, "probe": 10}
 PAGE_HTTP_SECONDS = 8.0
 TIMED_OUT = 4
 SESSION_ID = re.compile(r"\A[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\Z")
@@ -110,6 +139,7 @@ def flag(name):
 
 DIR_FLAGS = os.O_RDONLY | flag("O_DIRECTORY") | flag("O_NOFOLLOW") | flag("O_CLOEXEC")
 FILE_FLAGS = os.O_RDONLY | flag("O_NOFOLLOW") | flag("O_NONBLOCK") | flag("O_CLOEXEC")
+PROC_FLAGS = os.O_RDONLY | flag("O_NOFOLLOW") | flag("O_CLOEXEC")
 
 
 def supported():
@@ -176,6 +206,10 @@ def walk(parts, home=None):
         folder = os.open(root, os.O_RDONLY | flag("O_DIRECTORY") | flag("O_CLOEXEC"))
     except FileNotFoundError:
         raise Missing()
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            raise Refused()
+        raise
     try:
         for part in parts:
             child = open_dir(part, folder)
@@ -507,12 +541,15 @@ def js_order(value):
 def viewable(doc):
     """Whether `summary` and `view` of feedback-store.js take `doc` without an error, so that the page
     gets its row and not "Not readable": `items` a list of objects whose `options` are none or a list
-    of objects, `ratings` a list, and `expandRequests` none or a list of objects whose pending ones
-    name a list `optionIds`. A few shapes that the server takes but never writes are refused too.
+    of objects, `ratings` absent or a list (absent in protocol 13; a list in older records), and
+    `expandRequests` none or a list of objects whose pending ones name a list `optionIds`. A few
+    shapes that the server takes but never writes are refused too.
     Of what the browser reads with no guard when it loads the session (compare.js `context`): a list
     `clarifications` of objects. Not more: a record with a valid checksum can still fail on the page."""
     items, requests, clarifications = doc.get("items"), doc.get("expandRequests"), doc.get("clarifications")
-    if not isinstance(items, list) or not isinstance(doc.get("ratings"), list) or not isinstance(requests, (list, type(None))):
+    if not isinstance(items, list) or not isinstance(requests, (list, type(None))):
+        return False
+    if "ratings" in doc and not isinstance(doc["ratings"], list):
         return False
     if not isinstance(clarifications, list) or not all(isinstance(entry, dict) for entry in clarifications):
         return False
@@ -774,15 +811,8 @@ def comment_of(option, comment):
     return {"option": clean(option, TITLE), "comment": clean(comment, FIELD)}
 
 
-def rating_of(rating):
-    item = {"value": rating["value"], "note": cut(optional_text(rating, "note"), FIELD)}
-    scale = rating.get("scale")
-    if scale is not None:
-        item["scale"] = scale
-    return item
-
-
 def to_detail(doc, session_id):
+    # Compare detail ignores any stored `ratings` field regardless of shape (the app no longer uses it).
     clarifications = items(doc, "clarifications")
     questions = []
     for item in clarifications[:ITEMS]:
@@ -792,14 +822,6 @@ def to_detail(doc, session_id):
     options = items(doc, "options")
     result = optional_object(doc, "result")
     outcome = optional_object(doc, "outcome")
-    ratings = items(doc, "ratings")
-    for rating in ratings:
-        value = rating.get("value") if isinstance(rating, dict) else None
-        if not whole(value) or not -(2 ** 53) < value < 2 ** 53:
-            raise Invalid()
-        scale = rating.get("scale")
-        if scale is not None and (not whole(scale) or not -(2 ** 53) < scale < 2 ** 53):
-            raise Invalid()
     pick = None
     if result is not None:
         pairs = list((optional_object(result, "comments") or {}).items())
@@ -822,12 +844,6 @@ def to_detail(doc, session_id):
         "optionsOmitted": max(0, len(options) - ITEMS),
         "result": pick,
         "outcome": None if outcome is None else clean(text(outcome, "summary"), FIELD),
-        # The newest ratings, oldest first.
-        "ratings": [
-            rating_of(rating)
-            for rating in ratings[max(0, len(ratings) - ITEMS):]
-        ],
-        "ratingsTotal": len(ratings),
     }
 
 
@@ -1070,6 +1086,310 @@ def page_lookup(http_seconds=PAGE_HTTP_SECONDS, feedback=False):
         conn.close()
 
 
+# ---- servr config, route facts and forward probe ---------------------------
+
+
+def valid_public_origin(value):
+    """The origin of `value` in lower case when it fits the servr publicOrigin rule
+    (tenant-pi packages/servr/server/artifactr_store.py `valid_public_origin`), else None."""
+    if not isinstance(value, str) or not value.isascii():
+        return None
+    value = value.lower()
+    match = PUBLIC_ORIGIN.match(value)
+    if match is None:
+        return None
+    name, port = match.group("name", "port")
+    last = name.rsplit(".", 1)[-1]
+    if (
+        len(name) > 253
+        or PUBLIC_IP_LAST.match(last)
+        or name == "localhost"
+        or name.endswith(".localhost")
+        or (port and (int(port) > 65535 or port == "443"))
+    ):
+        return None
+    return value
+
+
+def read_servr_config():
+    """Reads `$XDG_CONFIG_HOME/tenant-servr/config.json` (when XDG_CONFIG_HOME is an
+    absolute path) else `~/.config/tenant-servr/config.json` without following links.
+    Returns `{"public": ..., "port": int|None}`."""
+    xdg = os.environ.get("XDG_CONFIG_HOME") or ""
+    try:
+        if os.path.isabs(xdg):
+            base = os.path.realpath(xdg)
+            if not os.path.isabs(base):
+                raise Missing()
+            folder = walk((SERVR_SERVICE,), base)
+        else:
+            folder = walk((".config", SERVR_SERVICE))
+    except Missing:
+        return {"public": {"state": "absent"}, "port": SERVR_DEFAULT_PORT}
+    except Refused:
+        return {"public": {"state": "refused"}, "port": None}
+    except OSError:
+        return {"public": {"state": "refused"}, "port": None}
+    try:
+        data = read_file(SERVR_CONFIG_FILE, folder, SERVER_LIMIT, SERVER_LIMIT + 1)
+    except Missing:
+        return {"public": {"state": "absent"}, "port": SERVR_DEFAULT_PORT}
+    except (Refused, TooLarge, OSError):
+        return {"public": {"state": "refused"}, "port": None}
+    finally:
+        os.close(folder)
+    if len(data) > SERVER_LIMIT:
+        return {"public": {"state": "refused"}, "port": None}
+    try:
+        config = json.loads(data.decode("utf-8"), parse_constant=no_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return {"public": {"state": "invalid"}, "port": None}
+    if not isinstance(config, dict):
+        return {"public": {"state": "invalid"}, "port": None}
+    # Precedence and validation of artifactr_store.py `public_origin_of`:
+    # `publicOrigin` wins over `walkrPublicOrigin`, and an invalid value is an error, never a fallback.
+    key = PUBLIC_KEY if PUBLIC_KEY in config else OLD_PUBLIC_KEY
+    value = config.get(key)
+    if value is None:
+        public = {"state": "absent"}
+    else:
+        origin = valid_public_origin(value)
+        public = {"state": "ok", "origin": origin} if origin is not None else {"state": "invalid"}
+    raw_port = config.get("port", SERVR_DEFAULT_PORT)
+    port = raw_port if whole(raw_port) and 1 <= raw_port <= 65535 else None
+    return {"public": public, "port": port}
+
+
+def servr_identity_from(data, remote_port, own_uid=None):
+    """Verified identity facts from a servr `/healthz` response, or None."""
+    if not isinstance(data, dict):
+        return None
+    pid, uid = data.get("pid"), data.get("uid")
+    if (
+        data.get("status") != "ok"
+        or data.get("service") != SERVR_SERVICE
+        or not whole(data.get("schema"))
+        or data.get("schema") != SERVR_SCHEMA
+        or not whole(data.get("port"))
+        or data.get("port") != remote_port
+        or not whole(pid)
+        or not 0 < pid < 2 ** 53
+        or not whole(uid)
+        or not 0 <= uid < 2 ** 53
+    ):
+        return None
+    if own_uid is not None and uid != own_uid:
+        return None
+    modules = data.get("modules")
+    pages = data.get("pages")
+    if (
+        not isinstance(modules, list)
+        or not 0 < len(modules) <= MODULES_LIMIT
+        or not all(isinstance(name, str) and MODULE_NAME.match(name) for name in modules)
+        or "walkr" not in modules
+        or not isinstance(pages, dict)
+        or pages.get("walkr") != "/walkr"
+    ):
+        return None
+    return {
+        "kind": "servr",
+        "port": remote_port,
+        "pid": pid,
+        "uid": uid,
+        "schema": SERVR_SCHEMA,
+        "modules": sorted(modules),
+    }
+
+
+def ipv4_hex(ip):
+    return f"{struct.unpack('=I', socket.inet_aton(ip))[0]:08X}"
+
+
+def ipv6_hex(ip):
+    return "".join(f"{w:08X}" for w in struct.unpack("=4I", socket.inet_pton(socket.AF_INET6, ip)))
+
+
+def read_proc_file(path):
+    """Reads a /proc/net/tcp* file with O_NOFOLLOW|O_CLOEXEC and S_ISREG, up to PROC_NET_LIMIT bytes."""
+    try:
+        fd = os.open(path, PROC_FLAGS)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise Refused()
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused()
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > PROC_NET_LIMIT:
+                raise Refused()
+            chunks.append(chunk)
+        return b"".join(chunks).decode("ascii")
+    except (OSError, UnicodeDecodeError):
+        raise Refused()
+    finally:
+        os.close(fd)
+
+
+def parse_proc_listeners(text, ipv6=False):
+    """Parses Linux /proc/net/tcp (or tcp6) listening rows into `(loc_ip_hex, port, uid)`."""
+    if not isinstance(text, str):
+        raise Refused()
+    lines = text.splitlines()
+    if not lines:
+        raise Refused()
+    header = lines[0].split()
+    if (
+        len(header) < 12
+        or header[0] != "sl"
+        or header[1] != "local_address"
+        or header[2] not in ("rem_address", "remote_address")
+        or header[3] != "st"
+        or header[9] != "uid"
+    ):
+        raise Refused()
+    addr_re = ADDR6_RE if ipv6 else ADDR4_RE
+    listeners = []
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) < 10:
+            raise Refused()
+        m_loc = addr_re.match(parts[1])
+        m_rem = addr_re.match(parts[2])
+        if not m_loc or not m_rem or not STATE_RE.match(parts[3]) or not DEC_RE.match(parts[7]):
+            raise Refused()
+        if parts[3].upper() == TCP_LISTEN and int(m_rem.group(2), 16) == 0:
+            listeners.append((m_loc.group(1).upper(), int(m_loc.group(2), 16), int(parts[7])))
+    return listeners
+
+
+def check_listener_tables(tcp4_text, tcp6_text, host, port, expected_uid):
+    """Checks every listening socket able to accept `host:port` belongs to `expected_uid`.
+    Returns 'ok', 'none' (no matching listener), or 'refused' (other uid or bad input/table)."""
+    if (
+        host not in ("127.0.0.1", "localhost", "[::1]")
+        or not whole(port)
+        or not 0 < port < 65536
+        or not whole(expected_uid)
+        or expected_uid < 0
+    ):
+        return "refused"
+    try:
+        listeners4 = parse_proc_listeners(tcp4_text, ipv6=False)
+        listeners6 = parse_proc_listeners(tcp6_text, ipv6=True) if tcp6_text is not None else []
+    except Refused:
+        return "refused"
+    allowed4 = {ipv4_hex("127.0.0.1"), ipv4_hex("0.0.0.0")} if host in ("127.0.0.1", "localhost") else set()
+    if host == "127.0.0.1":
+        allowed6 = {ipv6_hex("::ffff:127.0.0.1"), ipv6_hex("::")}
+    elif host == "[::1]":
+        allowed6 = {ipv6_hex("::1"), ipv6_hex("::")}
+    else:
+        allowed6 = {ipv6_hex("::1"), ipv6_hex("::ffff:127.0.0.1"), ipv6_hex("::")}
+    uids = [uid for ip, p, uid in listeners4 if p == port and ip in allowed4]
+    uids.extend(uid for ip, p, uid in listeners6 if p == port and ip in allowed6)
+    if not uids:
+        return "none"
+    return "ok" if all(uid == expected_uid for uid in uids) else "refused"
+
+
+def listener_owner_state(host, port):
+    """On Linux (/proc/net/tcp), returns 'ok', 'none', or 'refused'; where /proc/net/tcp does not exist (macOS), 'skip'."""
+    try:
+        tcp4 = read_proc_file(PROC_TCP)
+    except FileNotFoundError:
+        return "refused" if sys.platform.startswith("linux") else "skip"
+    except Refused:
+        return "refused"
+    if not hasattr(os, "getuid"):
+        return "refused"
+    try:
+        tcp6 = read_proc_file(PROC_TCP6)
+    except FileNotFoundError:
+        tcp6 = None
+    except Refused:
+        return "refused"
+    return check_listener_tables(tcp4, tcp6, host, port, os.getuid())
+
+
+def ask_health(connect_host, connect_port, host_port, path, deadline):
+    """One unauthenticated GET `path` to `(connect_host, connect_port)` with `Host: 127.0.0.1:<host_port>`.
+    Returns `(status, body, None)` on a reply, or `(None, None, reason)` on error."""
+    conn = None
+    try:
+        conn = http.client.HTTPConnection(connect_host, connect_port, timeout=time_left(deadline))
+        conn.connect()
+        conn.auto_open = 0
+        status, body = get_json(conn, host_port, path, deadline)
+        return status, body, None
+    except (LookupTimedOut, socket.timeout, TimeoutError):
+        return None, None, "timed-out"
+    except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+        return None, None, "stopped"
+    except (BadResponse, http.client.HTTPException):
+        return None, None, "server"
+    except OSError:
+        return None, None, "stopped"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def route_info(http_seconds=PAGE_HTTP_SECONDS):
+    """Reports the servr public origin config and, when absent, the live servr identity
+    facts of this home without sending the agent token or minting a page grant."""
+    config = read_servr_config()
+    if config["public"]["state"] != "absent":
+        return {"public": config["public"], "identities": []}
+    identities = []
+    servr_port = config["port"]
+    if servr_port is not None:
+        deadline = time.monotonic() + http_seconds
+        status, body, _ = ask_health("127.0.0.1", servr_port, servr_port, "/healthz", deadline)
+        if status == 200 and body is not None:
+            found = servr_identity_from(body, servr_port, own_uid=os.getuid())
+            if found is not None:
+                identities.append(found)
+    return {"public": config["public"], "identities": identities}
+
+
+def probe_forward(origin, remote_port_text, http_seconds=PAGE_HTTP_SECONDS):
+    """Asks `/healthz` through a loopback forward `origin` with
+    `Host: 127.0.0.1:<remote_port>`, sending no token and no page path, and returns
+    `{"identity": ...}` or `{"none": reason}`. On Linux, accepts a match only when
+    every listening socket on the forward port belongs to the current user."""
+    if not isinstance(origin, str) or not isinstance(remote_port_text, str):
+        return {"none": "invalid"}
+    match = LOOPBACK_ORIGIN.match(origin)
+    if match is None or not PORT_TEXT.match(remote_port_text):
+        return {"none": "invalid"}
+    forward_port = int(match.group("port"))
+    remote_port = int(remote_port_text)
+    if not (1 <= forward_port <= 65535 and 1 <= remote_port <= 65535):
+        return {"none": "invalid"}
+    host = match.group("host")
+    if listener_owner_state(host, forward_port) == "refused":
+        return {"none": "refused"}
+    connect_host = "::1" if host == "[::1]" else host
+    deadline = time.monotonic() + http_seconds
+    status, body, err = ask_health(connect_host, forward_port, remote_port, "/healthz", deadline)
+    if err is not None:
+        return {"none": err}
+    if status == 200 and body is not None:
+        found = servr_identity_from(body, remote_port)
+        if found is not None:
+            if listener_owner_state(host, forward_port) not in ("ok", "skip"):
+                return {"none": "refused"}
+            return {"identity": found}
+    return {"none": "server"}
+
+
 # ---- the program ------------------------------------------------------------
 
 # What a command answers when the system refuses a read (no permission).
@@ -1077,6 +1397,8 @@ FAILED = {
     "list": {"state": "failed"},
     "detail": {"error": "unreadable"},
     "page": {"none": "refused"},
+    "route": {"public": {"state": "refused"}, "identities": []},
+    "probe": {"none": "refused"},
 }
 
 
@@ -1105,11 +1427,15 @@ def main():
         work = page_lookup
     elif args == ["page", "feedback"]:
         work = lambda: page_lookup(feedback=True)  # noqa: E731
+    elif args == ["route"]:
+        work = route_info
+    elif len(args) == 3 and args[0] == "probe":
+        work = lambda: probe_forward(args[1], args[2])  # noqa: E731
     else:
         sys.stderr.write("walkr reader: unknown command\n")
         return 2
     cmd = args[0]
-    is_lookup = cmd == "page"
+    is_lookup = cmd in ("page", "route", "probe")
     limit = LOOKUP_OUTPUT_LIMIT if is_lookup else OUTPUT_LIMIT
     overflow = b'{"none":"refused"}' if is_lookup else b'{"error":"too-long"}'
     if not supported():

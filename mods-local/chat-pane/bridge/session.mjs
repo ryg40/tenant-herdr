@@ -72,6 +72,72 @@ export class SessionReader {
   }
 
   /**
+   * The size of `file` ({ path, fileId }) on disk now, from one open file (as onDisk), or null when
+   * it is not the file of the reads before or cannot be read.
+   */
+  sizeOnDisk(file) {
+    if (this.#fileId === null || file.path !== this.#path || file.fileId !== this.#fileId) return null;
+    let fd = null;
+    try {
+      fd = openSync(this.#path, constants.O_RDONLY | constants.O_NONBLOCK);
+      const info = fstatSync(fd, { bigint: true });
+      if (`${info.dev}:${info.ino}` !== this.#fileId || info.size > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+      return Number(info.size);
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) closeSync(fd);
+    }
+  }
+
+  /**
+   * Checks whether `file` ({ path, fileId }) is still the session file of the reads before, with
+   * the same `head` ({ bytes, sha256 }) and valid size (at least `offset`, or equal to `offset`
+   * when `exactSize` is true). Local terminals check one open file on disk (onDisk / sizeOnDisk);
+   * remote terminals run one fresh verify-only read through `verify()` (`hc exec --on <machine>`).
+   * Returns null when valid, else "unread" (remote read failed or timed out), "changed", or "unread_lines".
+   */
+  async checkFile(target, file, head, { exactSize = false } = {}) {
+    if (this.#fileId === null || file?.path !== this.#path || file?.fileId !== this.#fileId) {
+      return "changed";
+    }
+    const { bytes, sha256 } = head ?? {};
+    if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > HEAD_BYTES || typeof sha256 !== "string") {
+      return "changed";
+    }
+    if (!target?.machine) {
+      if (!this.onDisk(file, head)) return "changed";
+      if (!exactSize) return null;
+      const size = this.sizeOnDisk(file);
+      if (size === null) return "changed";
+      return size === this.#offset ? null : "unread_lines";
+    }
+    let res;
+    try {
+      const verifyTarget = target.agent === "claude" ? { ...target, claudePath: this.#path } : target;
+      res = await this.verify(verifyTarget);
+    } catch {
+      return "unread";
+    }
+    if (!res?.ok) return "unread";
+    if (
+      res.guessed !== false
+      || res.path !== this.#path
+      || res.file_id !== this.#fileId
+      || typeof res.size !== "number"
+      || !Number.isFinite(res.size)
+      || res.size < Math.max(this.#offset, bytes)
+      || !res.head
+      || res.head.bytes !== bytes
+      || res.head.sha256 !== sha256
+    ) {
+      return "changed";
+    }
+    if (exactSize && res.size !== this.#offset) return "unread_lines";
+    return null;
+  }
+
+  /**
    * Reads the next part of the session of `target` (of resolveBoundTarget, "ready"), for take(). It
    * changes nothing here. `ended`: the terminal has ended, so no agent runs that a guess could start
    * from, and the read takes the file that the guess found. The reader does not check that file then:

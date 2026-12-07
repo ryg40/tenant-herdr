@@ -2,6 +2,36 @@
 
 import { HAIRLINE_SHAPES as DEFAULT_SHAPES } from "../_lib/shapes.js";
 
+export const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
+
+// A child started with --no-notify (notify: false) is driven by its parent and does not lift it.
+export const kidNotifies = (k) => k?.notify !== false;
+
+// Depth-first pre-order (from tree()): skip any notify: false sub-agent and its descendants.
+function notifyingSubs(subs) {
+  const skipped = new Set();
+  return (subs ?? []).filter((s) => {
+    const k = s?.t;
+    if (!k || !kidNotifies(k) || (k.parent && skipped.has(k.parent))) {
+      if (k?.address) skipped.add(k.address);
+      return false;
+    }
+    return true;
+  });
+}
+
+export function parentUrgency(ownRank, subs, statusOf) {
+  return Math.max(
+    ownRank,
+    ...notifyingSubs(subs).map((s) => { const st = statusOf(s.t); return RANK[st === "done" ? "idle" : st] ?? 0; }),
+  );
+}
+
+export function foldStatus(subs, statusOf) {
+  return notifyingSubs(subs).map((s) => statusOf(s.t))
+    .reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
+}
+
 export function monoFont(settingsObj) {
   const f = settingsObj?.font_family;
   return typeof f === "string" && f.trim() ? f : "JetBrains Mono";

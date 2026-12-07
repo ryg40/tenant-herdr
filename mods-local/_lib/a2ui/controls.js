@@ -6,17 +6,29 @@
 // range (tree.js, sliderRange): the view makes a SliderState and sends its change events here (slide()). A test gives
 // stand-ins.
 // Runs in init, a task or a handler, never in render.
-import { boundPath } from "./a2ui-core.js";
+import { A2UI_DRAFT_KEY, boundPath } from "./a2ui-core.js";
 import { nodes, sliderAt, sliderHolds, sliderValue, surfaceTree } from "./tree.js";
 import { clipLine, writeInput } from "./surfaces.js";
 import { covers, inputText, pathsOf, readAt } from "./paths.js";
 
 // True when a retained control still fits the item that the tree draws now: the same kind and binding, and the same
-// variant (a text field) or range (a slider).
+// variant and draft key (a text field) or range (a slider).
 const fits = (item, entry) => item.kind === entry.kind && item.binding === entry.binding
   && (item.kind === "slider"
     ? item.min === entry.min && item.max === entry.max && item.step === entry.step && item.rounds === entry.rounds && item.count === entry.count && item.last === entry.last
-    : item.long === entry.long);
+    : item.long === entry.long && item.draftKey === entry.draftKey);
+
+function pickFocusTarget(added, claimed, map, carried) {
+  const sameKey = ({ entry, surface }) => !claimed.has(entry.key)
+    && map.get(entry.key) === entry
+    && (surface.replacedToken === carried.token || surface.token === carried.token)
+    && surface.id === carried.surfaceId
+    && entry.draftKey === carried.draftKey;
+  return added.find((item) => sameKey(item) && item.entry.componentId === carried.componentId)
+    ?? added.find((item) => sameKey(item) && item.entry.long === carried.long)
+    ?? added.find(sameKey)
+    ?? null;
+}
 
 export class Controls {
   constructor(surfaces, make) {
@@ -63,8 +75,10 @@ export class Controls {
    * A new editable field gets an editor. A field that is gone or read-only, or whose variant or
    * binding changed, loses its editor; its successor starts from the data model. A changed
    * placeholder gets a new editor (the native state has no setter for it) that keeps the text, the
-   * selection and the focus. An editor without focus shows the data model's whole text; one with
-   * focus keeps the user's text and selection, and an action that reads it waits (differs()).
+   * selection and the focus. An editor without focus shows the data model's whole text; without
+   * `keepUnsent`, one with focus keeps the user's text and selection while an action that reads it
+   * waits (differs()); with `keepUnsent`, a focused editor also follows changes to the data model
+   * at its path and keeps its selection only when the text is unchanged.
    * A slider shows the data model's value (tree.js, `at`) and never writes it; a new binding or
    * range gets a new slider (the native state has no setter for its range).
    */
@@ -72,12 +86,26 @@ export class Controls {
     const wanted = this.wanted(token);
     // Each stale editor leaves the map before any native call: a failure below cannot leave one that still writes.
     const stale = [];
+    const carryFocus = [];
     for (const [key, entry] of this.map) {
       if (token !== undefined && entry.token !== token) continue;
       const item = wanted.get(key)?.item;
-      if (!item || !fits(item, entry)) { this.map.delete(key); stale.push(entry); }
+      if (!item || !fits(item, entry)) {
+        if (this.surfaces.keepUnsent && entry.kind === "textField" && entry.focused && entry.draftKey !== null) {
+          let value = null, range = null;
+          try { value = entry.state.value(); } catch { /* ignore */ }
+          try { range = typeof entry.state.selected_range === "function" ? entry.state.selected_range() : null; } catch { /* ignore */ }
+          carryFocus.push({
+            token: entry.token, surfaceId: entry.surfaceId, componentId: entry.componentId,
+            draftKey: entry.draftKey, long: entry.long, value, range,
+          });
+        }
+        this.map.delete(key);
+        stale.push(entry);
+      }
     }
     for (const entry of stale) this.native(entry, () => entry.state.release());
+    const added = [];
     for (const [key, { item, surface }] of wanted) {
       if (item.kind === "slider") {
         this.native({ key, kind: "slider", surfaceId: surface.id, token: surface.token }, () => this.place(this.map.get(key) ?? this.addSlider(key, item, surface), item.at));
@@ -89,8 +117,28 @@ export class Controls {
         const text = inputText(surface, target.component);
         const old = this.map.get(key);
         const entry = !old ? this.add(key, item, surface, text) : item.placeholder !== old.placeholder ? this.renew(old, item, surface, text) : old;
-        if (!old?.focused) this.show(entry, target);
+        if (!old?.focused || this.surfaces.keepUnsent) this.show(entry, target);
+        if (!old) added.push({ entry, surface, text });
       });
+    }
+    if (carryFocus.length > 0 && added.length > 0) {
+      const claimed = new Set();
+      for (const carried of carryFocus) {
+        const match = pickFocusTarget(added, claimed, this.map, carried);
+        if (!match) continue;
+        claimed.add(match.entry.key);
+        this.native(match.entry, () => {
+          if (carried.range && carried.value === match.text && typeof match.entry.state.set_selected_range === "function") {
+            match.entry.state.set_selected_range(carried.range);
+          }
+          if (typeof match.entry.state.focus === "function") match.entry.state.focus();
+        });
+      }
+    }
+    if (this.surfaces.keepUnsent) {
+      for (const surface of this.surfaces.list()) {
+        if (token === undefined || surface.token === token) surface.replacedToken = null;
+      }
     }
   }
 
@@ -112,7 +160,7 @@ export class Controls {
   add(key, item, surface, text) {
     const entry = {
       key, kind: "textField", token: surface.token, surfaceId: surface.id, componentId: item.id,
-      long: item.long, binding: item.binding, placeholder: item.placeholder, focused: false, syncing: false, state: null,
+      long: item.long, draftKey: item.draftKey ?? null, binding: item.binding, placeholder: item.placeholder, focused: false, syncing: false, state: null,
     };
     entry.state = this.make({ long: item.long, placeholder: item.placeholder, value: text }, entry);
     this.map.set(key, entry);
@@ -121,11 +169,16 @@ export class Controls {
 
   renew(entry, item, surface, text) {
     const { focused } = entry;
-    const value = focused ? entry.state.value() : text, range = focused ? entry.state.selected_range() : null;
+    const current = focused ? entry.state.value() : text;
+    const value = focused && !this.surfaces.keepUnsent ? current : text;
+    const range = focused && value === current && typeof entry.state.selected_range === "function" ? entry.state.selected_range() : null;
     this.map.delete(entry.key);
     entry.state.release();
     const next = this.add(entry.key, item, surface, value);
-    if (focused) { next.state.set_selected_range(range); next.state.focus(); }
+    if (focused) {
+      if (range && typeof next.state.set_selected_range === "function") next.state.set_selected_range(range);
+      next.state.focus();
+    }
     return next;
   }
 
@@ -174,7 +227,7 @@ export class Controls {
     if (entry.syncing || typeof raw !== "number" || !Number.isFinite(raw)) return false;
     const surface = this.map.get(entry.key) === entry ? this.surfaces.current(entry.surfaceId, entry.token) : null;
     const component = surface?.components.get(entry.componentId);
-    if (!component || component.component !== "Slider" || component["@metadata"]?.extensions?.walkr_stars || boundPath(component.value, "") !== entry.binding) return false;
+    if (!component || component.component !== "Slider" || boundPath(component.value, "") !== entry.binding) return false;
     const changed = !sliderHolds(entry, raw, readAt(surface.data, entry.binding))
       && writeInput(surface, entry.componentId, sliderValue(entry, raw), this.surfaces.limits);
     if (changed) { this.sync(entry.token); return true; }
@@ -210,7 +263,9 @@ export class Controls {
     if (entry.kind !== "textField") return null;
     const surface = this.map.get(entry.key) === entry ? this.surfaces.current(entry.surfaceId, entry.token) : null;
     const component = surface?.components.get(entry.componentId);
-    if (!component || component.component !== "TextField" || boundPath(component.value, "") !== entry.binding || (component.variant === "longText") !== entry.long) return null;
+    const rawKey = component?.["@metadata"]?.extensions?.[A2UI_DRAFT_KEY];
+    const draftKey = typeof rawKey === "string" && rawKey.length > 0 ? rawKey : null;
+    if (!component || component.component !== "TextField" || boundPath(component.value, "") !== entry.binding || (component.variant === "longText") !== entry.long || draftKey !== entry.draftKey) return null;
     return { surface, component };
   }
 

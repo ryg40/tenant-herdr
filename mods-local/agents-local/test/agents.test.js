@@ -7,6 +7,9 @@ import {
   agentsHeaderLabel,
   groupHeaderLayout,
   agentsMetrics,
+  RANK,
+  parentUrgency,
+  foldStatus,
 } from "../style.js";
 
 test("non-hairline metrics preserve shipped agents defaults", () => {
@@ -32,4 +35,23 @@ test("mod sources contain no hardcoded hex colors, keep self-overlay name and cl
   const meta = JSON.parse(readFileSync(new URL("../mod.json", import.meta.url), "utf8"));
   assert.equal(meta.cloned_from?.name, "agents");
   assert.ok(meta.cloned_from?.version);
+});
+
+test("a blocked live child with notify false does not raise parent rank or fold color", () => {
+  const statusOf = (k) => k.status;
+  const driven = [{ t: { address: "t2", status: "blocked", notify: false } }];
+  assert.equal(parentUrgency(RANK.idle, driven, statusOf), RANK.idle);
+  assert.equal(foldStatus(driven, statusOf), null);
+  const normal = [{ t: { address: "t3", status: "blocked" } }];
+  assert.equal(parentUrgency(RANK.idle, normal, statusOf), RANK.blocked);
+  assert.equal(foldStatus(normal, statusOf), "blocked");
+  const explicit = [{ t: { address: "t4", status: "blocked", notify: true } }];
+  assert.equal(parentUrgency(RANK.idle, explicit, statusOf), RANK.blocked);
+  assert.equal(foldStatus(explicit, statusOf), "blocked");
+  const subtree = [
+    { t: { address: "t5", parent: "t1", status: "working", notify: false } },
+    { t: { address: "t6", parent: "t5", status: "blocked" } },
+  ];
+  assert.equal(parentUrgency(RANK.idle, subtree, statusOf), RANK.idle);
+  assert.equal(foldStatus(subtree, statusOf), null);
 });

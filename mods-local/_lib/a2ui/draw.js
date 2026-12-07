@@ -17,7 +17,7 @@ const ALIGN = {
 
 /**
  * The elements of one node. `env`: `{ t, scope, generation, control(key), onButton(id, generation, cx),
- * onCheck(id, checked, generation, cx), onPick(id, value, generation, cx), onRate(id, point, generation, cx),
+ * onCheck(id, checked, generation, cx), onPick(id, value, generation, cx),
  * onTab(id, key, index, generation, cx), note(id), hairline?, shapes?, isFocused?(key),
  * inputArea? }`. A tab click names its occurrence (`key`): two occurrences of one Tabs can show other
  * tabs. `inputArea` (owner-rail/rail.js, inputArea; the a2ui mod passes none): each live editor
@@ -211,27 +211,6 @@ export function drawNode(item, env, inRow = false) {
         el = el.child(area ? div().w_full().on_mouse_down("left", area.take).child(slider) : slider);
       }
       el = el.when(Boolean(item.message), (e) => e.child(check(item.message)));
-      break;
-    }
-    case "stars": {
-      // Ten half stars, as in the owner's renderer: each one is a choice that sets its rating. Read-only: the text only.
-      const generation = env.generation;
-      const half = ({ point, label }) => {
-        const on = item.rating !== null && point <= item.rating, left = point % 2 === 1;
-        let cell = div().id(id(`-star-${point}`)).w(10).h(20).bg(on ? (hairline ? t.solid : t.accent) : t.input)
-          .role("radio_button").accessibility_label(label).aria_selected(point === item.rating).set_position(point, item.points.length);
-        cell = left ? cell.rounded_l(hairline ? S.radius.chip : 10).ml(point === 1 ? 0 : 4) : cell.rounded_r(hairline ? S.radius.chip : 10);
-        return cell.cursor_pointer().hover((s) => s.opacity(0.8))
-          .when(Boolean(area), (e) => e.on_mouse_down("left", area.take))
-          .on_click((_e, cx) => env.onRate(item.id, point, generation, cx));
-      };
-      el = v_flex().min_w(0).gap(4)
-        .child(caption(item.label))
-        .when(item.readOnly, (e) => e.child(div().text_size(hairline ? S.fontSize.body : 13).child(item.text)))
-        .when(!item.readOnly, (e) => e.child(h_flex().gap(8).items_center()
-          .child(h_flex().role("radio_group").accessibility_label(item.label).children(item.points.map(half)))
-          .child(div().text_size(hairline ? S.fontSize.small : 12).text_color(t.dim).child(item.text))))
-        .when(Boolean(item.message), (e) => e.child(check(item.message)));
       break;
     }
     case "tabs": {

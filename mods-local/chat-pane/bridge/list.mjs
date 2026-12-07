@@ -3,6 +3,7 @@ import { isLiveTerminal } from "../../_lib/chat-target.js";
 import { allTerminals } from "./hc.mjs";
 import { stopPrograms } from "./host.mjs";
 import { verifySession } from "./session.mjs";
+import { spaceName, spaceNames } from "./spaces.mjs";
 import { appTerminal, chatTarget, listEntry } from "./terminals.mjs";
 
 // The list ends within this time after its start: below the 5 s that servr gives the mode `list`.
@@ -17,35 +18,54 @@ async function sessionFileFound(terminal) {
   return res.ok === true && typeof res.path === "string" && res.guessed === false;
 }
 
-export async function listDocument() {
+/** The document of the mode `list`. When `signal` aborts, it stops each read and rejects with its reason. */
+export async function listDocument({ signal } = {}) {
+  // A stop that came before the list started: no read starts.
+  signal?.throwIfAborted();
   const until = performance.now() + LIST_MS;
-  const live = (await allTerminals()).filter(isLiveTerminal).map(appTerminal);
-  const terminals = live.map((terminal) => listEntry(terminal));
-  // A row can send only when the session file of its record is found in time (no_session_file of `hello`).
-  const found = terminals.map(() => false);
-  const waiting = terminals.flatMap((entry, i) => (entry.can_send ? [i] : []));
-  let open = true;
-  const work = async () => {
-    // No reader starts after the time is over.
-    while (open && waiting.length > 0 && performance.now() < until) {
-      const i = waiting.shift();
-      found[i] = await sessionFileFound(live[i]).catch(() => false);
-    }
-  };
+  // The names of the spaces come at the same time as the terminals (spaces.mjs). Their reads end with
+  // the list; at its end the list takes the names that came, else the label `where`.
+  const stopNames = new AbortController();
+  const stopAll = () => stopNames.abort();
+  signal?.addEventListener("abort", stopAll, { once: true });
+  const names = spaceNames({ signal: stopNames.signal });
+  let live;
   let timer;
-  const late = new Promise((resolve) => {
-    timer = setTimeout(resolve, Math.max(0, until - performance.now()));
-  });
+  let open = true;
   try {
+    live = (await allTerminals({ signal })).filter(isLiveTerminal).map(appTerminal);
+    const terminals = live.map((terminal) => listEntry(terminal));
+    // A row can send only when the session file of its record is found in time (no_session_file of `hello`).
+    const found = terminals.map(() => false);
+    const waiting = terminals.flatMap((entry, i) => (entry.can_send ? [i] : []));
+    const work = async () => {
+      // No reader starts after the time is over.
+      while (open && waiting.length > 0 && performance.now() < until) {
+        const i = waiting.shift();
+        found[i] = await sessionFileFound(live[i]).catch(() => false);
+      }
+    };
+    const late = new Promise((resolve) => {
+      timer = setTimeout(resolve, Math.max(0, until - performance.now()));
+      signal?.addEventListener("abort", resolve, { once: true });
+    });
     await Promise.race([Promise.all(Array.from({ length: READERS }, work)), late]);
+    // A name counts when its source gives it, also when its child has not ended yet.
+    await Promise.race([names.answered, late]);
+    signal?.throwIfAborted();
+    const spaces = names.current();
+    terminals.forEach((entry, i) => {
+      entry.can_send = found[i];
+      entry.space = spaceName(live[i], spaces);
+    });
+    return { v: 1, terminals };
   } finally {
     open = false;
     clearTimeout(timer);
-    // A read that did not end in time.
-    stopPrograms();
+    signal?.removeEventListener("abort", stopAll);
+    // A read that did not end in time: each one ends, and the list waits until it has. The caller
+    // checks the stop again after this wait.
+    stopNames.abort();
+    await Promise.all([stopPrograms(), names.done]);
   }
-  terminals.forEach((entry, i) => {
-    entry.can_send = found[i];
-  });
-  return { v: 1, terminals };
 }

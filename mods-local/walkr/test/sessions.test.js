@@ -15,7 +15,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { ENTRY_LIMIT, FEEDBACK_ENTRY_LIMIT, KEPT, READER, RECORD_LIMIT, detailOf, isSessionId, listOf, mergeLists, openPlan, pageOf, readMachines, readerReply, sessionsRoot, visibleSessions, waitingCountToPublish } from "../sessions.js";
-import { formatRating, ratingStars, sessionDocument } from "../document.js";
 import { Lookup, lookupPage } from "../page.js";
 
 const execFileAsync = promisify(execFile);
@@ -80,7 +79,7 @@ function ids(read) {
 async function putFeedback(home, id, { checksum, ...change } = {}) {
   const at = "2026-01-05T00:00:00.000Z", sha = "0".repeat(64);
   const item = { itemId: "banner", kind: "component", title: "Banner", status: "open", actions: "accept-revise", summary: "s", preview: { format: "html", content: "<div></div>", contentSha256: sha }, response: null };
-  const doc = { schema: "walkr-feedback-session", version: 1, sessionId: id, createdAt: at, updatedAt: at, revision: 1, status: "open", createAction: { actionId: "a", requestSha256: sha, at }, workflow: "component-review", title: "f", brief: "b", repo: { name: "r" }, clarifications: [], items: [item], layout: "single", expandRequests: [], expandActions: [], patchActions: [], responseActions: [], lastResponseAt: null, lastResponseRevision: 0, note: null, receivedAt: null, receivedRevision: 0, outcome: null, ratings: [], ...change };
+  const doc = { schema: "walkr-feedback-session", version: 1, sessionId: id, createdAt: at, updatedAt: at, revision: 1, status: "open", createAction: { actionId: "a", requestSha256: sha, at }, workflow: "component-review", title: "f", brief: "b", repo: { name: "r" }, clarifications: [], items: [item], layout: "single", expandRequests: [], expandActions: [], patchActions: [], responseActions: [], lastResponseAt: null, lastResponseRevision: 0, note: null, receivedAt: null, receivedRevision: 0, outcome: null, ...change };
   const dir = path.join(home, ".local", ".walkr", "feedback", "sessions", id);
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   const sum = checksum ?? createHash("sha256").update(JSON.stringify(doc)).digest("hex");
@@ -218,7 +217,7 @@ async function standIn(t, answer) {
 
 const TOKEN = "fixture-token-not-real";
 // The protocol of the present Walkr server (tenant-pi packages/walkr/src/paths.js, SERVER_PROTOCOL).
-const PROTOCOL = 12;
+const PROTOCOL = 14;
 // The real server gives 64 hex digits (compare-server.js, pagePath).
 const PAGE = `/_walkr/compare/g/${"0123456789abcdef".repeat(4)}`;
 const CAPABILITIES = "/_walkr/compare/api/capabilities";
@@ -320,19 +319,19 @@ test("page refuses a record of another protocol, and a server of another pid, pr
   assert.ok(!root.seen.some((request) => request.url === PAGE_API));
 });
 
-test("page accepts a server of protocol 10, 11 or 12 and refuses an unknown one before the token", async (t) => {
-  for (const protocol of [10, 11, 12]) {
+test("page accepts a server of protocol 10, 11, 12, 13 or 14 and refuses an unknown one before the token", async (t) => {
+  for (const protocol of [10, 11, 12, 13, 14]) {
     const found = await lookup(t, { record: { protocol }, health: { protocol } });
     assert.deepEqual(found.reply, { port: found.port, path: PAGE });
   }
   // The record names an unknown or non-integer protocol: refused, and nothing is asked.
-  for (const protocol of [13, "12"]) {
-    const record = await lookup(t, { record: { protocol }, health: { protocol: 12 } });
+  for (const protocol of [15, "14"]) {
+    const record = await lookup(t, { record: { protocol }, health: { protocol: 14 } });
     assert.equal(record.reply.none, "invalid");
     assert.deepEqual(record.seen, []);
   }
   // /health names another protocol than its record, unknown or known: refused, and the token is not sent.
-  for (const [of, answered] of [[12, 13], [11, 12]]) {
+  for (const [of, answered] of [[14, 15], [13, 14]]) {
     const health = await lookup(t, { record: { protocol: of }, health: { protocol: answered } });
     assert.equal(health.reply.none, "server");
     assert.ok(health.seen.length > 0 && health.seen.every((request) => request.token === null), "no request carries the token");
@@ -447,10 +446,10 @@ registerHooks({
         export const run = () => {};
         export const appHome = () => "/nonexistent-app-home", home = () => "/nonexistent-home";
         export const machines = () => [];
-        export const readTextFile = async () => "";
-        export async function exec(program, args) {
+        export const readTextFile = async (p) => (globalThis.__walkrReadTextFile ? globalThis.__walkrReadTextFile(p) : "");
+        export async function exec(program, args, options) {
           globalThis.__walkrExec.push([program, ...args]);
-          if (globalThis.__walkrReader) return globalThis.__walkrReader(args, program);
+          if (globalThis.__walkrReader) return globalThis.__walkrReader(args, program, options);
           return { code: 0, stdout: JSON.stringify({ port: 4321, path: "/_walkr/compare/g/abcdef" }) };
         }
       `,
@@ -711,10 +710,11 @@ test("a Feedback read past its time gives the Compare answer, exit 0", async (t)
 test("a click on a waiting Feedback row opens its page only when the server proves the Compare and the Feedback folder of this home", async (t) => {
   const id = "20260105T000000Z-feedbacc0001";
   const row = { id, created: 1, updated: null, status: "open", title: null, repo: null, machine: null, feedback: true };
-  // Proven on protocol 12 and 11; another Feedback root; another Compare root; a server of protocol 10.
+  // Proven on protocol 14, 12 and 11; another Feedback root; another Compare root; a server of protocol 10.
   const other = "0".repeat(64);
   for (const [options, proven] of [
     [{}, true],
+    [{ record: { protocol: 12 }, health: { protocol: 12 } }, true],
     [{ record: { protocol: 11 }, health: { protocol: 11 } }, true],
     [{ feedbackRootId: other }, false],
     [{ rootId: other }, false],
@@ -821,89 +821,278 @@ test("the slim default form omits non-waiting sessions and keeps local waiting s
   }
 });
 
-test("detail preserves valid rating scale, omits absent or null scale, and refuses invalid scale", async (t) => {
+test("old records with ratings and Pickr rating/meaning still read without showing ratings, and non-list Feedback ratings stay refused", async (t) => {
   const home = await scratch(t);
-  const base = JSON.parse(await fixture("finished.json"));
-  await put(home, FINISHED, JSON.stringify(base));
+  const sha = "0".repeat(64);
+  // Existing Compare fixture with stored ratings reads cleanly without returning a ratings key.
+  await put(home, FINISHED, await fixture("finished.json"));
+  const oldCompare = detailOf(run(home, "detail", FINISHED), FINISHED);
+  assert.ok(oldCompare.detail);
+  assert.equal(Object.hasOwn(oldCompare.detail, "ratings"), false);
 
-  // Existing legacy fixture (value 7, no scale): scale is omitted and renders as 3 of 4 stars.
-  const legacy = detailOf(run(home, "detail", FINISHED), FINISHED);
-  assert.equal(legacy.detail.ratings.length, 1);
-  assert.equal(Object.hasOwn(legacy.detail.ratings[0], "scale"), false);
-  assert.equal(legacy.detail.ratings[0].value, 7);
-  assert.ok(sessionDocument(legacy.detail).includes("★★★☆ 3 of 4 stars"));
+  // Old Feedback record with ratings list and Pickr marks holding rating/meaning still lists; non-list ratings are refused.
+  const oldFb = "20260105T000000Z-feedbacc0010";
+  const badRatingsNull = "20260105T000000Z-feedbacc0011";
+  const badRatingsObj = "20260105T000000Z-feedbacc0012";
+  const answeredItem = {
+    itemId: "banner", kind: "component", title: "Banner", status: "open", actions: "accept-revise", summary: "s",
+    preview: { format: "html", content: "<div></div>", contentSha256: sha },
+    response: {
+      decision: "another-round",
+      pickr: [{ component: "Header", path: "div > h1", comment: "Tighten", rating: 3, meaning: "Almost" }],
+      submittedAt: "2026-01-05T00:01:00.000Z",
+    },
+  };
+  const openItem = {
+    itemId: "footer", kind: "component", title: "Footer", status: "open", actions: "accept-revise", summary: "s",
+    preview: { format: "html", content: "<footer></footer>", contentSha256: sha }, response: null,
+  };
+  await putFeedback(home, oldFb, { status: "partial", items: [answeredItem, openItem], ratings: [{ actionId: "r1", value: 4, scale: 4 }] });
+  await putFeedback(home, badRatingsNull, { ratings: null });
+  await putFeedback(home, badRatingsObj, { ratings: {} });
 
-  // Valid scale: 4 entries and a null-scale legacy entry.
-  const scaledId = "20260106T010101Z-aaaaaaaaaaaa";
-  await put(home, scaledId, JSON.stringify({
-    ...base,
-    sessionId: scaledId,
-    ratings: [
-      { actionId: "r1", value: 10, scale: null, at: "2026-01-01T02:00:00.000Z" },
-      { actionId: "r2", scale: 4, value: 4, note: "Great", at: "2026-01-01T02:01:00.000Z" },
-    ],
-  }));
-  const scaled = detailOf(run(home, "detail", scaledId), scaledId);
-  assert.deepEqual(scaled.detail.ratings, [
-    { value: 10, note: null },
-    { value: 4, note: "Great", scale: 4 },
-  ]);
-  const doc = sessionDocument(scaled.detail);
-  assert.ok(doc.includes("★★★★ 4 of 4 stars") && doc.includes("Great"));
+  const read = listOf(run(home, "list"));
+  assert.ok(waitingIds(read).includes(oldFb));
+  assert.ok(!ids(read).includes(badRatingsNull) && !ids(read).includes(badRatingsObj));
+});
 
-  // Invalid scale values are refused as invalid records.
-  for (const [index, badScale] of [true, 4.5, "4", 2 ** 53, -(2 ** 53)].entries()) {
-    const id = `20260107T01010${index}Z-bbbbbbbbbbbb`;
-    await put(home, id, JSON.stringify({ ...base, sessionId: id, ratings: [{ actionId: "r", scale: badScale, value: 3 }] }));
-    assert.deepEqual(detailOf(run(home, "detail", id), id), { error: "invalid" }, `scale=${JSON.stringify(badScale)}`);
+/** Stand-in servr `/healthz` listener on 127.0.0.1. */
+async function standInServr(t, { pid, uid = process.getuid(), portOverride = null, modules = null, walkr = true } = {}) {
+  let port = 0;
+  const srv = await standIn(t, (req, res) => {
+    if (req.url === "/healthz") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        status: "ok",
+        service: "tenant-servr",
+        pid,
+        uid,
+        schema: 2,
+        port: portOverride ?? port,
+        modules: modules ?? (walkr ? ["artifactr", "walkr"] : ["artifactr"]),
+        pages: walkr ? { root: "/", walkr: "/walkr" } : { root: "/" },
+      }));
+      return;
+    }
+    res.writeHead(303, { location: "/login?next=" + encodeURIComponent(req.url) });
+    res.end();
+  });
+  port = srv.port;
+  return srv;
+}
+
+/** Runs `view.pick` on a remote waiting row using the real `walkr_read.py` for both remote and local probe runs. */
+async function pickRemote({ remoteHome, localHome, xdg = null, props = null, machine = "otherhost", id = WAITING, feedback = false }) {
+  const readerSrc = await fs.readFile(reader, "utf8");
+  globalThis.__walkrExec = [];
+  globalThis.__walkrReadTextFile = async () => readerSrc;
+  globalThis.__walkrProps = props;
+  globalThis.__walkrReader = async (args, _program, options) => {
+    const onRemote = options?.on === machine;
+    const env = { HOME: onRemote ? remoteHome : localHome, PATH: process.env.PATH ?? "" };
+    if (onRemote && xdg !== null) env.XDG_CONFIG_HOME = xdg;
+    const pyArgs = onRemote ? args : [args[0], reader, ...args.slice(2)];
+    const { stdout } = await execFileAsync(python, pyArgs, { env, encoding: "utf8", timeout: 15_000 });
+    return { code: 0, stdout };
+  };
+  const spawned = [], opened = [];
+  const cx = {
+    notify() {},
+    spawn(work) { spawned.push(work); },
+    timer: { after: () => ({ cancel() {} }), every: () => ({ cancel() {} }) },
+    open_url(url) { opened.push(url); },
+  };
+  const row = { id, created: 1, updated: null, status: "open", title: "Remote", repo: "r", machine, ...(feedback ? { feedback: true } : {}) };
+  const view = await railView(cx, [row]);
+  try {
+    view.pick(row, true, cx);
+    for (const work of spawned.splice(0)) await work(cx);
+    return { opened };
+  } finally {
+    view.close();
+    globalThis.__walkrReadTextFile = undefined;
+    globalThis.__walkrReader = undefined;
+    globalThis.__walkrProps = undefined;
+  }
+}
+
+test("remote waiting row opens through a proven forward; other facts, no answer, or a non-loopback forward open nothing", async (t) => {
+  const localHome = await scratch(t);
+  const remote = await serve(t);
+  const remoteServr = await standInServr(t, { pid: 4001 });
+  const otherServr = await standInServr(t, { pid: 9999, portOverride: remoteServr.port });
+  // Configure remote servr port so `route` sees the stand-in servr.
+  const cfgDir = path.join(remote.home, ".config", "tenant-servr");
+  await fs.mkdir(cfgDir, { recursive: true });
+  await fs.writeFile(path.join(cfgDir, "config.json"), JSON.stringify({ port: remoteServr.port }));
+
+  // Closed loopback port for the "no answer" check.
+  const closed = net.createServer();
+  await new Promise((resolve) => closed.listen(0, "127.0.0.1", resolve));
+  const closedPort = closed.address().port;
+  await new Promise((resolve) => closed.close(resolve));
+
+  // Proven forward opens the remote page path on the forward origin.
+  const proven = await pickRemote({
+    remoteHome: remote.home,
+    localHome,
+    props: { forwards: { otherhost: `http://127.0.0.1:${remoteServr.port}` } },
+  });
+  assert.deepEqual(proven.opened, [`http://127.0.0.1:${remoteServr.port}${PAGE}#${WAITING}`]);
+
+  // Forward reaching another server (other pid) opens nothing and mints no grant.
+  remote.seen.length = 0;
+  const wrongServer = await pickRemote({
+    remoteHome: remote.home,
+    localHome,
+    props: { forwards: { otherhost: `http://127.0.0.1:${otherServr.port}` } },
+  });
+  assert.deepEqual(wrongServer.opened, []);
+  assert.equal(remote.seen.some((req) => req.url === PAGE_API), false);
+
+  // Forward with no answer opens nothing and mints no grant.
+  remote.seen.length = 0;
+  const noAnswer = await pickRemote({
+    remoteHome: remote.home,
+    localHome,
+    props: { forwards: { otherhost: `http://127.0.0.1:${closedPort}` } },
+  });
+  assert.deepEqual(noAnswer.opened, []);
+  assert.equal(remote.seen.some((req) => req.url === PAGE_API), false);
+
+  // Non-loopback or non-http or path-bearing forward settings open nothing and mint no grant.
+  for (const bad of [
+    "https://127.0.0.1:16790",
+    "http://example.test:16790",
+    "http://127.0.0.1:16790/walkr",
+  ]) {
+    remote.seen.length = 0;
+    const refused = await pickRemote({
+      remoteHome: remote.home,
+      localHome,
+      props: { forwards: { otherhost: bad } },
+    });
+    assert.deepEqual(refused.opened, [], String(bad));
+    assert.equal(remote.seen.some((req) => req.url === PAGE_API), false, String(bad));
   }
 });
 
-test("sessionDocument renders scale 4 whole stars, converts legacy 1-10 ratings, and handles unknown scales safely", () => {
-  assert.deepEqual(
-    [1, 2, 3, 4].map((value) => formatRating(value, 4)),
-    ["★☆☆☆ 1 of 4 stars", "★★☆☆ 2 of 4 stars", "★★★☆ 3 of 4 stars", "★★★★ 4 of 4 stars"],
-  );
-  // Matches tenant-pi compare-stars.js legacyStars = [null, 1, 1, 2, 2, 3, 3, 3, 3, 3, 4].
-  const expectedLegacy = [null, 1, 1, 2, 2, 3, 3, 3, 3, 3, 4];
-  for (let value = 1; value <= 10; value += 1) {
-    assert.equal(ratingStars(value, undefined), expectedLegacy[value], `undefined scale value=${value}`);
-  }
-  assert.equal(formatRating(10, null), "★★★★ 4 of 4 stars");
-
-  // Out-of-range values and unrecognized scales never throw and render "Not rated".
-  for (const [value, scale] of [[0, 4], [5, 4], [-1, 4], [2.5, 4], [0, undefined], [11, undefined], [3, 5], [3, 10], [3, 0], [3, "4"]]) {
-    assert.equal(formatRating(value, scale), "Not rated", `value=${value} scale=${scale}`);
-  }
-  const md = sessionDocument({
-    id: FINISHED,
-    title: "Ratings check",
-    workflow: "fixture",
-    status: "submitted",
-    created: null,
-    brief: "Brief",
-    clarifications: [],
-    clarificationsOmitted: 0,
-    options: [],
-    optionsOmitted: 0,
-    result: null,
-    outcome: null,
-    ratings: [
-      { value: 3, scale: 5, note: null },
-      { value: 5, scale: 4, note: null },
-      { value: 7, note: null },
-      { value: 2, scale: 4, note: "Ok" },
-    ],
-    ratingsTotal: 4,
+test("forward listener ownership rejects another user or malformed /proc/net/tcp, and differing servr modules reject the match", async (t) => {
+  const home = await scratch(t);
+  const checkScript = `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("walkr_read", sys.argv[1])
+r = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(r)
+h4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+h6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
+lo4, any4 = r.ipv4_hex("127.0.0.1"), r.ipv4_hex("0.0.0.0")
+lo6, any6 = r.ipv6_hex("::1"), r.ipv6_hex("::")
+row4 = lambda ip, port, uid: f"   0: {ip}:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 {uid} 0 1"
+row6 = lambda ip, port, uid: f"   0: {ip}:{port:04X} 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 {uid} 0 1"
+print(json.dumps({
+    "own": r.check_listener_tables(h4 + "\\n" + row4(lo4, 16790, 1000), h6, "127.0.0.1", 16790, 1000),
+    "other": r.check_listener_tables(h4 + "\\n" + row4(lo4, 16790, 2000), h6, "127.0.0.1", 16790, 1000),
+    "dualOther": r.check_listener_tables(h4 + "\\n" + row4(lo4, 16790, 1000), h6 + "\\n" + row6(any6, 16790, 2000), "127.0.0.1", 16790, 1000),
+    "localhostOther6": r.check_listener_tables(h4 + "\\n" + row4(lo4, 16790, 1000), h6 + "\\n" + row6(lo6, 16790, 2000), "localhost", 16790, 1000),
+    "none": r.check_listener_tables(h4 + "\\n" + row4(any4, 6790, 1000), h6, "127.0.0.1", 16790, 1000),
+    "bad": r.check_listener_tables("broken header", h6, "127.0.0.1", 16790, 1000),
+}))
+`;
+  const out = spawn(["-I", "-B", "-c", checkScript, reader], home);
+  assert.equal(out.status, 0);
+  assert.deepEqual(JSON.parse(out.stdout), {
+    own: "ok",
+    other: "refused",
+    dualOther: "refused",
+    localhostOther6: "refused",
+    none: "none",
+    bad: "refused",
   });
-  const lines = md.split("\n").filter((line) => line.length > 0);
-  const head = lines.indexOf("## Ratings");
-  assert.deepEqual(lines.slice(head, head + 6), [
-    "## Ratings",
-    "★★☆☆ 2 of 4 stars",
-    "Ok",
-    "★★★☆ 3 of 4 stars",
-    "Not rated",
-    "Not rated",
-  ]);
+
+  // Same pid/uid/port/schema with different sorted `modules` opens nothing and mints no grant.
+  const remote = await serve(t);
+  const remoteServr = await standInServr(t, { pid: 4003, modules: ["walkr", "artifactr"] });
+  const otherModules = await standInServr(t, { pid: 4003, portOverride: remoteServr.port, modules: ["walkr"] });
+  const cfgDir = path.join(remote.home, ".config", "tenant-servr");
+  await fs.mkdir(cfgDir, { recursive: true });
+  await fs.writeFile(path.join(cfgDir, "config.json"), JSON.stringify({ port: remoteServr.port }));
+  remote.seen.length = 0;
+  const mismatch = await pickRemote({
+    remoteHome: remote.home,
+    localHome: home,
+    props: { forwards: { otherhost: `http://127.0.0.1:${otherModules.port}` } },
+  });
+  assert.deepEqual(mismatch.opened, []);
+  assert.equal(remote.seen.some((req) => req.url === PAGE_API), false);
+});
+
+test("publicOrigin wins over walkrPublicOrigin; an invalid publicOrigin opens nothing with no fallback to old key or forward", async (t) => {
+  const localHome = await scratch(t);
+  const remote = await serve(t);
+  const remoteServr = await standInServr(t, { pid: 4002 });
+  const cfgDir = path.join(remote.home, ".config", "tenant-servr");
+  const cfgPath = path.join(cfgDir, "config.json");
+  await fs.mkdir(cfgDir, { recursive: true });
+  const props = { forwards: { otherhost: `http://127.0.0.1:${remoteServr.port}` } };
+
+  // publicOrigin wins over walkrPublicOrigin and over a configured forward.
+  await fs.writeFile(cfgPath, JSON.stringify({
+    port: remoteServr.port,
+    publicOrigin: "https://New.Example.Test",
+    walkrPublicOrigin: "https://old.example.test",
+  }));
+  const both = await pickRemote({ remoteHome: remote.home, localHome, props });
+  assert.deepEqual(both.opened, [`https://new.example.test${PAGE}#${WAITING}`]);
+
+  // walkrPublicOrigin applies when publicOrigin is absent.
+  await fs.writeFile(cfgPath, JSON.stringify({
+    port: remoteServr.port,
+    walkrPublicOrigin: "https://Old.Example.Test:8443",
+  }));
+  const oldOnly = await pickRemote({ remoteHome: remote.home, localHome, props });
+  assert.deepEqual(oldOnly.opened, [`https://old.example.test:8443${PAGE}#${WAITING}`]);
+
+  // Invalid publicOrigin opens nothing: no fallback to walkrPublicOrigin or to the proven forward.
+  for (const bad of [
+    "http://bad.example.test",
+    "https://localhost",
+    "https://bad.example.test/walkr",
+  ]) {
+    remote.seen.length = 0;
+    await fs.writeFile(cfgPath, JSON.stringify({
+      port: remoteServr.port,
+      publicOrigin: bad,
+      walkrPublicOrigin: "https://old.example.test",
+    }));
+    const rejected = await pickRemote({ remoteHome: remote.home, localHome, props });
+    assert.deepEqual(rejected.opened, [], String(bad));
+    assert.equal(remote.seen.some((req) => req.url === PAGE_API), false, String(bad));
+  }
+
+  // Explicit null publicOrigin wins over walkrPublicOrigin (no public page) and lets the proven forward run.
+  await fs.writeFile(cfgPath, JSON.stringify({
+    port: remoteServr.port,
+    publicOrigin: null,
+    walkrPublicOrigin: "https://old.example.test",
+  }));
+  const nullPublic = await pickRemote({ remoteHome: remote.home, localHome, props });
+  assert.deepEqual(nullPublic.opened, [`http://127.0.0.1:${remoteServr.port}${PAGE}#${WAITING}`]);
+
+  // $XDG_CONFIG_HOME overrides ~/.config, and a symlinked config.json is refused with no fallback to forward.
+  const xdg = path.join(remote.home, "xdg-cfg");
+  const xdgDir = path.join(xdg, "tenant-servr");
+  await fs.mkdir(xdgDir, { recursive: true });
+  await fs.writeFile(path.join(xdgDir, "config.json"), JSON.stringify({ publicOrigin: "https://xdg.example.test" }));
+  const fromXdg = await pickRemote({ remoteHome: remote.home, localHome, xdg, props });
+  assert.deepEqual(fromXdg.opened, [`https://xdg.example.test${PAGE}#${WAITING}`]);
+
+  remote.seen.length = 0;
+  const target = path.join(remote.home, "outside-config.json");
+  await fs.writeFile(target, JSON.stringify({ publicOrigin: "https://evil.example.test" }));
+  await fs.rm(path.join(xdgDir, "config.json"));
+  await fs.symlink(target, path.join(xdgDir, "config.json"));
+  const linked = await pickRemote({ remoteHome: remote.home, localHome, xdg, props });
+  assert.deepEqual(linked.opened, []);
+  assert.equal(remote.seen.some((req) => req.url === PAGE_API), false);
 });

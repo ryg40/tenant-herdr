@@ -167,7 +167,7 @@ export function promptPreview(turn, sent = null) {
   const displayText = split ? split.displayText : fullText;
   const lines = displayText ? displayText.split("\n").map((l) => l.trim()).filter(Boolean) : [];
   const rawFirst = lines[0] ?? (split?.paths?.length ? imageDisplayName(split.paths[0]) : "");
-  const firstLine = plainLine(rawFirst) || (sender ? `Message from ${noteSender(sender)}` : "(empty prompt)");
+  const firstLine = plainLine(rawFirst) || (sender ? `Message from ${noteSender(sender)}` : (turn?.notice ? plainLine(turn.notice) : "(empty prompt)"));
   return { firstLine, sender, fullText };
 }
 
@@ -317,17 +317,18 @@ export function foldedEntries(turns) {
 
   for (const turn of turns) {
     if (!turn) continue;
-    if (turn.notice) {
-      if (turn.notice === "Background task ended") continue;
-      entries.push({ kind: "notice", id: `notice:${turn.id}`, turn, text: turn.notice });
-      continue;
-    }
     const items = Array.isArray(turn.items) ? turn.items : [];
     const toolItems = items.filter((it) => it && it.kind === "tool");
     const textItems = items.filter((it) => it && it.kind === "text" && it.text);
     const thinkingItems = items.filter((it) => it && it.kind === "thinking" && it.text);
-    const hasPrompt = Boolean(turn.hcNote || turn.hcFrom || turn.user || turn.rawUser);
     const hasOutput = toolItems.length > 0 || textItems.length > 0 || thinkingItems.length > 0 || Boolean(turn.reply);
+    if (turn.notice) {
+      if (turn.notice !== "Background task ended") {
+        entries.push({ kind: "notice", id: `notice:${turn.id}`, turn, text: turn.notice });
+      }
+      if (!hasOutput) continue;
+    }
+    const hasPrompt = Boolean(turn.hcNote || turn.hcFrom || turn.user || turn.rawUser);
     if (!hasPrompt && !hasOutput) continue;
     if (hasPrompt && !hasOutput && turn.isOwner && SYSTEM_NOISE_RE.test(turn.rawUser ?? turn.user ?? "")) continue;
 

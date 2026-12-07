@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Claude Code hook of chat-pane (SessionStart and SessionEnd): the Claude Code twin of pi-session.js.
+"""Claude Code hook of chat-pane (SessionStart, SessionEnd and PreToolUse on AskUserQuestion): the Claude Code twin of pi-session.js.
 
 On SessionStart it writes the OSC 7501 child record desktop-chat with the session ID (title) and
-the transcript path (msg) to Claude Code's terminal; on SessionEnd it clears the record. The root
+the transcript path (msg) to Claude Code's terminal; on SessionEnd it clears the record. On
+PreToolUse (matcher AskUserQuestion) it does nothing (`record()` returns None, prints nothing,
+exits 0), so it does not change the permission flow of the tool; Claude Code writes a waiting
+question into its session file only with a matching PreToolUse hook (Claude Code 2.1.337). The root
 record (Claude Code's own working/done/idle report) stays as it is. Desktop Chat checks the
 record before each follow-up (`hc send --if-record desktop-chat=<id>`), and finds a Claude Code
 that it did not start by it.
@@ -38,7 +41,8 @@ Settings (`scripts/mods-local claude-hook --config DIR --apply` adds them; the c
 the menu passes it, a ' in the path as '\''):
   "hooks": {
     "SessionStart": [{"hooks": [{"type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'"}]}],
-    "SessionEnd":   [{"hooks": [{"type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'"}]}]
+    "SessionEnd":   [{"hooks": [{"type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'"}]}],
+    "PreToolUse":   [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'"}]}]
   }
 """
 import base64

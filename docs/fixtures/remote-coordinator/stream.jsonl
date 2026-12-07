@@ -1,0 +1,6 @@
+{"type":"hello","seq":1,"v":1,"address":"otherhost/t2a","agent":"claude-code","can_send":true,"read_only_reason":null,"limits":{"line_bytes":262144,"command_bytes":65536}}
+{"type":"session.snapshot","seq":2,"session":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01","state":"blocked","kind":"question","model":"demo-model-1","thinking":null,"cwd":"/work/remote-demo","turns_total":1,"turns_sent":1,"first_turn":1}
+{"type":"turn.start","seq":3,"turn":1,"at":1768467604000,"user":{"text":"Run the demo check.","from":"owner","hc_from":null,"hc_note":null},"notice":null}
+{"type":"message","seq":4,"turn":1,"item":"text:1:1","role":"assistant","text":"Pick one check to run.","at":1768467606000}
+{"type":"question.open","seq":5,"turn":1,"item":"tool:call-1","questions":[{"question":"Which check should run?","header":"Check","multi_select":false,"options":[{"label":"Unit","description":"Run unit checks.","preview":null},{"label":"Lint","description":"Run lint checks.","preview":null}]}]}
+{"type":"session.ready","seq":6,"session":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01"}

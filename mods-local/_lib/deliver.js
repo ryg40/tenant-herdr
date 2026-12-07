@@ -86,11 +86,13 @@ async function checkOnce({ target, expect, verify, current }) {
  *   types only while they all still hold.
  * - expect: { path, fileId } of the verified session file, or { noFileYet: true, piMissingPath }
  *   for the first message to a Pi terminal with a session record whose file does not exist yet.
+ * - plan(now): the conditions for `send` from the bound target now, or null (nothing goes);
+ *   deliveryPlan by default. The question answer of the chat bridge gives questionKeyCondition.
  * Returns { sent: false } when a check fails (nothing was sent), else { sent: true, result }.
  */
-export async function deliverChecked({ target, text, expect, verify, current, send }) {
+export async function deliverChecked({ target, text, expect, verify, current, send, plan: planOf = deliveryPlan }) {
   const now = await checkOnce({ target, expect, verify, current });
-  const plan = now ? deliveryPlan(now) : null;
+  const plan = now ? planOf(now) : null;
   if (!plan) return { sent: false };
   return { sent: true, result: await send(now.address, text, plan) };
 }

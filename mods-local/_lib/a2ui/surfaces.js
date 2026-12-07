@@ -11,11 +11,31 @@
 //
 // The stream has limits of its own (STREAM_LIMITS), apart from those of one call: the surfaces
 // that one connection holds, and the size and depth of each data model after a write.
+//
+// With `{ keepUnsent: true }`, each surface keeps two layers: the producer model (`producerData`,
+// built from producer messages and non-keyed local edits, never keyed local text) and the draft
+// map (`unsent`: `walkr_draftKey -> { text, seq, inFlight, path }`, at most MAX_DRAFTS = 32 entries).
+// At each commit, local edit, tab switch and send clear/failure, the shown model (`surface.data`)
+// is computed as `producerData` plus an overlay: a key overlays only when exactly one reachable
+// editable TextField (counting only the selected child of each Tabs) has that key AND its bound
+// path neither equals, covers, nor is covered by the path of any other reachable bound TextField,
+// and its draft is not in flight (with the same max-length and stream-limit checks as writeInput();
+// a refused overlay logs one line and drops that draft). Keyed editable fields blocked by that rule
+// are recorded in `surface.blockedInputs` so tree.js draws them read-only while their drafts stay
+// kept. A path bound by no eligible field shows the producer value.
+// Keys without a draft are not stored, and an input without `walkr_draftKey` is not kept in the
+// draft map. A draft is dropped at a deleteSurface without a same-frame createSurface, at a
+// reconnect (clear), at a non-root updateDataModel whose path covers or is covered by its current
+// or last bound path (also while the field is hidden), when a new key would pass MAX_DRAFTS (in
+// priority order: detached idle, detached in-flight, reachable non-overlaid idle, reachable
+// non-overlaid in-flight; oldest edit first within each tier, with one log line), or when a Button
+// action carrying its bound path with the draft text of that seq succeeds (clearing rebuilds the
+// overlay and syncs editors immediately; while that send is in flight, replies do not overlay it;
+// on failure it becomes unsent again; a newer edit survives).
 import {
-  A2UI_LIMITS, A2UI_MAX_LENGTH, A2UI_VERSION, Refusal, boundPath, envelope, isFormat,
+  A2UI_DRAFT_KEY, A2UI_LIMITS, A2UI_MAX_LENGTH, A2UI_VERSION, Refusal, boundPath, envelope, isFormat,
   isObject, newBudget, normalize, plain, review, textOf,
 } from "./a2ui-core.js";
-import { isRating } from "./compare-stars.js";
 import { clipLine, failingRule, nodes, surfaceTree } from "./tree.js";
 import { checkTemplates, covers, frozen, pathsOf, readAt, readField, removeAt, resolve, writeAt } from "./paths.js";
 
@@ -29,6 +49,8 @@ export { inputText, removeAt } from "./paths.js";
  * from an input, and the JSON bytes of one action.
  */
 export const STREAM_LIMITS = Object.freeze({ surfaces: 8, modelBytes: 64 * 1024, modelDepth: 32, actionBytes: 16 * 1024 });
+/** Maximum unsent keyed drafts kept per surface when `keepUnsent` is enabled. */
+export const MAX_DRAFTS = 32;
 // The pointer of updateDataModel, as in the copied core (a2ui-core.js:105): review() checks it there, and this module
 // applies the data messages itself.
 const POINTER = /^(?:\/(?:[^~/]|~[01])*)*$/;
@@ -62,6 +84,258 @@ function namedIds(raw) {
 
 // A component that the tree names and that has not come yet stands in as a leaf for the check of the core.
 const stubOf = (id) => (id === "root" ? { id, component: "Column", children: [] } : { id, component: "Divider" });
+let unsentSeq = 0;
+const defaultLog = (line) => {
+  if (typeof console?.warn === "function") console.warn(line);
+  else if (typeof console?.log === "function") console.log(line);
+};
+const sameValue = (a, b) => a === b
+  || (a !== null && b !== null && typeof a === "object" && typeof b === "object" && JSON.stringify(a) === JSON.stringify(b));
+
+const draftKeyOf = (component) => {
+  if (component?.component !== "TextField" || component.variant === "number") return null;
+  const key = component["@metadata"]?.extensions?.[A2UI_DRAFT_KEY];
+  return typeof key === "string" && key.length > 0 ? key : null;
+};
+
+const pathsOverlap = (a, b) => covers(a, b) || covers(b, a);
+
+function selectedTabChild(component, data, tabs) {
+  if (!Array.isArray(component.tabs)) return null;
+  const list = component.tabs.filter(isObject);
+  if (list.length === 0) return null;
+  const active = component["@metadata"]?.extensions?.walkr_activeTab;
+  const bound = boundPath(active, "");
+  const value = bound !== null ? readAt(data, bound) : (tabs?.get(component.id) ?? 0);
+  const selected = Number.isInteger(value) && value >= 0 && value < list.length ? value : 0;
+  const child = list[selected]?.child;
+  return typeof child === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(child) ? child : null;
+}
+
+// The child component IDs reachable in a draw of `component` (Tabs visits only its selected child).
+function reachableChildIds(component, data, tabs) {
+  if (!isObject(component)) return [];
+  if (component.component === "Tabs") {
+    const child = selectedTabChild(component, data, tabs);
+    return child ? [child] : [];
+  }
+  const ids = [];
+  if (component.component === "Card" || component.component === "Button") ids.push(component.child);
+  else if (Array.isArray(component.children)) ids.push(...component.children);
+  return ids.filter((id) => typeof id === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(id));
+}
+
+// Reachable bound TextField components (counting only the selected child of each Tabs):
+// - byKey: Map<draftKey, Array<{ component, path }>>
+// - fields: Array<{ component, path, key }>
+function reachableTextFields(components, data, tabs) {
+  const byKey = new Map();
+  const fields = [];
+  if (!components.has("root")) return { byKey, fields };
+  const seen = new Set();
+  const stack = ["root"];
+  while (stack.length) {
+    const id = stack.pop();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const component = components.get(id);
+    if (!component) continue;
+    if (component.component === "TextField") {
+      const path = boundPath(component.value, "");
+      if (path !== null) {
+        const key = draftKeyOf(component);
+        fields.push({ component, path, key });
+        if (key !== null) {
+          let list = byKey.get(key);
+          if (!list) { list = []; byKey.set(key, list); }
+          list.push({ component, path });
+        }
+      }
+    }
+    const ids = reachableChildIds(component, data, tabs);
+    for (let i = ids.length - 1; i >= 0; i -= 1) stack.push(ids[i]);
+  }
+  return { byKey, fields };
+}
+
+// Reachable keyed TextFields, the subset eligible for overlay (exactly one editable field for its
+// key and no path overlap with any other reachable bound TextField), and the IDs of blocked fields.
+function overlayFields(components, baseData, tabs) {
+  const { byKey, fields } = reachableTextFields(components, baseData, tabs);
+  const baseView = { data: baseData };
+  const editableByKey = new Map();
+  const blockedIds = new Set();
+  for (const [key, list] of byKey) {
+    const editable = list.filter(({ component }) => !frozen(baseView, component));
+    if (editable.length === 0) continue;
+    const allowed = editable.length === 1
+      && !fields.some((other) => other.component !== editable[0].component && pathsOverlap(editable[0].path, other.path));
+    if (allowed) editableByKey.set(key, editable[0]);
+    else for (const { component } of editable) blockedIds.add(component.id);
+  }
+  return { byKey, editableByKey, blockedIds };
+}
+
+function pickEvictionVictim(drafts, byKey, editableByKey) {
+  const pickOldest = (pred) => {
+    let bestKey = null, bestSeq = Infinity;
+    for (const [k, entry] of drafts) {
+      if (!pred(k, entry)) continue;
+      if (entry.seq < bestSeq) { bestSeq = entry.seq; bestKey = k; }
+    }
+    return bestKey;
+  };
+  return pickOldest((k, e) => !byKey.has(k) && e.inFlight === 0)
+    ?? pickOldest((k) => !byKey.has(k))
+    ?? pickOldest((k, e) => !editableByKey.has(k) && e.inFlight === 0)
+    ?? pickOldest((k) => !editableByKey.has(k));
+}
+
+// Computes the shown model = baseData + overlay of eligible editable keyed drafts, staying within `limits`.
+// In non-strict mode (commit/tab/send), a draft that exceeds limits or fails writeAt is logged and dropped;
+// in strict mode (local edit), any refusal returns `{ ok: false }` without logging or dropping.
+function buildOverlay(surface, baseData, drafts, limits, { log = null, strict = false } = {}) {
+  const { byKey, editableByKey, blockedIds } = overlayFields(surface.components, baseData, surface.tabs);
+  if (drafts.size === 0) return { ok: true, data: baseData, kept: new Map(), blockedIds };
+  const kept = new Map();
+  let shown = baseData;
+  for (const [key, entry] of drafts) {
+    const listed = byKey.get(key);
+    const rememberedPath = listed
+      ? (listed.some((item) => item.path === entry.path) ? entry.path : listed[0].path)
+      : entry.path;
+    if (entry.inFlight > 0) {
+      kept.set(key, { text: entry.text, seq: entry.seq, inFlight: entry.inFlight, path: rememberedPath });
+      continue;
+    }
+    const editable = editableByKey.get(key);
+    if (!editable) {
+      kept.set(key, { text: entry.text, seq: entry.seq, inFlight: entry.inFlight, path: rememberedPath });
+      continue;
+    }
+    const { component, path } = editable;
+    const checked = inputValue(component, entry.text);
+    if (!checked.ok) continue;
+    if (stepCount(path) > limits.modelDepth) {
+      if (strict) return { ok: false };
+      log?.(clipLine(`Surface ${surface.id}: unsent value for "${key}" at ${path} was dropped: the path has more than ${limits.modelDepth} steps.`));
+      continue;
+    }
+    if (sameValue(readAt(shown, path), checked.value)) {
+      kept.set(key, { text: plain(checked.value), seq: entry.seq, inFlight: entry.inFlight, path });
+      continue;
+    }
+    const written = tryWritePath(shown, path, checked.value, limits);
+    if (written.ok) {
+      shown = written.data;
+      kept.set(key, { text: plain(checked.value), seq: entry.seq, inFlight: entry.inFlight, path });
+    } else {
+      if (strict) return { ok: false };
+      log?.(clipLine(`Surface ${surface.id}: unsent value for "${key}" at ${path} was dropped: ${written.reason}.`));
+    }
+  }
+  return { ok: true, data: shown, kept, blockedIds };
+}
+
+// Normalizes and checks a value for an input component, as writeInput() does (max length, slider rules).
+function inputValue(component, value) {
+  let next = value;
+  if (component.component === "TextField") {
+    next = String(value);
+    const limit = component["@metadata"]?.extensions?.[A2UI_MAX_LENGTH];
+    if (Number.isInteger(limit) && next.length > limit) next = next.slice(0, limit);
+  } else if (component.component === "Slider") {
+    if (typeof value !== "number" || !Number.isFinite(value)) return { ok: false };
+  }
+  return { ok: true, value: next };
+}
+
+function fieldCarriedValue(expr, sent, isText, surface, path) {
+  const bound = boundPath(expr, "");
+  if (bound !== null) {
+    if (!covers(bound, path)) return { carried: false, value: undefined };
+    if (isText) return { carried: bound === path, value: sent };
+    return { carried: true, value: bound === path ? sent : readAt(sent, path.slice(bound.length)) };
+  }
+  if (isFormat(expr) && pathsOf(expr).some((item) => covers(item, path))) {
+    return { carried: true, value: readAt(surface.data, path) };
+  }
+  return { carried: false, value: undefined };
+}
+
+function sentUnsent(surface, componentId, message) {
+  if (!surface?.unsent || surface.unsent.size === 0) return [];
+  const event = surface.components.get(componentId)?.action?.event;
+  if (!isObject(event)) return [];
+  const ctxFields = [];
+  if (isObject(event.context)) {
+    for (const [name, expr] of Object.entries(event.context)) {
+      ctxFields.push({ expr, sent: message.action.context[name], isText: false });
+    }
+  }
+  if (event.userMessage !== undefined) {
+    ctxFields.push({ expr: event.userMessage, sent: message.action.userMessage, isText: true });
+  }
+  if (ctxFields.length === 0) return [];
+  const { editableByKey } = overlayFields(surface.components, surface.producerData, surface.tabs);
+  const carried = [];
+  for (const [key, entry] of surface.unsent) {
+    const editable = editableByKey.get(key);
+    if (!editable) continue;
+    const { path } = editable;
+    const matched = readAt(surface.data, path) === entry.text
+      && ctxFields.some(({ expr, sent, isText }) => {
+        const got = fieldCarriedValue(expr, sent, isText, surface, path);
+        return got.carried && got.value === (isText ? textOf(entry.text) : entry.text);
+      });
+    if (matched) carried.push({ key, seq: entry.seq, text: entry.text });
+  }
+  return carried;
+}
+
+function markInFlight(surface, carried) {
+  if (!surface?.unsent) return;
+  for (const { key, seq } of carried) {
+    const entry = surface.unsent.get(key);
+    if (entry && entry.seq === seq) entry.inFlight += 1;
+  }
+}
+
+function syncOverlayChange(surfaces, surface, notify) {
+  const before = surface.data;
+  surfaces.applyOverlay(surface);
+  if (!sameValue(surface.data, before)) {
+    surface.generation += 1;
+    surfaces.editors?.sync(surface.token);
+    notify();
+  }
+}
+
+function clearUnsent(surfaces, surface, carried, notify) {
+  if (!surface?.unsent) return;
+  let cleared = false;
+  for (const { key, seq, text } of carried) {
+    const entry = surface.unsent.get(key);
+    if (entry && entry.seq === seq && entry.text === text) {
+      surface.unsent.delete(key);
+      cleared = true;
+    }
+  }
+  if (cleared) syncOverlayChange(surfaces, surface, notify);
+}
+
+function releaseInFlight(surfaces, surface, carried, notify) {
+  if (!surface?.unsent) return;
+  let released = false;
+  for (const { key, seq } of carried) {
+    const entry = surface.unsent.get(key);
+    if (entry && entry.seq === seq && entry.inFlight > 0) {
+      entry.inFlight -= 1;
+      if (entry.inFlight === 0) released = true;
+    }
+  }
+  if (released) syncOverlayChange(surfaces, surface, notify);
+}
 
 /**
  * The surfaces of one connection, in the order of their creation. Each surface is `{ id, token,
@@ -71,11 +345,15 @@ const stubOf = (id) => (id === "root" ? { id, component: "Column", children: [] 
  * of an earlier draw finds it changed. `missing` lists the IDs that the tree names and that have
  * not come yet ("root" first). `error` is the last refusal, shown until a frame changes the
  * surface. `notes` holds the line under each Button, and `tabs` the selected tab of each Tabs
- * without walkr_activeTab (component ID to index), for this lifetime only.
+ * without walkr_activeTab (component ID to index), for this lifetime only. When `options.keepUnsent`
+ * is true, `unsent` tracks user edits from writeInput() by `walkr_draftKey` until dropped or sent
+ * via press(), restoring them only into editable inputs with the same key.
  */
 export class Surfaces {
-  constructor(limits = STREAM_LIMITS) {
-    this.limits = limits;
+  constructor(limits = STREAM_LIMITS, { keepUnsent = false, log = null } = {}) {
+    this.limits = limits ?? STREAM_LIMITS;
+    this.keepUnsent = Boolean(keepUnsent);
+    this.log = typeof log === "function" ? log : defaultLog;
     this.map = new Map();
     /** The one error line of the connection: a frame that names no live surface, or an unknown ID. */
     this.error = null;
@@ -141,10 +419,31 @@ export class Surfaces {
       } else if (!now?.live) return refused(`${where}.${kind}: surface "${id}" does not exist. Create it first with createSurface.`);
       let next;
       try {
-        if (kind === "createSurface") next = { live: true, fresh: true, created: index, ...this.shape(id, entry, null), data: entry.body.dataModel ?? {}, own: true };
-        else if (kind === "deleteSurface") next = { live: false };
-        else if (kind === "updateComponents") next = { ...now, ...this.shape(id, entry, now) };
-        else next = { ...now, data: this.write(now.own ? now.data : JSON.parse(JSON.stringify(now.data)), entry), own: true };
+        if (kind === "createSurface") {
+          next = {
+            live: true, fresh: true, created: index, ...this.shape(id, entry, null),
+            data: entry.body.dataModel ?? {}, own: true, tabs: new Map(),
+            droppedKeys: now?.droppedKeys ? new Set(now.droppedKeys) : new Set(),
+            authoritativePaths: now?.authoritativePaths ? new Set(now.authoritativePaths) : new Set(),
+          };
+        } else if (kind === "deleteSurface") {
+          next = { live: false, droppedKeys: now.droppedKeys, authoritativePaths: now.authoritativePaths };
+        } else if (kind === "updateComponents") {
+          next = { ...now, ...this.shape(id, entry, now) };
+        } else {
+          const written = this.write(now.own ? now.data : JSON.parse(JSON.stringify(now.data)), entry);
+          next = { ...now, data: written.data, own: true };
+          if (this.keepUnsent && written.pointer !== "") {
+            next.authoritativePaths = new Set(now.authoritativePaths);
+            next.authoritativePaths.add(written.pointer);
+            next.droppedKeys = new Set(now.droppedKeys);
+            for (const [key, list] of reachableTextFields(now.components, now.data, now.tabs).byKey) {
+              if (list.some(({ path }) => pathsOverlap(written.pointer, path))) {
+                next.droppedKeys.add(key);
+              }
+            }
+          }
+        }
         const over = next.live ? modelOver(next.data, this.limits) : null;
         if (over) throw new Refusal(`${where}.${kind}: ${over}.`);
       } catch (failure) {
@@ -159,7 +458,11 @@ export class Surfaces {
   // The staged state of a live surface, or null. Its data is shared until the first write of the frame copies it.
   liveState(id) {
     const surface = this.map.get(id);
-    return surface ? { live: true, fresh: false, created: -1, components: surface.components, missing: surface.missing, data: surface.data, own: false } : null;
+    return surface ? {
+      live: true, fresh: false, created: -1, components: surface.components, missing: surface.missing,
+      data: this.keepUnsent ? surface.producerData : surface.data, own: false, tabs: surface.tabs,
+      droppedKeys: new Set(), authoritativePaths: new Set(),
+    } : null;
   }
 
   /**
@@ -194,25 +497,67 @@ export class Surfaces {
   // the old card out; the new lifetimes come at the end in the order of their last createSurface (one card per
   // surface, in the order of creation); an update keeps its card's place.
   commit(states) {
-    for (const [id, next] of states) if (!next.live || next.fresh) this.map.delete(id);
+    const previous = new Map();
+    for (const [id, next] of states) {
+      if (next.live && this.map.has(id)) previous.set(id, this.map.get(id));
+      if (!next.live || next.fresh) this.map.delete(id);
+    }
     const order = [...states].filter(([, next]) => next.live).sort(([, a], [, b]) => (a.fresh ? a.created : -1) - (b.fresh ? b.created : -1));
     for (const [id, next] of order) {
+      const prev = previous.get(id) ?? null;
       let surface = this.map.get(id);
       if (!surface) {
         this.lifetimes += 1;
-        surface = { id, token: this.lifetimes, generation: 0, components: new Map(), data: {}, missing: [], error: null, notes: new Map(), tabs: new Map() };
+        surface = {
+          id, token: this.lifetimes, generation: 0, components: new Map(), data: {}, missing: [], error: null,
+          notes: new Map(), tabs: new Map(), unsent: this.keepUnsent ? new Map() : null,
+          producerData: this.keepUnsent ? {} : null,
+          blockedInputs: this.keepUnsent ? new Set() : null,
+          log: this.keepUnsent ? this.log : null,
+          replacedToken: this.keepUnsent && next.fresh && prev ? prev.token : null,
+        };
       }
       surface.generation += 1;
-      Object.assign(surface, { components: next.components, data: next.data, missing: next.missing, error: null });
+      if (this.keepUnsent) {
+        Object.assign(surface, {
+          components: next.components, producerData: next.data, data: next.data, missing: next.missing, error: null,
+        });
+        const prior = prev?.unsent?.size > 0 ? new Map(prev.unsent) : new Map();
+        if (prior.size > 0) {
+          for (const key of next.droppedKeys) prior.delete(key);
+          if (next.authoritativePaths.size > 0) {
+            const pointers = [...next.authoritativePaths];
+            const overlaps = (path) => pointers.some((pointer) => pathsOverlap(pointer, path));
+            for (const [key, entry] of [...prior]) {
+              if (entry.path !== null && overlaps(entry.path)) prior.delete(key);
+            }
+            for (const [key, list] of reachableTextFields(surface.components, surface.producerData, surface.tabs).byKey) {
+              if (prior.has(key) && list.some(({ path }) => overlaps(path))) prior.delete(key);
+            }
+          }
+        }
+        surface.unsent = prior;
+        this.applyOverlay(surface);
+      } else {
+        Object.assign(surface, { components: next.components, data: next.data, missing: next.missing, error: null });
+      }
       this.map.set(id, surface);
     }
     this.error = null;
     return { ok: true, errors: [], changed: [...states.keys()] };
   }
 
+  // Computes `surface.data` = `surface.producerData` + overlay of surviving keyed drafts.
+  applyOverlay(surface) {
+    const built = buildOverlay(surface, surface.producerData, surface.unsent, this.limits, { log: this.log });
+    surface.unsent = built.kept;
+    surface.data = built.data;
+    surface.blockedInputs = built.blockedIds;
+  }
+
   // One updateDataModel at the boundary of the copied core (a2ui_protocol.md, updateDataModel; agent_to_renderer.json,
   // UpdateDataModelMessage): "/" or no path is the whole model, an explicit null takes the key out, and `value` is
-  // required. Returns the next model. `data` is a copy that the frame owns.
+  // required. Returns `{ data, pointer }`. `data` is a copy that the frame owns.
   write(data, { body, where }) {
     const at = `${where}.updateDataModel`;
     if (!Object.hasOwn(body, "value")) throw new Refusal(`${at}: give "value"; null takes the key out.`);
@@ -222,11 +567,11 @@ export class Surfaces {
     if (stepCount(pointer) > this.limits.modelDepth) throw new Refusal(`${at}.path: a path has at most ${this.limits.modelDepth} steps.`);
     if (pointer === "") {
       if (!isObject(body.value)) throw new Refusal(`${at}.value: the root of the data model is a JSON object.`);
-      return body.value;
+      return { data: body.value, pointer };
     }
     const reason = body.value === null ? removeAt(data, pointer) : writeAt(data, pointer, body.value);
     if (reason) throw new Refusal(`${at}.path: ${reason}.`);
-    return data;
+    return { data, pointer };
   }
 
   // The live surface that a refused frame of one message names, or null: in a batch the failing
@@ -340,8 +685,19 @@ export async function press(surfaces, link, { surfaceId, componentId, token, gen
   const made = actionMessage(surface, componentId, { limits: surfaces.limits, editors: surfaces.editors });
   if (!made.ok) { note(made.error); return null; }
   if (!link) { note("Not sent: a check connects to nothing."); return null; }
+  const carried = sentUnsent(surface, componentId, made.message);
+  markInFlight(surface, carried);
   note("Sending…");
-  const sent = await link.send(made.message);
+  let sent = { ok: false };
+  try {
+    sent = await link.send(made.message);
+  } finally {
+    if (carried.length > 0) {
+      const live = surfaces.get(surfaceId);
+      if (sent?.ok) clearUnsent(surfaces, live, carried, notify);
+      else releaseInFlight(surfaces, live, carried, notify);
+    }
+  }
   note(sent.ok ? `Sent ${made.message.action.name} at ${made.message.action.timestamp.slice(11, 19)} UTC.` : sent.error);
   return sent.ok ? made.message : null;
 }
@@ -349,27 +705,59 @@ export async function press(surfaces, link, { surfaceId, componentId, token, gen
 /**
  * Writes the value of an input to the data model of its surface at once. Returns true when the
  * model changed (the draw stamp `generation` then counts it). A frozen input (walkr_readOnly), a
- * Slider value that is not a finite number (a rating from 1 to 10 with walkr_stars), a path of
+ * Slider value that is not a finite number, a path of
  * more than modelDepth steps, a write that the path resolver refuses and a model over the stream
  * limits change nothing: the write goes to a copy, and the copy replaces the model only when it
- * passes.
+ * passes. When `surface.unsent` is enabled (keepUnsent) and the input carries `walkr_draftKey`,
+ * records the value under that key until dropped or sent by an action whose context reads its path.
  */
 export function writeInput(surface, componentId, value, limits = STREAM_LIMITS) {
   const component = surface ? surface.components.get(componentId) : null;
   if (!component) return false;
   const path = boundPath(component.value, "");
   if (path === null || frozen(surface, component)) return false;
-  let next = value;
-  if (component.component === "TextField") {
-    next = String(value);
-    const limit = component["@metadata"]?.extensions?.[A2UI_MAX_LENGTH];
-    if (Number.isInteger(limit) && next.length > limit) next = next.slice(0, limit);
+  const checked = inputValue(component, value);
+  if (!checked.ok) return false;
+  if (!surface.unsent) return writePath(surface, path, checked.value, limits);
+  const key = draftKeyOf(component);
+  if (key !== null) {
+    const { byKey, editableByKey } = overlayFields(surface.components, surface.producerData, surface.tabs);
+    if (editableByKey.get(key)?.component !== component) return false;
+    const drafts = new Map(surface.unsent);
+    let evicted = null;
+    if (!drafts.has(key) && drafts.size >= MAX_DRAFTS) {
+      evicted = pickEvictionVictim(drafts, byKey, editableByKey);
+      if (evicted === null) {
+        (surface.log ?? defaultLog)(clipLine(`Surface ${surface.id}: unsent value for "${key}" was dropped: at most ${MAX_DRAFTS} unsent drafts per surface.`));
+        return false;
+      }
+      drafts.delete(evicted);
+    }
+    const seq = unsentSeq + 1;
+    drafts.delete(key);
+    drafts.set(key, { text: checked.value, seq, inFlight: 0, path });
+    const built = buildOverlay(surface, surface.producerData, drafts, limits, { strict: true });
+    if (!built.ok) return false;
+    unsentSeq = seq;
+    if (evicted !== null) {
+      (surface.log ?? defaultLog)(clipLine(`Surface ${surface.id}: unsent value for "${evicted}" was dropped: at most ${MAX_DRAFTS} unsent drafts per surface.`));
+    }
+    surface.unsent = built.kept;
+    surface.data = built.data;
+    surface.blockedInputs = built.blockedIds;
+    surface.generation += 1;
+    return true;
   }
-  if (component.component === "Slider") {
-    const fits = component["@metadata"]?.extensions?.walkr_stars ? isRating(value) : typeof value === "number" && Number.isFinite(value);
-    if (!fits) return false;
-  }
-  return writePath(surface, path, next, limits);
+  const baseNext = tryWritePath(surface.producerData, path, checked.value, limits);
+  if (!baseNext.ok) return false;
+  const built = buildOverlay(surface, baseNext.data, surface.unsent, limits, { strict: true });
+  if (!built.ok) return false;
+  surface.producerData = baseNext.data;
+  surface.unsent = built.kept;
+  surface.data = built.data;
+  surface.blockedInputs = built.blockedIds;
+  surface.generation += 1;
+  return true;
 }
 
 /**
@@ -392,19 +780,43 @@ export function selectTab(surface, componentId, index, limits = STREAM_LIMITS, k
   const path = boundPath(component["@metadata"]?.extensions?.walkr_activeTab, "");
   if (path === null) {
     surface.tabs.set(componentId, index);
+    if (surface.unsent) {
+      const built = buildOverlay(surface, surface.producerData, surface.unsent, limits, { log: surface.log ?? defaultLog });
+      surface.unsent = built.kept;
+      surface.data = built.data;
+      surface.blockedInputs = built.blockedIds;
+    }
     surface.generation += 1;
     return true;
   }
-  return writePath(surface, path, index, limits);
+  if (!surface.unsent) return writePath(surface, path, index, limits);
+  const baseNext = tryWritePath(surface.producerData, path, index, limits);
+  if (!baseNext.ok) return false;
+  const built = buildOverlay(surface, baseNext.data, surface.unsent, limits, { log: surface.log ?? defaultLog });
+  surface.producerData = baseNext.data;
+  surface.unsent = built.kept;
+  surface.data = built.data;
+  surface.blockedInputs = built.blockedIds;
+  surface.generation += 1;
+  return true;
+}
+
+function tryWritePath(data, path, value, limits) {
+  if (stepCount(path) > limits.modelDepth) return { ok: false, reason: `the path has more than ${limits.modelDepth} steps` };
+  const copy = JSON.parse(JSON.stringify(data));
+  const pathErr = writeAt(copy, path, value);
+  if (pathErr !== null) return { ok: false, reason: pathErr };
+  const over = modelOver(copy, limits);
+  if (over !== null) return { ok: false, reason: over };
+  return { ok: true, data: copy };
 }
 
 // One write of the panel to the data model: on a copy, which replaces the model only when the path resolver takes the
 // path and the model stays within the stream limits.
 function writePath(surface, path, value, limits) {
-  if (stepCount(path) > limits.modelDepth) return false;
-  const data = JSON.parse(JSON.stringify(surface.data));
-  if (writeAt(data, path, value) !== null || modelOver(data, limits) !== null) return false;
-  surface.data = data;
+  const next = tryWritePath(surface.data, path, value, limits);
+  if (!next.ok) return false;
+  surface.data = next.data;
   surface.generation += 1;
   return true;
 }

@@ -35,7 +35,7 @@ Feedback sessions: the native part of the earlier app's Walkr section, with no w
   session is stored.
 - **A waiting session:** when the Walkr server of this home runs, a click
   opens its private Compare page in the system browser (`cx.open_url`).
-- **A Feedback session** (Walkr Feedback mode, server protocol 11 or 12): a
+- **A Feedback session** (Walkr Feedback mode, server protocol 11, 12, 13 or 14): a
   waiting one (`status` `open` or `partial`) of this computer is a waiting
   row when the Walkr server can read its record (see "What it reads"). A
   click opens the same private page with its ID, after the server proves
@@ -48,8 +48,7 @@ Feedback sessions: the native part of the earlier app's Walkr section, with no w
   waiting session of this computer, as a click on its row does (see "The
   rail button" below).
 - **A saved session (`props.full: true`):** a click on a History row shows it
-  here as a Markdown document (brief, questions, options, pick, outcome,
-  ratings). `←` goes back.
+  here as a Markdown document (brief, questions, options, pick, outcome). `←` goes back.
 - **Look:** with a `-hairline` theme (such as `obsidian-hairline`), the panel
   draws the Obsidian Hairline shapes from `../_lib/look.js`; with every other
   theme, it draws the Tokyo Pill look.
@@ -59,12 +58,69 @@ Feedback sessions: the native part of the earlier app's Walkr section, with no w
 The list holds the sessions of this computer and of each other machine of
 the app whose core answers (at most 8). On another machine the reader runs
 through herdr-core from its text (`python3 -I -c <text> list`), in the home
-of that machine, with the same checks; only `list` and `detail` run there.
-A row of another machine shows its name. A saved session of another machine
-opens here as a document. A waiting session of another machine opens no
-page: its page is on the loopback address of that machine, so the row says
-where it waits. A machine whose read fails gets one line. A failed read of
-this computer keeps its last rows beside the lists of the other machines.
+of that machine, with the same checks (`list`, `detail`, `route`, and `page`
+only after a route is chosen). A row of another machine shows its name. A
+saved session of another machine opens here as a document. A machine whose
+read fails gets one line. A failed read of this computer keeps its last rows
+beside the lists of the other machines.
+
+A click on a waiting row of another machine (Linux and macOS only, as the
+reader) picks a route in this order, without running `servr walkr-url` and
+without deriving an origin from the machine name:
+
+1. **Public origin:** `route` reads `$XDG_CONFIG_HOME/tenant-servr/config.json`
+   (else `~/.config/tenant-servr/config.json`) without following links for
+   `publicOrigin`, else `walkrPublicOrigin` (`publicOrigin` wins; an invalid
+   value stops with no fallback to `walkrPublicOrigin` or to a forward). When
+   valid, `page` (or `page feedback`) runs on that machine and the panel opens
+   `<public origin><path>#<session id>`.
+2. **Proven local forward:** when no public origin is configured, the block's
+   optional `props.forwards` map names a loopback `http://` origin per machine
+   (`127.0.0.1`, `localhost` or `[::1]` with a port and no path), for example:
+
+   ```json
+   "props": {
+     "forwards": {
+       "otherhost": "http://127.0.0.1:16790"
+     }
+   }
+   ```
+
+   Before `page` runs on the remote machine, `probe <origin> <remote port>` on
+   this computer checks `/healthz` of `servr` through the forward with
+   `Host: 127.0.0.1:<remote port>` and no page path or token. On Linux it
+   accepts a match only when the listening socket on the forward port belongs
+   to the current user (`/proc/net/tcp` and `/proc/net/tcp6`); where
+   `/proc/net/tcp` does not exist (macOS), it compares `/healthz` identity
+   facts (`port`, `pid`, `uid`, `schema`, sorted `modules`) without checking
+   the local socket owner. Only when those identity facts equal what `route`
+   saw on that machine does the panel ask that machine for the page grant and
+   open `<forward origin><path>#<session id>`. Because `servr` treats a
+   forwarded loopback request as local, a forward to `servr` needs one browser
+   login at `<forward origin>/login` (setting the session cookie on that
+   origin) before `servr` passes `/_walkr/compare/g/<hex>` to Walkr.
+3. **Note:** otherwise no page opens and the row shows the cause (no public
+   page and no forward, invalid forward setting, forward does not answer,
+   forward reaches another server, invalid or refused servr config, or Walkr
+   not running there).
+
+To keep an SSH forward on Linux, add a systemd user unit (for example
+`~/.config/systemd/user/walkr-otherhost-forward.service`):
+
+```ini
+[Unit]
+Description=SSH forward of Walkr via servr: 127.0.0.1:16790 to otherhost (walkr mod of Herdr)
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=15 -L 127.0.0.1:16790:127.0.0.1:6790 otherhost
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+```
 
 The first row comes from `servr --json status`, which the panel runs
 when it starts, every 60 seconds and after a click (`servr` on the
@@ -80,8 +136,8 @@ as `python3 -I <app folder>/mods/walkr/walkr_read.py COMMAND`, so install
 the mod as `mods/walkr`. Beside `python3` (running `walkr_read.py`) and
 `servr`, the host can start `hc` (for reads on other machines) and the
 system opener behind `cx.open_url` (when opening a link or waiting row). The
-Python reader's commands are `list`, `detail <session id>`, `page` and `page
-feedback`. It
+Python reader's commands are `list`, `detail <session id>`, `page`, `page
+feedback`, `route` and `probe <origin> <port>`. It
 takes no path; it checks the ID itself. When `python3` or the
 reader is missing, the panel says so in one line and reads nothing.
 
@@ -108,12 +164,15 @@ reader is missing, the panel says so in one line and reads nothing.
   `partial`, the whole record is read: its `checksum` must be the SHA-256
   of the JSON text of its other fields as the server writes it, with
   `schema` `walkr-feedback-session`, `version` 1, the `sessionId` of its
-  folder, `items`, `ratings` and `expandRequests` of the shapes that the
+  folder, `items`, optional `ratings` (a list when present; absent in protocol 13 and 14)
+  and `expandRequests` of the shapes that the
   server's summary of the session needs, and `clarifications` a list of
   objects, which the page reads when it loads the session. The reader checks
   what the store checks and these named shapes, not all that the page
   reads: a hand-made record with a valid checksum can still fail on the
-  page. A record that the reader cannot check exactly gives no row: a
+  page. Compare detail reads ignore a stored `ratings` field of any shape
+  because the app no longer uses it, while Feedback still refuses a present
+  non-list `ratings`. A record that the reader cannot check exactly gives no row: a
   number that is not a whole number below 2^53, a string that is not valid
   Unicode, a nesting deeper than Python reads, or a record over 16 MiB. The server writes no such number or
   nesting, and such a string only when a request holds one.
@@ -159,16 +218,17 @@ the owner of the port. The lookup reads no Linux-only file such as
 `/proc/net/tcp`.
 
 1. The reader reads `~/.human-review/server.json` with the same checks, at
-   most 64 KiB: `port`, `token`, `pid`, and `protocol` 10, 11 or 12 (the set
+   most 64 KiB: `port`, `token`, `pid`, and `protocol` 10, 11, 12, 13 or 14 (the set
    `PROTOCOLS` of `walkr_read.py`: 11 added Feedback mode, 12 switched session
-   ratings to 1–4 whole stars with `scale: 4`, and both kept these routes).
+   ratings to 1–4 whole stars, 13 removed ratings, 14 added the optional item
+   field `tileWidth`, which the reader does not use, and each kept these routes).
    Another number is not valid.
 2. It asks `GET /health` without the token: the answer must name that `pid`
    and the protocol of the record. Only then, with the token, it asks for the capabilities
    (the Compare root must be `~/.local/.walkr/compare`) and for the page path,
    over the same connection. When the server closes it, the lookup is refused:
    no new connection opens. For a Feedback row (`page feedback`) the record
-   must name protocol 11 or 12, else nothing is asked. After the Compare
+   must name protocol 11, 12, 13 or 14, else nothing is asked. After the Compare
    capabilities come those of `/_walkr/feedback/api/capabilities`: `feedback`
    1, the root `~/.local/.walkr/feedback` (its SHA-256 as `rootId`), `schema`
    `walkr-feedback-session` and `version` 1. Both roots must be those of this
@@ -254,11 +314,8 @@ opens. Each copy looks for a request every 500 ms and after each list read.
 
 Every field is shown as text. A Markdown option shows as Markdown, with no
 HTML and no images: each `<` and each `![` is broken by a zero-width space.
-Links do nothing. An HTML option shows only its size. Ratings show as 1 to 4
-whole stars (`scale: 4`); older unscaled 1–10 half-star ratings convert on
-read. Safe-integer ratings that are out of range or use an unknown integer
-scale show `Not rated`; invalid rating types or integers outside the safe
-range cause the reader to reject the document.
+Links do nothing. An HTML option shows only its size. Stored ratings in older
+records are ignored on read and not shown.
 
 ## Install
 

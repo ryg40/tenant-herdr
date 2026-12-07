@@ -89,7 +89,9 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
   multi-select card (and at question and Review/Submit transitions), `question-screen.js` reads
   the live terminal screen with `hc read --json --lines 0 -- <terminal>` and checks with a
   harness-specific pure verifier that this call's dialog is at its expected step, failing closed
-  with zero keys sent when it cannot prove the screen. On a local `hc` or core without
+  with zero keys sent when it cannot prove the screen. `questionScreensBeforeKeys` gives the screen
+  of every key (the step kind `toggled` between multi-select digits, Claude Code only); the chat
+  bridge checks it before each key, the card does not. On a local `hc` or core without
   `--if-blocked` (probed via `hc keys --help` or on `exit 2` / `needs_update`), cards stay
   read-only with **Answer in the terminal**. Multi-step sequences stop immediately on the first
   refusal, state change, or screen mismatch, send no further keys (never `Esc`), show an error,
@@ -113,11 +115,12 @@ The tests of the shared modules are in `mods-local/_lib/test/` (`chat-read.test.
 window, opens no network port, sends nothing over the network and has no npm dependency. It loads
 the shared modules of `_lib` and `target.js` unchanged, it asks `hc` for the terminals, and it sends
 a prompt or the stop key through `hc`. It has
-two modes, and `docs/chat-stream.md` of the repository is the contract of what they write (version 1):
+three modes, and `docs/chat-stream.md` of the repository is the contract of what they write (version 1):
 
 ```sh
 node <Herdr home>/mods/chat-pane/bridge/main.mjs list
 node <Herdr home>/mods/chat-pane/bridge/main.mjs stream <terminal address>
+node <Herdr home>/mods/chat-pane/bridge/main.mjs screen <terminal address>
 ```
 
 ### The mode `list`
@@ -126,14 +129,27 @@ It prints one JSON document and ends with exit code 0: each live terminal of thi
 connected machines.
 
 ```json
-{ "v": 1, "terminals": [ { "address": "t7", "name": "worker-1", "machine": null, "agent": "claude-code",
-  "state": "working", "chat": "record", "can_send": true, "title": "Fix the tests", "cwd": "/home/me/repo" } ] }
+{ "v": 1, "terminals": [ { "address": "t7", "name": "worker-1", "machine": null, "space": "demo",
+  "role": "worker", "agent": "claude-code", "state": "working", "kind": null, "chat": "record", "can_send": true, "title": "Fix the tests",
+  "cwd": "/home/me/repo" } ] }
 ```
 
 - `machine`: null for this machine. `name`, `title` and `cwd` are null when the terminal has none.
+- `space`: the name of the Herdr space of the terminal (its label `herdr.space` is only an id). At
+  the same time as the terminals, the list asks the window of the app (`ls` on `herdr-app.sock` of
+  the Herdr home, read only) and the core (`hc connect`, `doc.get` of the document `herdr-app`).
+  The window's name wins: it is the name that the app shows, also a computed one and those of other
+  machines. Then the core document (spaces that someone named, on this machine; not read on macOS,
+  where `hc connect` can restart a running core), then the first part of the label `where` that the
+  app writes (`demo / 1`). Null when none is known or the terminal has no space label. Both reads
+  end with the list, within its 4 s, and the list takes what each one gave by then (an answer
+  counts when it comes, also when its `hc` command has not ended yet). With no window,
+  a space of another machine has only `where`.
+- `role`: the `skill.role` label of the terminal (for example `coordinator` or `worker`), else null.
 - `agent`: `claude-code` or `pi`, else the app that the program reports, else null (a shell).
 - `state`: the state that the agent itself reports (`idle`, `working`, `done`, `blocked`, `error`),
   else null.
+- `kind`: what a `blocked` agent waits for (`question`, `permission` or `auth`), else null.
 - `chat`: `record` when the `desktop-chat` record of the terminal names its session, `guessed` for
   Claude Code or Pi without that record (only a guess can find the session: the list does not look
   for its session file and does not say that one exists), `none` for each other terminal and for a
@@ -146,8 +162,22 @@ Standard output holds only JSON. On a failure it holds one line
 `{"type":"error","code":...,"text":...,"fatal":true}`, and the exit code is not 0. The codes are
 `no_hc` (no `hc` on the `PATH`), `no_core` (no core answers), `hc_failed`, `hc_timeout` (no
 terminals within 4 s), `unsupported` (a system where the bridge cannot keep `hc` from starting a
-core, such as Windows), `old_node`, `usage` (exit code 2) and `internal`. Each other text, also
+core, such as Windows), `old_node`, `usage` (exit code 2), `stopped` (SIGTERM, SIGINT or SIGHUP:
+the bridge ends its `hc` commands and closes the window socket first; a signal while it waits for them
+also gives `stopped`, and a second signal changes nothing; after they have ended, a signal ends the
+bridge at once, also while its output does not drain) and `internal`. Each other text, also
 that of `hc`, goes to standard error.
+
+### The mode `screen`
+
+It prints one JSON document `{"v":1,"address":"t7","text":"...","cut":false}`: the screen of one
+terminal of this machine as text, from one `hc read --json` (run as from no terminal, as the
+commands of the stream). It runs no other command of `hc`, so it changes no terminal. It refuses a
+terminal of another machine (`other_machine`). It removes the control sequences of the terminal and
+keeps the last 65536 bytes of the text (`cut` true when it cut). The text is not redacted: it holds
+what the terminal shows. It waits at most 4 s for `hc` (`hc_timeout`), reads at most 8 MiB of its
+answer (`too_large`), and leaves no child behind, also on a signal (`stopped`). A failure gives one
+error line as `list`.
 
 ### The mode `stream`
 
@@ -171,14 +201,29 @@ made-up texts.
   closes and on a signal.
 - A record of another session gives `session.changed` and a new snapshot. A record that goes away
   alone changes nothing: `/clear` and `/new` clear it before the next one comes.
-- A terminal without a record streams read-only, with the session that the reader guesses. A terminal
-  on another machine is refused.
+- A terminal without a record streams read-only, with the session that the reader guesses. A Claude
+  Code terminal on another machine reads its session through `hc exec --on <machine>` (the same
+  `chat_read.py` program text as the desktop chat) at most once every 3 seconds per stream. At most
+  2 remote streams run at once per user, tracked with PID slot files in
+  `~/.local/state/herdr-app-claims/remote-streams` (stale PIDs are reclaimed; tests set
+  `HERDR_CHAT_REMOTE_SLOTS_DIR`); a third gets fatal `error` `busy` and ends. When that remote
+  Claude Code terminal has `skill.role` `coordinator`, `hello` gives `can_send` true once its
+  session is verified (as on this machine) and `list` gives `can_send` true; `prompt.send`,
+  `turn.stop` and `question.answer` run every local check in the same order, using one fresh
+  `chat_read.py --verify-only` read through `hc exec --on <machine>` (fixed program text and the
+  reader's own session path, with no phone text in the arguments) where local checks read disk, and
+  send `hc send`, `hc keys` and `hc interrupt` to `<machine>/<address>` with the same core
+  conditions. If a remote verify fails or times out, the command is refused (`the session file
+  cannot be read`) and the stream goes on. Every other remote Claude Code terminal stays read-only
+  (`can_send` false, `read_only_reason` `other_machine`) and refuses all commands with
+  `other_machine` before any `hc` call or claim. Pi, agy and other terminals on another machine keep
+  the fatal `other_machine` refusal.
 - A record whose session has no file yet (a new session before its first prompt) streams read-only
   with `read_only_reason` `no_session_file`. When the file of that session appears, one more `hello`
   says `can_send` true, but not after the terminal named another session. The first prompt of a new
   session goes in the terminal.
-- Standard input is read as commands, one JSON object in each line: `prompt.send` (`id`, `text`) and
-  `turn.stop` (`id`). At most 32 of them wait, one runs at a time, and each one that waits gets its
+- Standard input is read as commands, one JSON object in each line: `prompt.send` (`id`, `text`),
+  `turn.stop` (`id`) and `question.answer` (`id`, `item`, `answers`). At most 32 of them wait, one runs at a time, and each one that waits gets its
   answer before `exit`. Each line gets one `command.result`, with one exception: before `hello`, the
   lines above the 32 that wait share one `command.result` with `id` null (`too many commands before
   hello`), as `docs/chat-stream.md` says. A client matches the answers by `id`, not by their order,
@@ -186,7 +231,7 @@ made-up texts.
 - The bridge binds each command, when it reads the line, to the session that the stream shows then
   (after its `session.ready`), and to the process in front of its terminal then. The command acts only
   while the stream still shows that session from the same file: it never follows a later session.
-- Both commands act only while the agent itself is in front: the process in front shows itself as the
+- The commands act only while the agent itself is in front: the process in front shows itself as the
   agent by its name or command line (`foregroundAgentKind` of `_lib/chat-target.js`: `claude`, the Pi
   names, `node .../pi`, or a shell wrapper whose command names the agent). The report and the record
   do not prove it: the core can keep them after another program took the agent's place. A command is
@@ -209,6 +254,32 @@ made-up texts.
   the last check before the key), then runs
   `hc interrupt` (`_lib/stop.js`) only when that read shows the state `working` and the record of the
   stream; `accepted` carries the word of `hc interrupt` in `reason`.
+- `question.answer` answers the open question card of the stream from option labels, never from keys
+  or text that the command names: no free keys. It passes the same checks as a stop, with the
+  conditions of `questionKeyCondition` (`_lib/question-keys.js`) in place of the send plan: the new
+  `hc get` must show `blocked` with the kind `question`. The item must be the `question.open` of this
+  session with no `question.answered`, and the newest call of the last turn that waits. Each label
+  must be an option of its question (one for a single-select, at least one for a multi-select), and
+  every question needs an answer. Pi is refused: rpiv checks user key bindings before a digit, and
+  the bridge cannot read them safely. Before the first key, `bridge/claim.mjs` claims the question
+  with a file (exclusive create by a hard link of a written temporary file, mode 0600; without hard
+  links an exclusive create of the final name) for every
+  bridge process of the user, in one folder whatever the environment or login state:
+  `~/.local/state/herdr-app-claims/question-claims` (home from the user database); the folder and
+  its parent must be the user's, no link, no group or other bits. The claim stays unless no key went
+  out (then the owner checks ownership before the move; attempts to restore a replacement), and is
+  stale at 10 minutes; takeover marks with contents stop holding when the bridge detects that the
+  process is gone or can verify a different start time (Linux `/proc`), however many there are
+  (without a start time a reused PID, and an empty fallback mark, can delay recovery up to 10
+  minutes). Before each key the owner checks that the claim is still its own.
+  Then `deliverQuestionAnswers` of `_lib/question-keys.js`, the path of the chat view's card, builds
+  the proven keys (digits, Tab, Enter; never Esc), one guarded `hc keys` each. Directly before each
+  key the bridge reads the terminal again (`hc get`), checks the screen of that step
+  (`questionScreensBeforeKeys` of `_lib/question-keys.js`, single-select too), and checks the session
+  file size on disk and the item again. A key counts only with the JSON receipt of the core
+  (`{status, turn}`). `accepted` only when the same session (same `session.ready`, same file) shows
+  `question.answered` (state `answered`) for the item in its turn, written within 15 s; else `unconfirmed`.
+  Custom text, agy and unproven forms are refused. See `docs/chat-stream.md` for what remains.
 - The `hc` of a command runs without the `HC_TERMINAL_ID` of the program that started the bridge: the
   core adds no sender tag to the text, so it does not show as a note of another agent. (A text that
   itself looks like a note of `hc` still shows as one.) `docs/chat-stream.md` names each reason of a
@@ -226,13 +297,13 @@ made-up texts.
 - The installed layout: `<Herdr home>/mods/chat-pane/bridge/` beside `<Herdr home>/mods/_lib/`. The
   session reader comes from the same `mods/_lib` as the JavaScript.
 
-Its files: `main.mjs` (the modes), `host.mjs` (the module `herdr` for `_lib`: `appHome`, `exec` and
-`readTextFile` as in the app, for this machine only), `hc.mjs` (the lines of `hc events`, and the `hc`
+Its files: `main.mjs` (the modes), `host.mjs` (the module `herdr` for `_lib`: `appHome`, `exec`
+locally or via `hc exec --on <machine>`, and `readTextFile` for this machine only), `hc.mjs` (the lines of `hc events`, and the `hc`
 of a command),
 `terminals.mjs` (the map from a terminal of `hc` to the shape of the app and to its chat, and one
 terminal with its changes), `list.mjs` and `stream.mjs` (one for each mode), `session.mjs` (the read of
 a session), `thread.mjs` (the turns as lines), `commands.mjs` (standard input), `handlers.mjs` (the
-commands `prompt.send` and `turn.stop`), `lines.mjs` (lines end at the line feed only), `fit.mjs` (the
+commands `prompt.send`, `turn.stop` and `question.answer`), `lines.mjs` (lines end at the line feed only), `fit.mjs` (the
 size limit of a line) and `output.mjs`. The tests are `test/bridge.test.js`, with a fake `hc`, and
 `test/bridge-commands.test.js`, with a fake `hc` function.
 
@@ -746,26 +817,30 @@ its MIT copyright and permission notice.
   `/proc` (such as macOS) fail closed with `claude_fallback_unsupported_system`: any old thread is
   cleared and the `"No session file yet"` card states why and points to
   `scripts/mods-local claude-hook` plus `/compact` or restarting the session.
-- **Claude Code session record** (`claude-session.py`): a `SessionStart` and `SessionEnd` hook
-  that writes the same child OSC 7501 record as `pi-session.js` (id `desktop-chat`, app
-  `claude-code`, the session ID as title, the transcript path as message) to Claude Code's
-  terminal, and clears it at the end. Claude Code runs hooks without a terminal, so the hook
-  writes to the terminal of its Claude Code process (found with `ps`); it does nothing outside
-  a herdr-core terminal (`HC_TERMINAL_ID`) or when Claude Code has no terminal, prints nothing,
-  and exits 0. Two places can give Claude Code the hook:
+- **Claude Code session record** (`claude-session.py`): a `SessionStart`, `SessionEnd` and
+  `PreToolUse` (`AskUserQuestion`) hook that writes the same child OSC 7501 record as
+  `pi-session.js` (id `desktop-chat`, app `claude-code`, the session ID as title, the transcript
+  path as message) to Claude Code's terminal, and clears it at the end. On `PreToolUse`
+  (`AskUserQuestion`) it does nothing, prints nothing, and exits 0 (it does not change the
+  permission flow); Claude Code writes a waiting question into its session file only with a
+  matching `PreToolUse` hook (Claude Code 2.1.337). Claude Code runs hooks without a terminal, so
+  the hook writes to the terminal of its Claude Code process (found with `ps`); it does nothing
+  outside a herdr-core terminal (`HC_TERMINAL_ID`) or when Claude Code has no terminal, prints
+  nothing, and exits 0. Two places can give Claude Code the hook:
   - **A Desktop Chat from the menu passes it at its start**, with no install step and in every
     Claude Code account or config folder: `--settings <JSON text>` before `--`, whose
-    `SessionStart` and `SessionEnd` hook is `python3 -I '<path>'`, the path of
-    `claude-session.py` in the installed `chat-pane` of the space's machine as one shell word
-    (a `'` in it as `'\''`). No file is written for it. Claude Code adds these hooks to those of
-    its settings files. When the file is not there, the chat starts nothing and says so.
+    `SessionStart`, `SessionEnd` and `PreToolUse` (`AskUserQuestion`) hook is `python3 -I '<path>'`,
+    the path of `claude-session.py` in the installed `chat-pane` of the space's machine as one
+    shell word (a `'` in it as `'\''`). No file is written for it. Claude Code adds these hooks to
+    those of its settings files. When the file is not there, the chat starts nothing and says so.
   - **A Claude Code started by hand in a terminal** needs the hook in the Claude Code settings.
     `scripts/mods-local claude-hook --config <folder>` shows that change first and adds it there
     with `--apply`; with this text (the menu's form) a menu chat runs it once:
     ```json
     "hooks": {
       "SessionStart": [{ "hooks": [{ "type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'" }] }],
-      "SessionEnd": [{ "hooks": [{ "type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'" }] }]
+      "SessionEnd": [{ "hooks": [{ "type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'" }] }],
+      "PreToolUse": [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'" }] }]
     }
     ```
   When the menu's Claude Code command has its own `--settings` (a JSON text or a file), the chat

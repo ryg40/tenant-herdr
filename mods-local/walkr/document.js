@@ -1,6 +1,6 @@
 // A saved session as one Markdown document, made from the detail that the
 // reader (walkr_read.py) already bounded, in the order of the earlier
-// app's document.rs: header, brief, questions, options, pick, outcome, ratings.
+// app's document.rs: header, brief, questions, options, pick, outcome.
 // Pure: no import of "herdr" or "gpui-kit".
 //
 // Every field is untrusted text. `plain` escapes it, so markup in a title or
@@ -75,29 +75,6 @@ function marked(mark, text) {
   return trimmed ? `${mark}${plain(trimmed)}${mark}` : "";
 }
 
-const RATING_MIN = 1;
-const RATING_MAX = 4;
-// Older entries have no scale field. Their values count half stars from 1 to 10 (tenant-pi compare-stars.js).
-const LEGACY_STARS = [null, 1, 1, 2, 2, 3, 3, 3, 3, 3, 4];
-
-/** Whole stars (1 to 4) for a rating entry, or null for an out-of-range value or unknown scale. */
-export function ratingStars(value, scale) {
-  if (scale === RATING_MAX) {
-    return Number.isInteger(value) && value >= RATING_MIN && value <= RATING_MAX ? value : null;
-  }
-  if ((scale === undefined || scale === null) && Number.isInteger(value)) {
-    return value >= 1 && value < LEGACY_STARS.length ? LEGACY_STARS[value] : null;
-  }
-  return null;
-}
-
-/** Rating text for one entry: "★★★☆ 3 of 4 stars", or "Not rated" when out of range or unknown scale. */
-export function formatRating(value, scale) {
-  const count = ratingStars(value, scale);
-  if (count === null) return "Not rated";
-  return `${"★".repeat(count)}${"☆".repeat(RATING_MAX - count)} ${count} of ${RATING_MAX} stars`;
-}
-
 /** The Markdown of a detail of the reader's `detail` command. */
 export function sessionDocument(detail) {
   const out = [];
@@ -144,16 +121,6 @@ export function sessionDocument(detail) {
 
   if (detail.outcome !== null) out.push("## Outcome", plain(detail.outcome));
 
-  if (detail.ratings.length) {
-    out.push("## Ratings");
-    // Newest first.
-    for (const rating of [...detail.ratings].reverse()) {
-      out.push(formatRating(rating?.value, rating?.scale));
-      if (rating?.note) out.push(plain(rating.note));
-    }
-    const earlier = detail.ratingsTotal - detail.ratings.length;
-    if (earlier > 0) out.push(`*Earlier ratings not shown: ${earlier}.*`);
-  }
   // Blocks apart: a block of the record cannot run into the next one.
   return `${out.filter((block) => block !== "").join("\n\n")}\n`;
 }

@@ -285,6 +285,43 @@ export function questionKeyStepsForSubmission({ harness, question, picks }) {
 }
 
 /**
+ * The screen that must show directly before each key of questionKeyStepsForSubmission (one step
+ * of question-screen.js per key, in the same order), or null when that gives no steps. The chat
+ * bridge checks each of them; the desktop card checks only `verifyBefore`.
+ * - The first key of a question: that question at its untouched start ({ kind: "question" }).
+ * - A later digit or the advance key (tab, up) of a multi-select question: the boxes of the
+ *   digits before it checked ({ kind: "toggled", checked }).
+ * - The last key: the `verifyBefore` of its step (Review, or the Submit row of Pi).
+ */
+export function questionScreensBeforeKeys({ harness, question, picks }) {
+  const steps = questionKeyStepsForSubmission({ harness, question, picks });
+  if (!steps) return null;
+  const screens = [];
+  let qi = 0;
+  let checked = null;
+  for (const step of steps) {
+    if (step.verifyBefore && step.verifyBefore.kind !== "question") {
+      screens.push(step.verifyBefore);
+      continue;
+    }
+    if (checked === null) {
+      screens.push({ kind: "question", questionIndex: qi });
+      checked = [];
+    } else {
+      screens.push({ kind: "toggled", questionIndex: qi, checked: [...checked] });
+    }
+    if (/^[1-9]$/.test(step.key) && question.questions[qi]?.multiSelect) {
+      checked.push(Number(step.key) - 1);
+    } else {
+      // A single-select digit or the advance key of a multi-select question: the next question.
+      qi += 1;
+      checked = null;
+    }
+  }
+  return screens;
+}
+
+/**
  * Exact `hc keys` sequence to submit `picks` for a proven pending question call, or null when the
  * harness, question form, or picks are unproven/invalid.
  * - Single-select question `qi`: `picks[qi]` is a 0-based integer option index.

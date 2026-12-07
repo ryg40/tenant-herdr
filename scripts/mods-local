@@ -197,7 +197,8 @@ HOOK_FILE = "mods/chat-pane/claude-session.py"
 # The launcher of the chat bridge (--with-chat-bridge), in ~/.local/bin of the HOME of the run.
 LAUNCHER = "herdr-chat-bridge"
 BRIDGE_FILE = "mods/chat-pane/bridge/main.mjs"
-HOOK_EVENTS = ("SessionStart", "SessionEnd")
+HOOK_EVENTS = ("SessionStart", "SessionEnd", "PreToolUse")
+HOOK_MATCHERS = {"PreToolUse": "AskUserQuestion"}
 KEYS_FILE = "keys.json"
 CHAT_MODE_KEY = "ctrl-shift-m"
 CHAT_MODE_ACTION = "flat-tabs.toggle-chat"
@@ -3339,9 +3340,23 @@ def hook_command(home):
     return "python3 -I '" + path.replace("'", "'\\''") + "'"
 
 
-def has_hook(arr, command):
+def hook_entry(command, event):
+    entry = {"hooks": [{"type": "command", "command": command}]}
+    matcher = HOOK_MATCHERS.get(event)
+    if matcher is not None:
+        return {"matcher": matcher, **entry}
+    return entry
+
+
+def has_hook(arr, command, matcher=None):
     for group in arr.items:
-        hooks = group.member("hooks") if group.kind == "object" else None
+        if group.kind != "object":
+            continue
+        if matcher is not None:
+            got = group.member("matcher")
+            if got is None or got.kind != "scalar" or got.value != matcher:
+                continue
+        hooks = group.member("hooks")
         for hook in hooks.items if hooks is not None and hooks.kind == "array" else []:
             cmd = hook.member("command") if hook.kind == "object" else None
             if cmd is not None and cmd.kind == "scalar" and cmd.value == command:
@@ -3358,13 +3373,12 @@ def hook_plan(text, command):
         raise Refuse(f"no valid JSON ({error}): nothing changed")
     if not isinstance(value, dict) or root.kind != "object":
         raise Refuse("no JSON object: nothing changed")
-    entry = {"hooks": [{"type": "command", "command": command}]}
     edits, added = [], []
     if root.member_count("hooks") > 1:
         raise Refuse('the key "hooks" is there twice: nothing changed')
     hooks = root.member("hooks")
     if hooks is None:
-        edits.append(insert_members(text, root, [("hooks", {e: [entry] for e in HOOK_EVENTS})], at_start=True))
+        edits.append(insert_members(text, root, [("hooks", {e: [hook_entry(command, e)] for e in HOOK_EVENTS})], at_start=True))
         added = list(HOOK_EVENTS)
     elif hooks.kind != "object":
         raise Refuse('"hooks" is no object: nothing changed')
@@ -3378,16 +3392,16 @@ def hook_plan(text, command):
                 missing.append(event)
             elif arr.kind != "array":
                 raise Refuse(f'"hooks.{event}" is no list: nothing changed')
-            elif not has_hook(arr, command):
-                edits.append(insert_item_first(text, arr, entry))
+            elif not has_hook(arr, command, HOOK_MATCHERS.get(event)):
+                edits.append(insert_item_first(text, arr, hook_entry(command, event)))
                 added.append(event)
         if missing:
-            edits.append(insert_members(text, hooks, [(e, [entry]) for e in missing], at_start=True))
+            edits.append(insert_members(text, hooks, [(e, [hook_entry(command, e)]) for e in missing], at_start=True))
             added.extend(missing)
     new = apply_edits(text, edits)
     expected = json.loads(text)
     for event in added:
-        expected.setdefault("hooks", {}).setdefault(event, []).insert(0, entry)
+        expected.setdefault("hooks", {}).setdefault(event, []).insert(0, hook_entry(command, event))
     if json.loads(new) != expected:
         raise Refuse("the edit does not give the planned JSON (a bug of the tool): nothing changed")
     return new, added, edits
@@ -3428,25 +3442,25 @@ def cmd_claude_hook(args):
         except Refuse as error:
             raise Refuse(f"{path}: {error}")
         if text is None:
-            new = json.dumps({"hooks": {e: [{"hooks": [{"type": "command", "command": command}]}] for e in HOOK_EVENTS}},
-                             indent=2) + "\n"
+            new = json.dumps({"hooks": {e: [hook_entry(command, e)] for e in HOOK_EVENTS}}, indent=2) + "\n"
         mode = stat.S_IMODE(os.lstat(path).st_mode) if text is not None else 0o600
         if mode > 0o777:
             raise Refuse(f"{path} has the mode {mode:o}, with a bit above 777 that rollback cannot restore; nothing changed")
         plans.append((path, text, new, added, plan, mode))
     # The preview is built from the hook alone: no line and no part of a line of a settings file
     # is printed (a settings file can hold secrets).
-    entry = json.dumps({"hooks": [{"type": "command", "command": command}]}, indent=2, ensure_ascii=False)
     for path, text, new, added, *_ in plans:
         say("")
         if text is not None and new == text:
             say(f"{path}: the hook is there; no change")
             continue
-        lists = " and ".join(f"hooks.{event}" for event in added)
-        say(f"{path}: " + (f"a new file with only {lists}, each holding this entry:" if text is None
-                           else f"adds this entry first to {lists} (the file is not shown; its other keys stay):"))
-        for line in entry.splitlines():
-            say(f"  + {line}")
+        lists = ", ".join(f"hooks.{event}" for event in added)
+        say(f"{path}: " + (f"a new file with only {lists}:" if text is None
+                           else f"adds first to {lists} (the file is not shown; its other keys stay):"))
+        for event in added:
+            say(f"  hooks.{event}:")
+            for line in json.dumps(hook_entry(command, event), indent=2, ensure_ascii=False).splitlines():
+                say(f"    + {line}")
     todo = [p for p in plans if p[1] is None or p[2] != p[1]]
     if not args.apply:
         if todo:
@@ -3811,14 +3825,18 @@ def main():
     p.add_argument("--apply", action="store_true", help="write the changed files (after a backup)")
     p = add("claude-hook", "add the chat-pane session hook to the settings.json of named Claude Code config folders",
             "Print the plan for <DIR>/settings.json of each --config DIR and write nothing without --apply.\n"
-            "The plan names the file, the events that it adds to (one or both) and the entry, or says that the\n"
-            "hook is there; it prints no line of the file. The plan reads no record of the app home.\n"
-            "The hook is SessionStart and SessionEnd: python3 -I '<app home>/mods/chat-pane/claude-session.py',\n"
-            "the same text that a Desktop Chat of the + menu passes, so Claude Code runs it one time.\n"
-            "Adding it again changes nothing; every other key stays. --apply first makes and checks every\n"
-            "backup, settings.json.before-mods-local-<time>-<commit> beside each file, created new with mode\n"
-            "0600 or narrower (never wider than the file); then it records them for rollback and writes.\n"
-            "A DIR with no settings.json gets a new settings.json (mode 0600) that holds only the two hooks;\n"
+            "The plan names the file, the events that it adds to (any that are missing) and each entry, or says\n"
+            "that the hook is there; it prints no line of the file. The plan reads no record of the app home.\n"
+            "The hook is SessionStart, SessionEnd and PreToolUse (matcher AskUserQuestion):\n"
+            "python3 -I '<app home>/mods/chat-pane/claude-session.py', the same text that a Desktop Chat of the\n"
+            "+ menu passes, so Claude Code runs it one time. Claude Code writes a waiting question into its\n"
+            "session file only with a matching PreToolUse hook (Claude Code 2.1.337); claude-session.py does\n"
+            "nothing for PreToolUse and exits 0.\n"
+            "Adding it again changes nothing; every other key and PreToolUse entry stays. --apply first makes\n"
+            "and checks every backup, settings.json.before-mods-local-<time>-<commit> beside each file, created\n"
+            "new with mode 0600 or narrower (never wider than the file); then it records them for rollback and\n"
+            "writes.\n"
+            "A DIR with no settings.json gets a new settings.json (mode 0600) that holds only these hooks;\n"
             "rollback removes it again, and names it as edited when Claude Code wrote into it since.\n"
             "A settings.json that is a symbolic link (for example to the file of another config folder) is\n"
             "refused, and the run changes nothing: name the folder that holds the file itself, and each\n"
@@ -3826,9 +3844,10 @@ def main():
             "A settings.json that is no valid JSON object, or whose mode has a bit above 0777, is refused.\n"
             "~/.claude.json is never read or written. --apply and rollback give the file its mode as it\n"
             "was, whatever the umask; a mode that was narrowed after --apply stays narrow at rollback.\n"
-            "Limit: a hook command with other quoting is not recognized, so the hook can run twice; a hook\n"
-            "inside a group with a \"matcher\" counts as present. The times and extended attributes of a\n"
-            "settings.json are not restored." + two_runs)
+            "Limit: a hook command with other quoting is not recognized, so the hook can run twice; for\n"
+            "SessionStart and SessionEnd a hook inside a group with a \"matcher\" counts as present, while for\n"
+            "PreToolUse only a group with \"matcher\": \"AskUserQuestion\" counts as present. The times and\n"
+            "extended attributes of a settings.json are not restored." + two_runs)
     p.add_argument("--config", metavar="DIR", action="append", required=True,
                    help="a Claude Code config folder (the default ~/.claude, or a CLAUDE_CONFIG_DIR); give it once per folder")
     p.add_argument("--apply", action="store_true", help="write the settings (after a backup)")

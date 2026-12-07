@@ -76,8 +76,8 @@ function stopReceipt(answer) {
  * - hcFn(args): runs `hc`, { code, stdout, stderr }.
  * - terminal: a new read of `address` that the caller made with readTerminal and checked (for
  *   example its terminal instance); without it stopTurn reads the terminal itself.
- * - beforeKey(): called right before `hc interrupt`; a text from it is the reason of a refusal,
- *   and no key goes (for example: the caller ends).
+ * - beforeKey(): called right before `hc interrupt` (may return a promise); a text from it is the
+ *   reason of a refusal, and no key goes (for example: the caller ends).
  * Returns { result, reason }:
  * - "refused" with the reason: no key went out.
  * - "accepted" with the word of `hc interrupt` (STOP_OUTCOMES): the core's receipt names the key.
@@ -87,7 +87,7 @@ export async function stopTurn({ address, record, app, hcFn, terminal = null, be
   if (!word(address) || !word(record) || !word(app)) return { result: "refused", reason: OTHER_SESSION_REASON };
   const now = terminal ?? await readTerminal(hcFn, address);
   if (!now || now.address !== address) return { result: "refused", reason: TERMINAL_UNREAD_REASON };
-  const refusal = stopRefusal(now, { record, app }) ?? beforeKey();
+  const refusal = stopRefusal(now, { record, app }) ?? await beforeKey();
   if (refusal) return { result: "refused", reason: refusal };
   let res;
   try {

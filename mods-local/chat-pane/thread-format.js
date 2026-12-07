@@ -2,7 +2,7 @@
 // picked Torch Light Thread layout (shown on themes with chat tokens, `hasChatTokens`).
 // No import from "gpui-kit", "gpui-base", or "herdr", so Node can test and probe it directly.
 import { formatFooterDuration, parseModelIdentity } from "../_lib/ops-footer.js";
-import { formatDuration } from "../_lib/transcript.js";
+import { activeOpenTurn, formatDuration } from "../_lib/transcript.js";
 import { oneLine } from "./boxes.js";
 import { formatWorked, isTurnExpanded, promptPreview, queuedCompactText, queuedShownText, senderChipInfo } from "./folded-history.js";
 
@@ -830,33 +830,9 @@ export function formatHeaderState(target, turns, { workingSince = null, sessionS
   return { label, duration, tone, isWorking, isBlocked, isError };
 }
 
-const NON_CLOSING_NOTICES = new Set([
-  "Background task ended",
-  "one long entry skipped",
-]);
-
-function isNonClosingNoticeTurn(turn) {
-  if (!turn || !turn.notice) return false;
-  return NON_CLOSING_NOTICES.has(String(turn.notice).trim());
-}
-
-function activePendingQuestionTurn(turns) {
-  if (!Array.isArray(turns) || turns.length === 0) return null;
-  for (let i = turns.length - 1; i >= 0; i -= 1) {
-    const turn = turns[i];
-    if (!turn) continue;
-    if (turn.notice) {
-      if (isNonClosingNoticeTurn(turn)) continue;
-      return null;
-    }
-    return turn.reply ? null : turn;
-  }
-  return null;
-}
-
-/** Shared selector for unanswered pending questions in the active turn, skipping non-closing notices. */
+/** Shared selector for unanswered pending questions in `activeOpenTurn(turns)`. */
 export function pendingQuestionsInActiveTurn(turns) {
-  const turn = activePendingQuestionTurn(turns);
+  const turn = activeOpenTurn(turns);
   if (!turn) return [];
   const items = Array.isArray(turn.items) ? turn.items : [];
   const found = [];
@@ -892,8 +868,8 @@ export function isBlockedQuestionTarget({ target, boundAddress, expectedInstance
 
 /**
  * Single nonsending display selector shared by the header question pill and picked question cards.
- * Returns pending questions in the active turn (skipping non-closing notices) only while the bound
- * terminal reports blocked on a question.
+ * Returns pending questions in `activeOpenTurn(turns)` only while the bound terminal reports
+ * blocked on a question.
  */
 export function liveDisplayPendingQuestions({ turns, target, boundAddress, expectedInstanceKey }) {
   if (!isBlockedQuestionTarget({ target, boundAddress, expectedInstanceKey })) return [];

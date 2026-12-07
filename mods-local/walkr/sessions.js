@@ -316,6 +316,10 @@ export function detailOf(outcome, id) {
 
 /** Why the reader gave no page: no record, refused, invalid, stopped, another server, or timed out. */
 const NO_PAGE = ["missing", "refused", "invalid", "stopped", "server", "timed-out"];
+/** States of the remote servr public origin reported by `route`. */
+const PUBLIC_STATES = ["absent", "ok", "invalid", "refused"];
+/** Why `probe` gave no identity. */
+const NO_PROBE = ["invalid", "stopped", "server", "timed-out", "refused"];
 
 /**
  * The page lookup from a reader outcome: `{ port, path }`, `{ none }` (one of
@@ -327,6 +331,60 @@ export function pageOf(outcome) {
   const { port, path, none } = outcome.reply;
   if (Number.isInteger(port) && port > 0 && port < 65536 && typeof path === "string") return { port, path };
   if (NO_PAGE.includes(none)) return { none };
+  return { fault: "failed" };
+}
+
+const MODULE_NAME = /^[A-Za-z0-9._-]{1,64}$/;
+const MODULES_LIMIT = 64;
+
+/**
+ * Verified servr identity facts from `route` or `probe`, or null:
+ * `{ kind: "servr", port, pid, uid, schema: 2, modules }` (sorted `modules` containing `"walkr"`).
+ */
+export function validIdentity(value) {
+  if (!isObject(value)) return null;
+  const { kind, port, pid, uid, schema, modules } = value;
+  if (kind !== "servr") return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (!Number.isSafeInteger(uid) || uid < 0 || schema !== 2) return null;
+  if (!Array.isArray(modules) || modules.length === 0 || modules.length > MODULES_LIMIT) return null;
+  if (!modules.every((name) => typeof name === "string" && MODULE_NAME.test(name))) return null;
+  if (!modules.includes("walkr")) return null;
+  return { kind, port, pid, uid, schema, modules: [...modules].sort() };
+}
+
+/**
+ * Remote route info from a reader `route` outcome:
+ * `{ public: { state, origin? }, identities }` or `{ fault }`.
+ */
+export function routeOf(outcome) {
+  if (outcome.fault) return { fault: outcome.fault };
+  const reply = outcome.reply;
+  const pub = reply.public;
+  if (!isObject(pub) || !PUBLIC_STATES.includes(pub.state)) return { fault: "failed" };
+  if (pub.state === "ok" && typeof pub.origin !== "string") return { fault: "failed" };
+  if (!Array.isArray(reply.identities) || reply.identities.length > 4) return { fault: "failed" };
+  const identities = reply.identities.map(validIdentity);
+  if (identities.includes(null)) return { fault: "failed" };
+  return {
+    public: pub.state === "ok" ? { state: "ok", origin: pub.origin } : { state: pub.state },
+    identities,
+  };
+}
+
+/**
+ * Forward probe result from a reader `probe` outcome:
+ * `{ identity }`, `{ none }` (one of `NO_PROBE`), or `{ fault }`.
+ */
+export function probeOf(outcome) {
+  if (outcome.fault) return { fault: outcome.fault };
+  const { identity, none } = outcome.reply;
+  if (identity !== undefined) {
+    const checked = validIdentity(identity);
+    return checked ? { identity: checked } : { fault: "failed" };
+  }
+  if (NO_PROBE.includes(none)) return { none };
   return { fault: "failed" };
 }
 
