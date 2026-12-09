@@ -38,6 +38,7 @@ FILES = (
     ("codex", SHARED, "codex-usage.json"),
     ("copilot", SHARED, "copilot-usage.json"),
     ("antigravity", SHARED, "antigravity-usage.json"),
+    ("openrouter", SHARED, "openrouter-usage.json"),
 )
 # Plain names only: no separator and no "..", so no path leaves the two folders.
 assert all(re.fullmatch(r"[a-z0-9-]+\.json", name) for _, _, name in FILES)
@@ -54,6 +55,8 @@ LINK_ERRORS = {errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)}
 # The ranges of the numbers. sources.js compares each time with its clock; here only the range of its kind counts.
 PERCENT = (0, 100)
 COUNT = (0, 10_000_000)
+MONEY = (0, 1_000_000_000)
+BALANCE = (-1_000_000_000, 1_000_000_000)
 EPOCH_MS = (1e12, 1e13)
 EPOCH_S = (1e9, 1e10)
 # The longest lifetime of a snapshot in sources.js (`snapshotLifetime`): a longer `staleAfter` counts as this.
@@ -71,7 +74,9 @@ CODEX_STATES = {"ok", "error", "unknown"}
 CODEX_PLANS = {"free", "go", "plus", "pro", "pro_lite", "team", "business", "enterprise", "edu"}
 COPILOT_STATES = {"ok", "error", "absent"}
 COPILOT_WINDOWS = {"premium", "chat", "compl"}
+COPILOT_PLAN = re.compile(r"[a-z_]{1,40}")
 ANTIGRAVITY_WINDOWS = {"5h", "7d"}
+OPENROUTER_INTERVALS = {"daily", "weekly", "monthly"}
 # The whitespace that a model name may have around it: ASCII and the no-break space, as `ASCII_SPACE` of sources.js.
 # str.strip() with no argument and String.prototype.trim() remove different Unicode spaces, so neither runs.
 ASCII_SPACE = " \t\n\v\f\r\u00a0"
@@ -259,6 +264,7 @@ def copilot_shape(v):
         checkedAt=number(s.get("checkedAt"), EPOCH_MS),
         staleAfter=duration(s.get("staleAfter")),
         state=label(s.get("state"), COPILOT_STATES),
+        plan=matching(s.get("plan"), COPILOT_PLAN),
         windows=items(s.get("windows"), 4, copilot_window),
     )))
 
@@ -277,11 +283,24 @@ def antigravity_shape(v):
     )
 
 
+def openrouter_shape(v):
+    """openrouter-usage.json of ops-footer. `key` never leaves the reader."""
+    return fields(
+        at=number(v.get("at"), EPOCH_MS),
+        attemptAt=number(v.get("attemptAt"), EPOCH_MS),
+        limit=number(v.get("limit"), MONEY),
+        spent=number(v.get("spent"), MONEY),
+        interval=label(v.get("interval"), OPENROUTER_INTERVALS),
+        resetsAt=number(v.get("resetsAt"), EPOCH_MS),
+        balance=number(v.get("balance"), BALANCE),
+    )
+
+
 SHAPES = {
     "store": store_shape,
     "usage": usage_shape, "usage-1": usage_shape, "usage-2": usage_shape,
     "rate-limits": session_shape, "rate-limits-1": session_shape, "rate-limits-2": session_shape,
-    "codex": codex_shape, "copilot": copilot_shape, "antigravity": antigravity_shape,
+    "codex": codex_shape, "copilot": copilot_shape, "antigravity": antigravity_shape, "openrouter": openrouter_shape,
 }
 assert list(SHAPES) == [key for key, _, _ in FILES]
 

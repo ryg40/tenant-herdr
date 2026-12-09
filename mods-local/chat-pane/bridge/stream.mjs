@@ -9,8 +9,9 @@ import { bindCommand, streamHandlers } from "./handlers.mjs";
 import { hcTimeout, runHc, SNAPSHOT_MS } from "./hc.mjs";
 import { stopPrograms } from "./host.mjs";
 import { BridgeError } from "./output.mjs";
+import { readPermissionSpool, RequestTracker } from "./requests.mjs";
 import { SessionReader } from "./session.mjs";
-import { agentName, chatState, followTerminal, liveTerminal, remoteCanSend } from "./terminals.mjs";
+import { agentName, chatState, followTerminal, liveTerminal, remoteCanSend, remotePiCoordinator } from "./terminals.mjs";
 import { Thread } from "./thread.mjs";
 
 // The times of the read loop of chat-pane/main.js, and its most parts of one read.
@@ -25,10 +26,12 @@ const FAST_MS = 5_000;
 const LAST_READ_MS = 1_000;
 const STOP_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
 const TURN_OVER = new Set(["idle", "done", "error"]);
+const REMOTE_REFUSAL = "This terminal is on another machine. The chat bridge reads only Claude Code terminals and Pi coordinators of another machine.";
 
 class Chat {
   #output;
   #thread;
+  #requests;
   #remote;
   #terminal = null;
   #target = null;
@@ -49,6 +52,8 @@ class Chat {
   #ended = false;
   // `can_send` of the last `hello`.
   #canSend = false;
+  // The agent kind (liveTerminalKind) in the terminal when the last `hello` was written.
+  #helloAgent = null;
   // The ID of the session that the first `hello` found no session file of (no_session_file), until
   // its file appears: then one more `hello` says `can_send` true. Null for good after the stream
   // binds a session with another ID.
@@ -57,12 +62,16 @@ class Chat {
   constructor(output, { remote = false } = {}) {
     this.#output = output;
     this.#thread = new Thread(output);
+    this.#requests = new RequestTracker({ remote });
     this.#remote = remote;
   }
 
-  /** The stream now, for the commands (handlers.mjs). */
+  /** The stream now, for the commands (handlers.mjs). `canRespond`: the stream offers Pi question `hook` lines now. */
   now() {
-    return { canSend: this.#canSend, session: this.#session, live: this.#live, thread: this.#thread };
+    return {
+      canSend: this.#canSend, canRespond: this.#offersPiHook(this.#session), session: this.#session, live: this.#live,
+      thread: this.#thread, requests: this.#requests,
+    };
   }
 
   /** Takes the terminal as it is now. */
@@ -72,11 +81,16 @@ class Chat {
     this.#target = this.#live.target;
     if (!this.#output.opened) {
       const kind = this.#agent();
-      if (this.#remote && kind !== "claude") this.#refuseRemote();
+      if (this.#remote && !this.#remoteReadable(kind)) this.#refuseRemote();
       if (!kind) this.#refuseAgent();
+    } else if (this.#remote) {
+      this.#endUnfitRemote();
     }
     this.#bind();
     this.#noteStatus();
+    // A Pi question `hook` line goes back to `method: "terminal"` as soon as the stream stops offering it (the live
+    // record no longer names the session), with no wait for a read of the session or of the spool.
+    if (!this.#offersPiHook(this.#session)) this.#requests.dropHooks(this.#output);
   }
 
   #agent() {
@@ -92,14 +106,34 @@ class Chat {
   #refuseRemote() {
     const agent = agentName(this.#terminal, this.#target);
     this.#output.hello({ agent, can_send: false, read_only_reason: "other_machine" });
-    throw new BridgeError("other_machine", "This terminal is on another machine. The chat bridge reads only Claude Code terminals of another machine.");
+    throw new BridgeError("other_machine", REMOTE_REFUSAL);
+  }
+
+  // A remote stream after its `hello` ends with the fatal `other_machine` when that `hello` no longer fits the
+  // terminal: another chat agent runs in it (its `can_send` and agent are wrong), or the terminal of a Pi stream is no
+  // `coordinator` any more (as the start refuses it). A new stream gets the right `hello`. A record that goes away
+  // keeps the reads (#bind).
+  #endUnfitRemote() {
+    const kind = this.#agent();
+    if (kind !== null && kind !== this.#helloAgent) {
+      throw new BridgeError("other_machine", "The agent in this terminal on another machine changed. Open the chat again.");
+    }
+    if (this.#helloAgent === "pi" && !remotePiCoordinator(this.#terminal, { agent: "pi" })) {
+      throw new BridgeError("other_machine", REMOTE_REFUSAL);
+    }
+  }
+
+  // The bridge reads a terminal of another machine that runs `agent`: Claude Code, or Pi with `skill.role`
+  // "coordinator" (remotePiCoordinator of terminals.mjs).
+  #remoteReadable(agent) {
+    return agent === "claude" || (agent === "pi" && remotePiCoordinator(this.#terminal, { agent }));
   }
 
   // The session that the terminal names. A terminal that names none any more keeps its session: /clear
   // and /new clear the record before the next one comes, and an agent that ends clears it too.
   #bind() {
     const target = this.#target;
-    const allowed = !this.#remote || target.agent === "claude";
+    const allowed = !this.#remote || this.#remoteReadable(target.agent);
     const chat = allowed ? chatState(target) : "none";
     const known = this.#session;
     let key = "none";
@@ -119,9 +153,12 @@ class Chat {
     if (id !== this.#waitsForFile) this.#waitsForFile = null;
     this.#session = {
       key, id, target: chat === "none" ? null : target, reader: new SessionReader(),
-      shown: Boolean(known?.shown), live: false, ready: 0, problem: null,
+      shown: Boolean(known?.shown), live: false, ready: 0, problem: null, verified: false,
     };
-    if (known?.shown) this.#output.write("session.changed", { session: id, previous: known.id });
+    if (known?.shown) {
+      this.#requests.closeAll("session_changed", this.#output);
+      this.#output.write("session.changed", { session: id, previous: known.id });
+    }
     this.#wake();
   }
 
@@ -133,14 +170,18 @@ class Chat {
     };
     const agent = this.#agent();
     this.#status = { ...now, agent };
-    if (!before) return;
-    if (before.state !== now.state || before.agent !== agent) {
+    if (!before) {
+      this.#requests.noteStatus(this.#terminal, now, this.#session, this.#output);
+      return;
+    }
+    if (before.state !== now.state || before.kind !== now.kind || before.agent !== agent) {
       this.#since = performance.now();
       this.#wake();
     }
     if (this.#session.live && Object.keys(now).some((key) => now[key] !== before[key])) {
       this.#output.write("session.state", now);
     }
+    this.#requests.noteStatus(this.#terminal, now, this.#session, this.#output);
   }
 
   /** Reads the session again and again until `signal` aborts, or to its last part after end(). */
@@ -159,9 +200,17 @@ class Chat {
   /** The terminal has ended: run() reads the session one last time. */
   end() {
     this.#ended = true;
+    // A Pi record line ends with the terminal (`terminal_ended`), also when the last read finds that the
+    // session file started again. The last read closes the other lines.
+    this.#requests.closeRecords("terminal_ended", this.#output);
     // A read that runs now can miss the last entry, and its guess can miss the agent: it is not taken.
     stopPrograms();
     this.#wake();
+  }
+
+  /** Closes any open requests before the stream exits. */
+  closeRequests(reason) {
+    this.#requests.closeAll(reason, this.#output);
   }
 
   #wake() {
@@ -215,21 +264,46 @@ class Chat {
       if (this.#remote) this.#lastReadAt = performance.now();
       if (signal.aborted || session !== this.#session || last !== this.#ended) return false;
       part = session.reader.take(res);
+      if (session.id !== null && part.found && !part.guessed) session.verified = true;
       if (!this.#output.opened) this.#hello(session, part);
       else this.#fileFound(session, part);
       if (part.replaced && session.live) {
         session.live = false;
+        this.#requests.closeAll("session_changed", this.#output);
         this.#output.write("session.changed", { session: session.id, previous: session.id });
       }
       if (part.error || !part.more) break;
     }
     if (!this.#output.opened) this.#hello(session, part);
     this.#noteProblem(session, part);
-    if (part.error) return false;
+    if (part.error) {
+      if (last) this.#requests.closeAll("terminal_ended", this.#output);
+      return false;
+    }
     if (part.more) return true;
+    let spool = null;
+    // The spool holds permission records (Claude Code hook) and question records (Pi, pi-requests.js).
+    const { state, kind } = this.#status;
+    const spoolKind = state !== "blocked" ? null : kind === "permission" ? kind : kind === "question" && this.#target?.agent === "pi" ? kind : null;
+    if (!last && spoolKind && session.verified && session.id !== null) {
+      const { machine, bare } = splitAddress(this.#terminal.address);
+      spool = await readPermissionSpool({ machine, terminal: bare, session: session.id, kind: spoolKind, timeoutMs: 3_000 });
+      if (signal.aborted || session !== this.#session || last !== this.#ended) return false;
+    }
     const { turns } = session.reader.parser;
     if (!session.live) this.#writeSnapshot(session, turns);
     this.#thread.write(turns, (turn) => last || this.#isOver(turn, started));
+    if (last) {
+      this.#requests.closeAll("terminal_ended", this.#output);
+    } else {
+      const canAnswer = this.#canSend && this.#target?.agent === "claude";
+      // A Pi question record gives a `hook` line: `request.respond` answers it through its answer file.
+      const piHook = this.#offersPiHook(session);
+      this.#requests.sync({
+        terminal: this.#terminal, session, status: this.#status, turns, thread: this.#thread,
+        canKeys: canAnswer, canHook: canAnswer, piHook, spool, output: this.#output,
+      });
+    }
     if (!session.live) {
       this.#output.write("session.ready", { session: session.id });
       session.shown = true;
@@ -237,6 +311,21 @@ class Chat {
       session.ready += 1;
     }
     return false;
+  }
+
+  // The `desktop-chat` record of the terminal now names `session`. #bind keeps a session whose record went
+  // away for its reads only, and the commands refuse it then (handlers.mjs, boundRefusal).
+  #recordNames(session) {
+    return chatState(this.#target) === "record" && this.#target.recordTitle === session.target?.recordTitle;
+  }
+
+  // The stream offers a Pi question `hook` line of `session`: Pi runs, and the live record of the terminal names the
+  // session. On this machine while `can_send` is true. On another machine (a read-only stream, `other_machine`) for
+  // a Pi coordinator whose session a read verified, until the terminal ends.
+  #offersPiHook(session) {
+    if (!session || this.#target?.agent !== "pi" || !this.#recordNames(session)) return false;
+    if (!this.#remote) return this.#canSend;
+    return !this.#ended && session.verified && remotePiCoordinator(this.#terminal, this.#target);
   }
 
   #remoteReadOnly() {
@@ -255,6 +344,7 @@ class Chat {
     else if (part.guessed) reason = "guessed";
     this.#canSend = !remoteReadOnly && reason === null && !this.#ended;
     this.#waitsForFile = !remoteReadOnly && reason === "no_session_file" ? session.id : null;
+    this.#helloAgent = this.#agent();
     this.#output.hello({
       agent: agentName(this.#terminal, this.#target),
       can_send: this.#canSend,
@@ -315,7 +405,13 @@ async function follow(address, chat, commands, signal, failed) {
   const slow = setTimeout(() => failed(hcTimeout()), SNAPSHOT_MS);
   for await (const terminal of followTerminal(address, { signal })) {
     clearTimeout(slow);
-    chat.update(terminal);
+    try {
+      chat.update(terminal);
+    } catch (error) {
+      // The stream ends now, not after `hc events` has ended: a read that runs now sees the abort and writes no line.
+      failed(error);
+      throw error;
+    }
     running ??= chat.run(signal).catch(failed);
   }
   clearTimeout(slow);
@@ -357,6 +453,7 @@ export async function runStream(address, output) {
     if (!output.opened) output.hello(remote ? { can_send: false, read_only_reason: "other_machine" } : undefined);
     commands.finish();
     const { reason } = stop.signal;
+    if (output.opened && reason !== "stdout_closed") chat.closeRequests(typeof reason === "string" ? reason : "error");
     if (typeof reason !== "string") throw reason;
     slot?.release();
     slot = null;

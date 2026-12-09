@@ -1,7 +1,8 @@
 // Owner-task rail: draws the A2UI surfaces belonging to the active space from one local WebSocket
-// producer (props.address, default ws://127.0.0.1:18766/a2ui; optional props.machine).
-// With props.place === "right", an always-loaded host copy in `work-main` owns the single
-// connection and shows the cards in the display block (`owner-rail-right`, `props.role === "display"`)
+// producer (props.address, default ws://127.0.0.1:18766/a2ui; optional props.machine), or from two
+// or more producers, one socket each (props.sources, see sources.js).
+// With props.place === "right", an always-loaded host copy in `work-main` owns the connection
+// (one socket for each source) and shows the cards in the display block (`owner-rail-right`, `props.role === "display"`)
 // at the end of `right-panels` inside `right`, revealing a hidden `right` rail when cards open and
 // hiding it again on close (unless the owner changed rail/panel visibility meanwhile), shrinking
 // fixed right-rail panels toward their header rows when needed and restoring them on close,
@@ -38,6 +39,7 @@ import { drawNode } from "../_lib/a2ui/draw.js";
 import { FOLD_KEY } from "../_lib/fold.js";
 import { HAIRLINE_SHAPES, isHairline } from "../_lib/look.js";
 import { buildOneColumnView, buildTwoColumnView } from "./two-column.js";
+import { SourcesLink } from "./sources.js";
 import {
   DEFAULT_BLOCK_NODE,
   DEFAULT_DISPLAY_BLOCK_NODE,
@@ -259,6 +261,7 @@ export default class OwnerRail extends View {
       block: start.block,
       machine: start.machine,
       machineProp: start.machineProp,
+      sources: Array.isArray(start.sources) ? start.sources.length : 1,
       place: start.place,
       makeEditor: (spec, entry) => this.editor(spec, entry),
       onEditorEvent: () => this.notifyDisplays(),
@@ -331,7 +334,12 @@ export default class OwnerRail extends View {
     }
 
     this.url = start.url;
-    this.makeLink = () => new Link(this.url, { connect: (url) => WebSocket.connect(url) });
+    const connect = (url) => WebSocket.connect(url);
+    // Two or more producers (props.sources): one socket each, one link for the rail (sources.js).
+    const sources = Array.isArray(start.sources) ? start.sources : null;
+    this.makeLink = sources
+      ? () => new SourcesLink(sources, { connect })
+      : () => new Link(this.url, { connect });
     const link = this.rail.attachLink(this.makeLink(), links);
     cx.spawn(async (cx) => {
       const timer = this.makeDeadline(cx);

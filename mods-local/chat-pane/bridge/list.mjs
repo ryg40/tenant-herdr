@@ -1,10 +1,16 @@
 // The mode `list`: the live terminals and their chat, as one document of the chat stream contract.
-import { isLiveTerminal } from "../../_lib/chat-target.js";
+import { isLiveTerminal, splitAddress } from "../../_lib/chat-target.js";
+import { newestUnansweredToolCall } from "../../_lib/transcript.js";
+import { lineId } from "./fit.mjs";
 import { allTerminals } from "./hc.mjs";
 import { stopPrograms } from "./host.mjs";
-import { verifySession } from "./session.mjs";
+import {
+  fallbackRequest, permissionRequestFromRecord, piLeaseMs, questionRequestFromCall, questionRequestFromRecord,
+  readErrState, readPermissionSpool, selectPermissionRecord, selectQuestionRecord,
+} from "./requests.mjs";
+import { SessionReader, verifySession } from "./session.mjs";
 import { spaceName, spaceNames } from "./spaces.mjs";
-import { appTerminal, chatTarget, listEntry } from "./terminals.mjs";
+import { appTerminal, chatTarget, coordinatorLinks, listEntry, remotePiCoordinator } from "./terminals.mjs";
 
 // The list ends within this time after its start: below the 5 s that servr gives the mode `list`.
 const LIST_MS = 4_000;
@@ -32,17 +38,104 @@ export async function listDocument({ signal } = {}) {
   let live;
   let timer;
   let open = true;
+  let doc;
+  // The rows of a Pi question record: the index of the row, the lease of the record on the local clock
+  // (as RequestTracker.sync maps it), and the line that the row gives when the lease has passed.
+  const leases = [];
   try {
     live = (await allTerminals({ signal })).filter(isLiveTerminal).map(appTerminal);
     const terminals = live.map((terminal) => listEntry(terminal));
+    // The links need each live row of the snapshot, and no other read.
+    coordinatorLinks(live).forEach((link, i) => { terminals[i].coordinator = link; });
     // A row can send only when the session file of its record is found in time (no_session_file of `hello`).
     const found = terminals.map(() => false);
-    const waiting = terminals.flatMap((entry, i) => (entry.can_send ? [i] : []));
+    const reqs = terminals.map(() => []);
+    const reqState = terminals.map(() => "current");
+    const blockedQ = [];
+    const verifyQ = [];
+    terminals.forEach((entry, i) => {
+      const k = entry.state === "blocked" ? entry.kind : null;
+      if (k === "auth") { reqs[i] = [fallbackRequest("auth", live[i], null)]; if (entry.can_send) verifyQ.push(i); }
+      else if (k === "permission") {
+        if (entry.chat === "record") { reqState[i] = "unknown"; blockedQ.push(i); }
+        else reqs[i] = [fallbackRequest("permission", live[i], null)];
+      } else if (k === "question") {
+        if (entry.chat !== "none") { reqState[i] = "unknown"; blockedQ.push(i); }
+        else reqs[i] = [fallbackRequest("question", live[i], null)];
+      } else if (entry.can_send) verifyQ.push(i);
+    });
+    const waiting = [...blockedQ, ...verifyQ];
+    const inspect = async (i) => {
+      const terminal = live[i];
+      const entry = terminals[i];
+      const target = chatTarget(terminal);
+      const k = entry.state === "blocked" ? entry.kind : null;
+      if (k === "question") {
+        const reader = new SessionReader();
+        let part = { found: false, guessed: true, more: false };
+        let ran = false;
+        for (let n = 0; n < 20 && open && performance.now() < until; n += 1) {
+          ran = true;
+          part = reader.take(await reader.read(target, false));
+          if (!open || part.error || !part.more) break;
+        }
+        if (!open || !ran || part.more) return;
+        if (part.error) { reqState[i] = readErrState(part.error); return; }
+        const verified = entry.chat === "record" && part.found && !part.guessed;
+        found[i] = entry.can_send && verified;
+        const sid = verified ? target.recordTitle : null;
+        const call = newestUnansweredToolCall(reader.parser.turns);
+        const asked = call?.question?.state === "pending";
+        // A Pi question: the record of pi-requests.js for this call, when it is pending.
+        let piReq = null;
+        let leaseMs = null;
+        if (asked && sid && target.agent === "pi") {
+          const left = Math.floor(until - performance.now());
+          if (left <= 0) return;
+          const spool = await readPermissionSpool({ machine: entry.machine, terminal: splitAddress(terminal.address).bare, session: sid, kind: "question", timeoutMs: left });
+          if (!open) return;
+          if (!spool.ok) { reqState[i] = spool.state; return; }
+          const rec = selectQuestionRecord(spool.records, { toolCallId: call.id, nowMs: spool.nowMs });
+          // The `hook` line of the stream: a sendable row, or a Pi coordinator of another machine (a read-only stream).
+          const hook = found[i] || (entry.machine !== null && remotePiCoordinator(terminal, target));
+          piReq = rec ? questionRequestFromRecord(rec, sid, lineId(call.itemKey), { hook }) : null;
+          if (piReq) leaseMs = piLeaseMs(spool, rec);
+        }
+        const line = asked
+          ? questionRequestFromCall(call, terminal, sid, { canKeys: found[i] && target.agent === "claude" })
+          : fallbackRequest("question", terminal, sid);
+        if (piReq) leases.push({ i, leaseMs, line });
+        reqs[i] = [piReq ?? line];
+        reqState[i] = "current";
+      } else if (k === "permission") {
+        const res = await verifySession(target);
+        if (!open) return;
+        if (!res.ok) { reqState[i] = readErrState(res.error); return; }
+        const verified = typeof res.path === "string" && res.guessed === false;
+        found[i] = entry.can_send && verified;
+        if (!verified) { reqs[i] = [fallbackRequest("permission", terminal, null)]; reqState[i] = "current"; return; }
+        const left = Math.floor(until - performance.now());
+        if (left <= 0) return;
+        const spool = await readPermissionSpool({ machine: entry.machine, terminal: splitAddress(terminal.address).bare, session: target.recordTitle, timeoutMs: left });
+        if (!open) return;
+        if (!spool.ok) { reqState[i] = spool.state; return; }
+        const rec = selectPermissionRecord(spool.records, { createdMs: terminal.created_ms, nowMs: spool.nowMs });
+        reqs[i] = [rec
+          ? permissionRequestFromRecord(rec, terminal, target.recordTitle, { canHook: found[i] && target.agent === "claude", nowMs: spool.nowMs })
+          : fallbackRequest("permission", terminal, target.recordTitle)];
+        reqState[i] = "current";
+      } else {
+        const ok = await sessionFileFound(terminal);
+        if (!open) return;
+        found[i] = ok;
+        if (k === "auth" && ok) reqs[i] = [fallbackRequest("auth", terminal, target.recordTitle)];
+      }
+    };
     const work = async () => {
       // No reader starts after the time is over.
       while (open && waiting.length > 0 && performance.now() < until) {
         const i = waiting.shift();
-        found[i] = await sessionFileFound(live[i]).catch(() => false);
+        await inspect(i).catch(() => { found[i] = false; });
       }
     };
     const late = new Promise((resolve) => {
@@ -57,8 +150,10 @@ export async function listDocument({ signal } = {}) {
     terminals.forEach((entry, i) => {
       entry.can_send = found[i];
       entry.space = spaceName(live[i], spaces);
+      entry.requests = reqs[i];
+      entry.requests_state = reqState[i];
     });
-    return { v: 1, terminals };
+    doc = { v: 1, terminals };
   } finally {
     open = false;
     clearTimeout(timer);
@@ -68,4 +163,9 @@ export async function listDocument({ signal } = {}) {
     stopNames.abort();
     await Promise.all([stopPrograms(), names.done]);
   }
+  // A record can expire while the list waits for other rows, the names and the end of each read: its
+  // row then gives the line of an expired record.
+  const now = performance.now();
+  for (const { i, leaseMs, line } of leases) if (leaseMs <= now) doc.terminals[i].requests = [line];
+  return doc;
 }

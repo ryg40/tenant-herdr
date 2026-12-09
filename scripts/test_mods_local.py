@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / "mods-local"
+PERMISSION_HOOK_TIMEOUT_S = 630
 # Runs the tool with a stand-in for a full disk: the first write of the record after the file
 # WATCHED (in a target of the install) changed in the home fails.
 RECORD_FAILS = """
@@ -129,6 +130,7 @@ class ModsLocal(unittest.TestCase):
         self.src("mods-local/chat-pane/main.js", "export default {};\n")
         self.src("mods-local/chat-pane/mod.json", "{}\n")
         self.src("mods-local/chat-pane/claude-session.py", "import sys\nsys.exit(0)\n")
+        self.src("mods-local/chat-pane/permission-request.py", "import sys\nsys.exit(0)\n")
         self.src("mods-local/spaces-status/main.js", "export default {};\n")
         self.src("mods-local/spaces-status/mod.json", "{}\n")
         self.src("mods-local/UPSTREAM-BASES.json", "{}\n")
@@ -363,6 +365,7 @@ class ModsLocal(unittest.TestCase):
         settings = self.config / "settings.json"
         other = {"model": "x", "env": {"A": "b"}, "permissions": {"allow": ["Bash(ls)"]},
                  "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]}],
+                           "PermissionRequest": [{"hooks": [{"type": "command", "command": "echo foreign-perm"}]}],
                            "SessionStart": [{"hooks": [{"type": "command", "command": "other"}]}]}}
         self.write(settings, json.dumps(other, indent=2) + "\n")
         os.chmod(settings, 0o644)
@@ -383,6 +386,13 @@ class ModsLocal(unittest.TestCase):
                        and any(h.get("command") == command for h in g.get("hooks", []))]
         self.assertEqual(len(pre_matches), 1)
         self.assertIn(other["hooks"]["PreToolUse"][0], data["hooks"]["PreToolUse"])
+        perm_hook = str(self.home / "mods/chat-pane/permission-request.py")
+        perm_command = "python3 -I '" + perm_hook.replace("'", "'\\''") + "'"
+        perm_matches = [h for g in data["hooks"]["PermissionRequest"]
+                        if "matcher" not in g for h in g.get("hooks", []) if h.get("command") == perm_command]
+        self.assertEqual(len(perm_matches), 1)
+        self.assertEqual(perm_matches[0].get("timeout"), PERMISSION_HOOK_TIMEOUT_S)
+        self.assertIn(other["hooks"]["PermissionRequest"][0], data["hooks"]["PermissionRequest"])
         written = settings.read_bytes()
         self.ok("claude-hook", "--config", str(self.config), "--apply")
         self.assertEqual(settings.read_bytes(), written)
@@ -424,6 +434,35 @@ class ModsLocal(unittest.TestCase):
         self.assertEqual(settings.read_bytes(), written)
         self.ok("rollback")
         self.assertEqual(settings.read_bytes(), before)
+
+    def test_claude_hook_updates_only_permission_timeout(self):
+        self.ok("install")
+        settings = self.config / "settings.json"
+        hook = str(self.home / "mods/chat-pane/claude-session.py")
+        cmd = "python3 -I '" + hook.replace("'", "'\\''") + "'"
+        perm = str(self.home / "mods/chat-pane/permission-request.py")
+        perm_cmd = "python3 -I '" + perm.replace("'", "'\\''") + "'"
+        foreign = {"hooks": [{"type": "command", "command": "echo foreign", "timeout": 30}]}
+        for old_hook in (
+            {"type": "command", "command": perm_cmd},
+            {"type": "command", "command": perm_cmd, "timeout": 150},
+            {"type": "command", "command": perm_cmd, "timeout": 60},
+        ):
+            with self.subTest(old_hook=old_hook):
+                doc = {"model": "x", "hooks": {
+                    "SessionStart": [{"hooks": [{"type": "command", "command": cmd}]}],
+                    "SessionEnd": [{"hooks": [{"type": "command", "command": cmd}]}],
+                    "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": cmd}]}],
+                    "PermissionRequest": [{"hooks": [old_hook]}, foreign],
+                }}
+                self.write(settings, json.dumps(doc, indent=2) + "\n")
+                self.ok("claude-hook", "--config", str(self.config), "--apply")
+                after = json.loads(settings.read_text(encoding="utf-8"))
+                expected = {**doc, "hooks": {
+                    **doc["hooks"],
+                    "PermissionRequest": [{"hooks": [{"type": "command", "command": perm_cmd, "timeout": PERMISSION_HOOK_TIMEOUT_S}]}, foreign],
+                }}
+                self.assertEqual(after, expected)
 
     def test_rollback_in_a_copy_of_the_home_leaves_the_settings_of_the_first_home(self):
         self.ok("install")

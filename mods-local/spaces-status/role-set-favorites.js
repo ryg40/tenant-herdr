@@ -3,12 +3,15 @@
 
 import {
   ROLES,
+  ROLE_KEYS,
+  REVIEWER_SLOTS,
   THINKING,
   COPILOT_PREFIX,
   MAX_COPILOT_ID_LENGTH,
   isValidCopilotModel,
   isModelUnavailable,
   providerOf,
+  roleForKey,
   sanitizeRoles,
   writeSpaceRoles,
 } from "../_lib/role-set-runner.js";
@@ -22,7 +25,6 @@ export const MAX_FAVORITES = 20;
 // Upper bound on raw stored items scanned per read so an oversized damaged array cannot stall renders.
 const MAX_RAW_ITEMS_SCAN = 256;
 const MAX_MODEL_LEN = COPILOT_PREFIX.length + MAX_COPILOT_ID_LENGTH;
-const ROLE_MAP = new Map(ROLES.map((r) => [r.id, r]));
 
 const ROLE_SHORT_LABELS = {
   coordinator: "C",
@@ -42,16 +44,17 @@ function boundedOwnKeys(obj, limit) {
 }
 
 /**
- * Canonical string key for a sanitized role set across the four roles in fixed order.
- * Returns "" when every role is on Any.
+ * Canonical string key for a sanitized role set across the four roles and the reviewer slots in
+ * fixed order. Returns "" when every role is on Any. A set with only `reviewer` keeps the key that
+ * it had before the slots.
  */
 export function roleSetKey(roles) {
   const clean = sanitizeRoles(roles);
   const parts = [];
-  for (const role of ROLES) {
-    const entry = clean[role.id];
+  for (const key of ROLE_KEYS) {
+    const entry = clean[key];
     if (!entry) continue;
-    parts.push(`${role.id}=${entry.model}${entry.thinking ? `:${entry.thinking}` : ""}`);
+    parts.push(`${key}=${entry.model}${entry.thinking ? `:${entry.thinking}` : ""}`);
   }
   return parts.join(";");
 }
@@ -60,7 +63,8 @@ export function roleSetKey(roles) {
  * Validates one untrusted favorite entry (`{ roles: { ... } }`) strictly against the same
  * per-role model and thinking rules as a space's saved set. Any damaged field, unknown role,
  * unknown key, invalid model/thinking pair, or all-Any set returns null so damaged entries
- * are ignored whole rather than partially salvaged.
+ * are ignored whole rather than partially salvaged. Reviewer slots with a gap or a repeated
+ * model are damaged too.
  */
 export function validateFavoriteEntry(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -69,12 +73,12 @@ export function validateFavoriteEntry(raw) {
 
   const source = raw.roles;
   if (!source || typeof source !== "object" || Array.isArray(source)) return null;
-  const roleKeys = boundedOwnKeys(source, ROLES.length);
+  const roleKeys = boundedOwnKeys(source, ROLE_KEYS.length);
   if (!roleKeys) return null;
 
   const clean = {};
   for (const roleId of roleKeys) {
-    const role = ROLE_MAP.get(roleId);
+    const role = roleForKey(roleId);
     if (!role) return null;
 
     const entry = source[roleId];
@@ -113,9 +117,11 @@ export function validateFavoriteEntry(raw) {
   if (!key) return null;
 
   const ordered = {};
-  for (const role of ROLES) {
-    if (clean[role.id]) ordered[role.id] = clean[role.id];
+  for (const roleKey of ROLE_KEYS) {
+    if (clean[roleKey]) ordered[roleKey] = clean[roleKey];
   }
+  // sanitizeRoles packs the slots and drops a repeated model: any change means a damaged entry.
+  if (JSON.stringify(sanitizeRoles(ordered)) !== JSON.stringify(ordered)) return null;
   return { roles: ordered, key };
 }
 
@@ -242,15 +248,23 @@ export function shortModelLabel(model) {
   return slash >= 0 ? model.slice(slash + 1) : model;
 }
 
-/** One-line short summary of all four roles (for example `C fable medium | R sonnet medium | W neon xhigh | Rv neon low`). */
+function shortEntry(entry) {
+  const model = shortModelLabel(entry.model);
+  return entry.thinking ? `${model} ${entry.thinking}` : model;
+}
+
+/**
+ * One-line short summary of all four roles (for example `C fable medium | R sonnet medium | W neon xhigh | Rv neon low`).
+ * The reviewer slots follow slot 1 with " + " (for example `Rv neon low + sonnet + opus high`).
+ */
 export function formatFavoriteSummary(roles) {
   const clean = sanitizeRoles(roles);
   return ROLES.map((role) => {
     const tag = ROLE_SHORT_LABELS[role.id] ?? role.id;
-    const entry = clean[role.id];
-    if (!entry?.model) return `${tag} Any`;
-    const model = shortModelLabel(entry.model);
-    return entry.thinking ? `${tag} ${model} ${entry.thinking}` : `${tag} ${model}`;
+    const keys = role.id === "reviewer" ? REVIEWER_SLOTS : [role.id];
+    const entries = keys.map((key) => clean[key]).filter(Boolean);
+    if (!entries.length) return `${tag} Any`;
+    return `${tag} ${entries.map(shortEntry).join(" + ")}`;
   }).join(" | ");
 }
 
@@ -258,22 +272,34 @@ export function formatFavoriteSummary(roles) {
 export function favoriteUnavailableModels(roles, machineModels = null) {
   const clean = sanitizeRoles(roles);
   const out = [];
-  for (const role of ROLES) {
-    const model = clean[role.id]?.model;
+  for (const key of ROLE_KEYS) {
+    const model = clean[key]?.model;
     if (model && isModelUnavailable(model, machineModels)) out.push(model);
   }
   return out;
 }
 
-/** Full readable single-line tooltip naming each role's full model, thinking level, and availability. */
+/**
+ * Full readable single-line tooltip naming each role's full model, thinking level, and availability.
+ * Reviewer slots 2 to 4 follow as `Rv2`, `Rv3`, `Rv4`.
+ */
 export function formatFavoriteTooltip(roles, machineModels = null) {
   const clean = sanitizeRoles(roles);
-  return ROLES.map((role) => {
+  const parts = [];
+  for (const role of ROLES) {
     const tag = ROLE_SHORT_LABELS[role.id] ?? role.id;
-    const entry = clean[role.id];
-    if (!entry?.model) return `${tag}: Any`;
-    const unavailable = isModelUnavailable(entry.model, machineModels);
-    const val = entry.thinking ? `${entry.model} · ${entry.thinking}` : entry.model;
-    return unavailable ? `${tag}: ${val} (not available)` : `${tag}: ${val}`;
-  }).join(" | ");
+    const keys = role.id === "reviewer" ? REVIEWER_SLOTS : [role.id];
+    keys.forEach((key, i) => {
+      const entry = clean[key];
+      const slotTag = i === 0 ? tag : `${tag}${i + 1}`;
+      if (!entry?.model) {
+        if (i === 0) parts.push(`${slotTag}: Any`);
+        return;
+      }
+      const unavailable = isModelUnavailable(entry.model, machineModels);
+      const val = entry.thinking ? `${entry.model} · ${entry.thinking}` : entry.model;
+      parts.push(unavailable ? `${slotTag}: ${val} (not available)` : `${slotTag}: ${val}`);
+    });
+  }
+  return parts.join(" | ");
 }

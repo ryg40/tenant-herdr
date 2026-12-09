@@ -9,16 +9,17 @@ window. The mod only reads files that other programs write. It sends no request 
 - A section label: `Quota` in the tokyo pill look, `QUOTA` in the obsidian hairline look. A hover on the
   label shows which subscription has a shared reading now.
 - One row for each account, in identity order: `Codex1`, `Codex2`, ... then `Claude` (or `Claude1` and
-  `Claude2`), then `Copilot`, then `Antigravity`. `*` marks the Claude slot of the last `claude-account`
+  `Claude2`), then `Copilot`, then `Antigravity`, then `OpenRouter`. `*` marks the Claude slot of the last `claude-account`
   switch. Percent, state and reset time never change the order.
 - Row labels take their provider color from the theme via the shared `_lib/provider-color.js` helper
   (matching the role tiles): Codex in green (`ansi2`), Claude in red (`ansi1`, including the `*` mark on
   the active slot), and Antigravity in blue (`ansi4`), each with a fallback when the theme lacks that
-  token. Any other provider (such as `Copilot`) keeps `muted`.
+  token. Any other provider (such as `Copilot` and `OpenRouter`) keeps `muted`.
 - The rows that show: an account with a reading, and an account whose last collection failed (`✗ error`).
   An account with no reading and no error takes no row. A Codex account with no login takes no row, as in
   the Claude Code status line.
-- One chip for each window. The fill has the width of the remaining percent.
+- One chip for each window. The fill has the width of the remaining percent (for OpenRouter, the money
+  left on a fixed $25 scale).
 
 | State | Chip | Theme token |
 | --- | --- | --- |
@@ -34,8 +35,9 @@ window. The mod only reads files that other programs write. It sends no request 
   columns wraps under the same columns, so the chips stay in columns.
 - The free cells of the last line of a row show `stale`, else the relative reset of the lowest window
   (`↺ 2h 47m`). With no free cell, `stale` takes a line of its own, and the reset is only in the details.
-- A hover on a row shows its details: for each window the percent left, the absolute reset time and the
-  relative one; the plan of a Codex account; the saved subscription period end of a Codex account with a
+- A hover on a row shows its details: for each window the percent left (or the dollars left for OpenRouter), the
+  absolute reset time and the relative one; the plan of a Codex or Copilot account; where the money left of an
+  OpenRouter account comes from (`$18.18 left of the balance` or `$9.50 left of the key limit`); the saved subscription period end of a Codex account with a
   token file, with the footer's words (`period end 2026-12-05 (cached)`, `(cached, stale)`,
   `(cached, past)`; a cached date, never a billing date); the age of the reading and its files.
 - Times are local. The JavaScript of the app has no `Intl`, so the zone shows as the UTC offset (`UTC-5`),
@@ -55,6 +57,7 @@ reads no settings file. A writer that uses another folder is not read.
 | `Codex<n>` | `codex-usage.json` | `{ attemptAt, at, goodAt, snapshot }`; `snapshot` is the `CodexStatusSnapshot` of tenant-pi | The same Claude Code status line, when the Codex meter is on and a login exists; also the `agy` status line. The mod reads only this plain file name, which the `agy` status line writes for the default Pi profile only |
 | `Copilot` | `copilot-usage.json` | `{ attemptAt, at, snapshot }`; `snapshot` is the `CopilotStatusSnapshot` of tenant-pi | The same two status lines, when the Copilot meter is on and a login exists, with the same limit to the default Pi profile |
 | `Antigravity` | `antigravity-usage.json` | `{ attemptAt, at, windows, other, backoffAt, backoffUntil }` | `ops-footer` in Pi (`agy -p "/usage"`, one run in 5 minutes for the computer); the two status lines run the same reading when it is configured |
+| `OpenRouter` | `openrouter-usage.json` | `{ attemptAt, at, limit, spent, interval, resetsAt, balance }` (`key` is dropped by the reader) | `ops-footer` in Pi (`GET /api/v1/key` and `/api/v1/credits`, one run in 5 minutes for the computer) |
 
 - The Codex and Copilot rows stay absent only when no writer gave a usable `codex-usage.json` or
   `copilot-usage.json`. An older version of the Claude Code status line writes neither file.
@@ -73,6 +76,18 @@ reads no settings file. A writer that uses another folder is not read.
 - Codex: an account with `login: false` takes no row. After a credential failure the status line keeps the
   last good reading of the account as `unknown`; its age is the time in `goodAt`. Without a valid time
   there, its percents show as `n/a`: a cached percent of an unknown age is no reading.
+- Copilot: a reading with `state` `ok` and no metered window shows one `unlimited` chip (normal state,
+  full fill) and its plan in the hover. `absent` gives no row and `error` gives `✗ error`.
+- OpenRouter: the chip shows the money left, as the `OpenRouter` row of ops-footer. The amount is the account
+  `balance`; with no `balance`, or when the key limit left (`limit - spent`, for a `limit` above 0) is smaller,
+  it is the limit left. The fill is `min(max(amount, 0), 25) / 25`: empty at $0 left, full at $25 left and
+  above. The text is the window label and the dollars left: `left $18.18` for the balance (no reset time),
+  or the interval label for the limit left (for example `month $9.50`, with its reset time). A fill of 25
+  percent ($6.25) or less is low (`⚠`), 10 percent ($2.50) or less is exhausted (`✗`), as in the footer, so
+  an empty chip is the alarm. A reading with no `balance` and no `limit` above 0 gives no row: no amount of
+  money left is known, and a spend meter would show the reverse. A `limit` of 0 gives no row, also with a
+  `balance`, as in the footer. An old reading, a missing `spent`, a passed
+  reset (`n/a`) or a refused shape follows the existing rules.
 - A back-off of the Antigravity reading, or an empty reading (an API-key sign-in), gives no row, as in the
   footer.
 - The mod never runs `agy`. The footer and the status lines run it, and only with a sign-in file or with the footer setting
@@ -89,6 +104,7 @@ row.
 | Codex | `checkedAt` of the snapshot; for the cached percents of an `unknown` account, its time in `goodAt`, when a chip shows one of them (a percent whose reset has passed shows `n/a` and does not count) | `staleAfter` (at most 2 hours), at least 2 x 300 s + 33 s (the Codex poll of the status line), + 45 s |
 | Copilot | `checkedAt` of the snapshot | `staleAfter` (at most 2 hours), at least 153 s, + 45 s |
 | Antigravity | `at` | 15 minutes + 45 s |
+| OpenRouter | `at` | 15 minutes + 45 s |
 
 The 45 s are one refresh of the mod. The mod reads no `pollSeconds`: a longer poll period in the Pi
 settings can show a row as `stale` before its next reading.
@@ -119,17 +135,19 @@ reaches the view. The reader checks each field with the same lists before it wri
   `openai-codex-<n>` is `Codex<n>` (n below 900); the slots `1` and `2`; any other id gives no row.
 - Window labels: Claude `5h`, `7d`, `opus`, `sonnet`, `fable`. Codex: a duration of 1 to 3 digits with `m`,
   `h` or `d`, or `week`, `weekly` (shown as `week`) and `daily` (shown as `24h`); any other label shows as
-  `window`. Copilot `premium`, `chat`, `compl`. Antigravity `5h`, `7d`.
+  `window`. Copilot `premium`, `chat`, `compl` (or `unlimited` when `state` is `ok` with no metered window).
+  Antigravity `5h`, `7d`. OpenRouter: `daily` (`24h`), `weekly` (`week`), `monthly` (`month`), or `total`
+  for a limit that never resets.
 - Percents: numbers in 0 to 100. A string is not a percent.
 - Times: a reading time after 2001 and at most 5 minutes after the clock. An ISO reset needs a real
   calendar date and a zone (`Z` or `+hh:mm`). A reset more than 400 days from now is no reset.
-- The plan shows only for Codex, from its list of normalized plans. Summaries, error texts, group names,
-  account hashes and other fields never cross.
+- The plan shows for Codex (from its list of normalized plans) and Copilot (`[a-z_]{1,40}`). Summaries,
+  error texts, group names, account hashes, OpenRouter `key` hashes and other fields never cross.
 
 ## Refresh
 
 The mod runs the reader again every 45 seconds (`REFRESH_MS` in `sources.js`). A failed run, or an answer
-that lacks one of the 10 files or has a value of the wrong type, keeps the last files, so their rows turn
+that lacks one of the 11 files or has a value of the wrong type, keeps the last files, so their rows turn
 `stale` and then go. Only a complete answer replaces them: then a file that is gone takes its row with it.
 `render()` reads no file, runs no program and makes no request: it draws the rows of the last read, with
 the relative times of now, in the look of the theme now (`_lib/look.js` takes the theme name from
@@ -183,7 +201,7 @@ The app loads the mod when the layout names it, and again when its files change.
 ## Privacy
 
 - One reader opens the files: `quota_read.py`, run as `python3 -I` with no argument. Its list of files is
-  fixed: the 10 files of the Sources table, in the two folders below home. It opens nothing else and
+  fixed: the 11 files of the Sources table, in the two folders below home. It opens nothing else and
   writes nothing.
 - The reader parses each file and writes only the fields that `sources.js` reads, each after its check:
   numbers in their range, strict times (a real calendar date, clock and zone offset, the checks of

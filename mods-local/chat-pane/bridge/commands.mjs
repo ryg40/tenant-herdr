@@ -4,6 +4,8 @@ import { COMMAND_BYTES } from "./output.mjs";
 
 // The most lines that wait at one time: for `hello`, and for the answer of an earlier command.
 const MAX_WAITING = 32;
+// The longest `request.respond` command line, in UTF-8 bytes (contract bound).
+export const REQUEST_COMMAND_BYTES = 16_384;
 // Stands for all lines above it that came before `hello`.
 const MORE = Symbol("more lines");
 
@@ -91,6 +93,7 @@ export class Commands {
     if (!isId(command.id)) return "no id";
     // A name only, and only one of the table itself: a lookup turns an array into its text.
     if (typeof command.type !== "string" || !Object.hasOwn(this.#handlers, command.type)) return "not supported";
+    if (command.type === "request.respond" && Buffer.byteLength(line, "utf8") > REQUEST_COMMAND_BYTES) return "too long";
     return this.#closed ? ENDING_REASON : null;
   }
 

@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "type": "request.open",
+  "id": "req_0123456789abcdef0123456789abcdef",
+  "session": "b1210fec-e2e4-49f1-9c5b-f4414b70f835",
+  "terminal": "t7",
+  "kind": "permission",
+  "status": "pending",
+  "method": "terminal",
+  "tool": "Bash",
+  "arg": "git status",
+  "arg_truncated": false,
+  "created_at": "2026-12-06T22:57:00.123Z"
+}

@@ -6,10 +6,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { OTHER_SESSION_REASON, TERMINAL_UNREAD_REASON } from "../../_lib/stop.js";
 import { newestUnansweredToolCall, parseTranscript } from "../../_lib/transcript.js";
 import { CLAIM_MAX_AGE_MS, claimFolder, claimQuestion } from "../bridge/claim.mjs";
@@ -21,6 +22,8 @@ import {
   PI_KEYS_REASON, SCREEN_REASON, bindCommand, streamHandlers,
 } from "../bridge/handlers.mjs";
 import { appTerminal, liveTerminal } from "../bridge/terminals.mjs";
+import { exec as hostExec } from "../bridge/host.mjs";
+import { permissionRequestFromRecord, questionRequestFromRecord } from "../bridge/requests.mjs";
 import { Thread } from "../bridge/thread.mjs";
 
 const SID = "7b8f4a21-3d19-4c6e-8b5a-91d2e3f4a501";
@@ -684,4 +687,230 @@ test("each key of a remote coordinator question.answer goes to <machine>/t.. wit
       flags: { "--if-blocked": "question", "--if-app": "claude-code", "--if-record": `desktop-chat=${SID}` },
     });
   }
+});
+
+const PERM_ID = "req_11111111111111111111111111111111";
+const TERM_PERM_ID = "req_22222222222222222222222222222222";
+const AUTH_ID = "req_a_33333333333333333333333333333333";
+const HELPER_PATH = new URL("../request-answer.py", import.meta.url);
+const HELPER_SRC = readFileSync(HELPER_PATH, "utf8");
+
+function permFixture({ address = "t8", role = null, remote = false, execFn }) {
+  const term = { ...terminal("blocked", SID), address, status: { app: "claude-code", state: "blocked", kind: "permission" }, ...(role ? { labels: { "skill.role": role } } : {}) };
+  const live = seen(term);
+  const shown = session(live);
+  const openMap = new Map([
+    [PERM_ID, { req: { v: 1, type: "request.open", id: PERM_ID, session: SID, kind: "permission", status: "pending", method: "hook", expires_at: new Date(Date.now() + 60_000).toISOString() }, meta: { source: "spool", hostNowMs: Date.now(), replyAtMs: performance.now() } }],
+    [TERM_PERM_ID, { req: { v: 1, type: "request.open", id: TERM_PERM_ID, session: SID, kind: "permission", status: "pending", method: "terminal", expires_at: null }, meta: { source: "spool" } }],
+    [AUTH_ID, { req: { v: 1, type: "request.open", id: AUTH_ID, session: null, kind: "auth", status: "unknown", method: "terminal", expires_at: null }, meta: { source: "blocked" } }],
+  ]);
+  const stream = () => ({ canSend: true, session: shown, live, requests: { open: (id) => openMap.get(id) ?? null } });
+  const hcFn = async (args) => (args[0] === "get" ? { code: 0, stdout: JSON.stringify(term), stderr: "" } : { code: 1, stdout: "", stderr: "" });
+  const respond = (cmd) => streamHandlers({ stream, hcFn, execFn, remote })["request.respond"](cmd, new AbortController().signal, bindCommand(stream()));
+  return { respond };
+}
+
+test("request.respond refuses wrong session, non-open request_id, terminal-method record, and auth request with no helper run", async () => {
+  let runs = 0;
+  const { respond } = permFixture({ execFn: async () => { runs += 1; return { code: 0, stdout: "", stderr: "" }; } });
+  for (const cmd of [
+    { id: "c1", type: "request.respond", request_id: PERM_ID, session: OTHER_SID, decision: "accept" },
+    { id: "c2", type: "request.respond", request_id: "req_99999999999999999999999999999999", session: SID, decision: "accept" },
+    { id: "c3", type: "request.respond", request_id: TERM_PERM_ID, session: SID, decision: "accept" },
+    { id: "c4", type: "request.respond", request_id: AUTH_ID, session: SID, decision: "accept" },
+  ]) assert.equal((await respond(cmd)).result, "refused", cmd.id);
+  assert.equal(runs, 0);
+});
+
+test("request.respond passes permission answers only on stdin for local and remote runs", async (t) => {
+  for (const [label, opts, decision, expectedTerminal] of [
+    ["local", { address: "t8", remote: false }, "accept", "t8"],
+    ["remote", { address: "otherhost/t2a", role: "coordinator", remote: true }, "decline", "t2a"],
+  ]) {
+    const calls = [];
+    const { respond } = permFixture({ ...opts, execFn: async (cmd, args, execOpts) => { calls.push({ cmd, args, execOpts }); return { code: 0, stdout: '{"ok":true,"result":"accepted","confirmed":true}\n', stderr: "" }; } });
+    assert.equal((await respond({ id: "r1", type: "request.respond", request_id: PERM_ID, session: SID, decision })).result, "accepted", label);
+    assert.equal(calls.length, 1, label);
+    if (opts.remote) {
+      assert.deepEqual(calls[0].args, ["-I", "-c", HELPER_SRC]);
+      assert.equal(calls[0].execOpts.on, "otherhost");
+    } else {
+      assert.deepEqual(calls[0].args, ["-I", fileURLToPath(HELPER_PATH)]);
+    }
+    assert.deepEqual(JSON.parse(calls[0].execOpts.input), { v: 1, id: PERM_ID, session: SID, terminal: expectedTerminal, decision });
+  }
+  const dir = mkdtempSync(join(tmpdir(), "hc-exec-in-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const [argvLog, stdinLog] = [join(dir, "argv.txt"), join(dir, "stdin.txt")];
+  writeFileSync(join(bin, "hc"), `#!/bin/sh\nprintf '%s\\n' "$@" > "${argvLog}"\ncat > "${stdinLog}"\nprintf '{"code":0,"stdout":"e30=","stderr":""}\\n'\n`, { mode: 0o755 });
+  const prevPath = process.env.PATH;
+  process.env.PATH = `${bin}:${prevPath}`;
+  try {
+    const body = JSON.stringify({ v: 1, id: PERM_ID, session: SID, terminal: "t2a", decision: "accept" });
+    await hostExec("python3", ["-I", "-c", "pass"], { on: "otherhost", input: body, timeout: 5_000 });
+    const hcArgv = readFileSync(argvLog, "utf8");
+    assert.ok(hcArgv.split("\n").includes("-i"));
+    for (const field of [PERM_ID, SID, "t2a", "accept"]) assert.equal(hcArgv.includes(field), false);
+    assert.equal(readFileSync(stdinLog, "utf8"), body);
+  } finally { process.env.PATH = prevPath; }
+});
+
+test("request.respond maps helper results and never retries", async () => {
+  for (const [label, run, expected] of [
+    ["confirmed false", async () => ({ code: 0, stdout: '{"ok":true,"result":"accepted","confirmed":false}\n', stderr: "" }), "unconfirmed"],
+    ["timeout", async () => { throw new Error("python3 took longer than 10 s and was stopped"); }, "unconfirmed"],
+    ["unparsable", async () => ({ code: 0, stdout: "not-json\n", stderr: "" }), "unconfirmed"],
+    ["stale", async () => ({ code: 1, stdout: '{"ok":false,"result":"stale"}\n', stderr: "" }), "refused"],
+    ["replayed", async () => ({ code: 1, stdout: '{"ok":false,"result":"replayed"}\n', stderr: "" }), "refused"],
+  ]) {
+    let calls = 0;
+    const { respond } = permFixture({ execFn: async () => { calls += 1; return run(); } });
+    assert.equal((await respond({ id: "m1", type: "request.respond", request_id: PERM_ID, session: SID, decision: "accept" })).result, expected, label);
+    assert.equal(calls, 1, label);
+  }
+});
+
+test("a permission record with no expires_at stays method terminal", () => {
+  const now = Date.now();
+  const base = { id: PERM_ID, session: SID, terminal: "t8", kind: "permission", status: "pending", tool: "Bash", arg: "git status", arg_truncated: false, created_at: new Date(now).toISOString() };
+  const legacy = permissionRequestFromRecord({ ...base, expires_at: null }, null, SID, { canHook: true, nowMs: now });
+  assert.equal(legacy.method, "terminal");
+  assert.deepEqual(legacy.respond, { decisions: [], free_text: false });
+  const waiting = permissionRequestFromRecord({ ...base, expires_at: new Date(now + 60_000).toISOString() }, null, SID, { canHook: true, nowMs: now });
+  assert.equal(waiting.method, "hook");
+  assert.deepEqual(waiting.respond, { decisions: ["accept", "decline"], free_text: false });
+});
+
+// A Pi terminal blocked on the question of the record fixture, with its `hook` request line open (the fixtures of
+// docs/fixtures/chat-requests). `questions`: the questions of the record; `lease`: ms left of its lease;
+// `closeOnGet`: the line closes at the new read of the terminal; `readOnly`: the stream of a Pi coordinator of another
+// machine (`can_send` false) that offers the line. `execFn` stands for the helper; each `hc` call that sends a key or a
+// text or interrupts the agent is kept in `acts`.
+const fixtureOf = (name) => JSON.parse(readFileSync(new URL(`../../../docs/fixtures/chat-requests/${name}`, import.meta.url), "utf8"));
+const PI_RECORD = fixtureOf("question-record-pi.json");
+const PI_RESPOND = fixtureOf("request-respond-question.json");
+const PI_ITEM = `tool:${PI_RECORD.tool_call_id}`;
+const EXTRAS = { question: "Which extras?", header: "Extras", multi_select: true, options: [{ label: "X", description: null }, { label: "Y", description: null }] };
+const HELPER_OK = { code: 0, stdout: '{"ok":true,"result":"accepted","confirmed":true}\n', stderr: "" };
+// The `hc` calls that act on the terminal (a key, a text, an interrupt), not a read such as `keys --help`.
+const ACTS = new Set(["keys", "send", "interrupt"]);
+// A stream line without its transport fields.
+const lineBody = ({ type: _type, seq: _seq, ...body }) => body;
+function piRespond({ address = "t8", role = null, remote = false, readOnly = false, questions = PI_RECORD.questions, lease = 60_000, closeOnGet = false, execFn }) {
+  const base = blockedOn("question", "pi");
+  const term = { ...base, address, records: { "desktop-chat": { ...base.records["desktop-chat"], title: PI_RESPOND.session } },
+    ...(role ? { labels: { "skill.role": role } } : {}) };
+  const live = seen(term);
+  const turns = [{ id: 1, items: [{ kind: "tool", status: "running", itemKey: PI_ITEM, id: PI_RECORD.tool_call_id, question: { harness: "pi", state: "pending" } }] }];
+  const shown = { ...session(live), ready: 1 };
+  shown.reader = { ...shown.reader, parser: { turns } };
+  const req = questionRequestFromRecord({ ...PI_RECORD, questions }, PI_RESPOND.session, PI_ITEM, { hook: true });
+  const entry = { req, meta: { source: "record", item: PI_ITEM, leaseMs: performance.now() + lease } };
+  const thread = { question: (item) => (item === PI_ITEM ? { open: true, answered: null, turn: 1 } : null) };
+  let open = true;
+  const stream = () => ({ canSend: !readOnly, ...(readOnly ? { canRespond: true } : {}), session: shown, live, thread,
+    requests: { open: (id) => (open && id === req.id ? entry : null) } });
+  const acts = [];
+  const hcFn = async (args) => {
+    if (ACTS.has(args[0]) && args[1] !== "--help") acts.push(args);
+    if (args[0] !== "get") return { code: 1, stdout: "", stderr: "" };
+    open &&= !closeOnGet;
+    return { code: 0, stdout: JSON.stringify(term), stderr: "" };
+  };
+  const handlers = streamHandlers({ stream, hcFn, execFn, remote, claimFolder: tmpClaims() });
+  const run = (type, fields = {}) => handlers[type]({ ...PI_RESPOND, type, ...fields }, new AbortController().signal, bindCommand(stream()));
+  return { run, req, acts };
+}
+
+test("request.respond refuses a Pi answer with a label not in the record, a repeated label or a control character, before the helper", async () => {
+  const questions = [PI_RECORD.questions[0], EXTRAS];
+  // One answer for each question: `one` for the single choice, `several` for the multiple choice.
+  const both = (one, several) => ({ answers: [{ question_index: 0, selected: [], custom_text: null, ...one },
+    { question_index: 1, selected: [], custom_text: null, ...several }] });
+  for (const [label, fields, expected] of [
+    ["valid", both({ selected: ["B"] }, { selected: ["X", "Y"], custom_text: "line one\n\tline two" }), "accepted"],
+    ["not an option", both({ selected: ["C"] }, { selected: ["X"] }), "refused"],
+    ["repeated label", both({ selected: ["B"] }, { selected: ["X", "X"] }), "refused"],
+    ["ESC", both({ selected: ["B"] }, { custom_text: "\x1b[2J" }), "refused"],
+    ["BEL", both({ custom_text: "a\x07b" }, { selected: ["X"] }), "refused"],
+    ["C1", both({ custom_text: "a\u009bb" }, { selected: ["X"] }), "refused"],
+  ]) {
+    const inputs = [];
+    const { run, acts } = piRespond({ questions, execFn: async (_cmd, _args, opts) => { inputs.push(JSON.parse(opts.input)); return HELPER_OK; } });
+    assert.equal((await run("request.respond", fields)).result, expected, label);
+    assert.equal(inputs.length, expected === "accepted" ? 1 : 0, label);
+    assert.deepEqual(acts, [], `${label}: no key and no send`);
+  }
+});
+
+test("request.respond maps the helper replies of a Pi answer, one run each, and only a confirmed receipt is accepted", async () => {
+  for (const [label, reply, expected] of [
+    ["receipt applied", async () => HELPER_OK, "accepted"],
+    ["not applied", async () => ({ code: 1, stdout: '{"ok":false,"result":"not_applied","code":"invalid_answer"}\n', stderr: "" }), "refused"],
+    ["no receipt", async () => ({ code: 0, stdout: '{"ok":true,"result":"accepted","confirmed":false}\n', stderr: "" }), "unconfirmed"],
+    ["bad reply", async () => ({ code: 0, stdout: "not-json\n", stderr: "" }), "unconfirmed"],
+    ["no reply", async () => { throw new Error("python3 took longer than 10 s and was stopped"); }, "unconfirmed"],
+  ]) {
+    const calls = [];
+    const { run, req } = piRespond({ execFn: async (cmd, args, opts) => { calls.push({ cmd, args, opts }); return reply(); } });
+    assert.equal((await run("request.respond")).result, expected, label);
+    assert.equal(calls.length, 1, label);
+    if (label === "receipt applied") {
+      // The valid answer goes on stdin only, to the fixed helper, and the line is the one of the fixture.
+      assert.equal(calls[0].cmd, "python3");
+      assert.deepEqual(calls[0].args, ["-I", fileURLToPath(HELPER_PATH)]);
+      assert.deepEqual(JSON.parse(calls[0].opts.input), { ...fixtureOf("question-answer-pi.json"), terminal: "t8" });
+      assert.deepEqual(lineBody(req), lineBody(fixtureOf("request-open-question-pi.json")));
+    }
+  }
+});
+
+test("request.respond for a Pi question stays refused for a remote non-coordinator, other remote commands, a closed or expired record", async () => {
+  const remote = (role) => ({ address: "otherhost/t2d", role, remote: true });
+  const otherMachine = { result: "refused", reason: OTHER_MACHINE_REASON };
+  for (const [label, opts, type, expected] of [
+    ["remote coordinator", remote("coordinator"), "request.respond", { result: "accepted", reason: null }],
+    ["remote worker", remote("worker"), "request.respond", otherMachine],
+    ["remote no role", remote(null), "request.respond", otherMachine],
+    ["remote coordinator prompt.send", remote("coordinator"), "prompt.send", otherMachine],
+    ["remote coordinator turn.stop", remote("coordinator"), "turn.stop", otherMachine],
+    ["record closes before the write", { closeOnGet: true }, "request.respond", "refused"],
+    ["expired record", { lease: -1 }, "request.respond", "refused"],
+  ]) {
+    const calls = [];
+    const { run, acts } = piRespond({ ...opts, execFn: async (_cmd, _args, execOpts) => { calls.push(execOpts); return HELPER_OK; } });
+    const res = await run(type, { text: "Hello" });
+    if (typeof expected === "string") assert.equal(res.result, expected, label);
+    else assert.deepEqual(res, expected, label);
+    assert.equal(calls.length, res.result === "accepted" ? 1 : 0, label);
+    if (calls.length) assert.equal(calls[0].on, "otherhost", label);
+    assert.deepEqual(acts, [], `${label}: no key, send or interrupt`);
+  }
+});
+
+// The read-only stream of a Pi coordinator on another machine, with its Pi question `hook` line open.
+const remotePi = (execFn) => piRespond({ address: "otherhost/t2d", role: "coordinator", remote: true, readOnly: true, execFn });
+
+test("a remote Pi coordinator: request.respond on a hook line runs the helper on that machine, with the answer on stdin only", async () => {
+  const calls = [];
+  const { run, acts } = remotePi(async (cmd, args, opts) => { calls.push({ cmd, args, opts }); return HELPER_OK; });
+  assert.deepEqual(await run("request.respond"), { result: "accepted", reason: null });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, "python3");
+  assert.deepEqual(calls[0].args, ["-I", "-c", HELPER_SRC]);
+  assert.equal(calls[0].opts.on, "otherhost");
+  assert.deepEqual(JSON.parse(calls[0].opts.input), { ...fixtureOf("question-answer-pi.json"), terminal: "t2d" });
+  assert.deepEqual(acts, [], "no key, send or interrupt");
+});
+
+test("a remote Pi coordinator: prompt.send and question.answer are refused with other_machine, and no hc call acts on the terminal", async () => {
+  let helperRuns = 0;
+  const { run, acts } = remotePi(async () => { helperRuns += 1; return HELPER_OK; });
+  for (const [type, fields] of [["prompt.send", { text: "Hello" }], ["question.answer", { item: PI_ITEM }]]) {
+    assert.deepEqual(await run(type, fields), { result: "refused", reason: OTHER_MACHINE_REASON }, type);
+  }
+  assert.equal(helperRuns, 0);
+  assert.deepEqual(acts, [], "no key, send or interrupt");
 });

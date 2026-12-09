@@ -289,6 +289,16 @@ test("a Claude Code first Send passes the session hook with --settings before --
     assert.deepEqual(more, [], event);
     assert.deepEqual(shellWords(command), ["python3", "-I", hook], event);
   }
+  const permHook = "/app home/it's/mods/chat-pane/permission-request.py";
+  const permMatches = settings.hooks.PermissionRequest
+    .filter((g) => g.matcher === undefined)
+    .flatMap((g) => g.hooks)
+    .filter((h) => {
+      const words = shellWords(h.command);
+      return words.length === 3 && words[0] === "python3" && words[1] === "-I" && words[2] === permHook;
+    });
+  assert.equal(permMatches.length, 1);
+  assert.equal(permMatches[0].timeout, 630);
   const pi = await launch("pi", ["pi"], { id: UUID, extension: "/app-home/mods/chat-pane/pi-session.js" });
   assert.ok(!pi.argv.some((a) => a.startsWith("--settings")));
   // Claude Code keeps only the last --settings: the owner's own one stays, and no second one goes.

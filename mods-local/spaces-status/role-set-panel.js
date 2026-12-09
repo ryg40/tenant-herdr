@@ -22,6 +22,7 @@ export const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi
 export const POPOVER_WIDTH = 236;
 export const POPOVER_MAX_HEIGHT = 480;
 export const MODEL_LIST_MAX_HEIGHT = 232;
+export const REVIEWER_THINKING_MAX_HEIGHT = 120;
 export const FAVORITES_POPOVER_WIDTH = 420;
 export const FAVORITES_POPOVER_MAX_HEIGHT = 340;
 export const FAVORITES_LIST_MAX_HEIGHT = 260;
@@ -228,7 +229,23 @@ export function renderRoleSetPanel({
     hasAnyRoleSet,
     copilotModelsOf,
     isModelUnavailable,
+    REVIEWER_SLOTS,
   } = api;
+  const reviewerInfo = (role) => {
+    const choices = role.id === "reviewer" ? REVIEWER_SLOTS.map((key) => roles[key]).filter(Boolean) : null;
+    const entry = choices ? (choices[0] ?? null) : (roles[role.id] ?? null);
+    const all = choices ?? (entry ? [entry] : []);
+    const unavailable = all.some((e) => isModelUnavailable(e?.model, machineModels));
+    const tipOf = (e) => (isModelUnavailable(e.model, machineModels)
+      ? `${e.model} — not available on this machine`
+      : (e.thinking ? `${e.model} · ${e.thinking}` : e.model));
+    const tip = !all.length
+      ? null
+      : choices && choices.length > 1
+        ? choices.map((e, i) => `${i + 1}${i === 0 ? " (main)" : ""}: ${tipOf(e)}`).join(" | ") + " — council: all"
+        : tipOf(all[0]);
+    return { entry, extra: choices ? Math.max(0, choices.length - 1) : 0, unavailable, tip };
+  };
   const scopeText = space.machine ? `${space.machine} / ${space.name}` : space.name;
   const showLegend = hasAnyRoleSet(roles, machineModels);
   const showCopilotLegend = copilotModelsOf(machineModels).length > 0
@@ -277,17 +294,11 @@ export function renderRoleSetPanel({
     const dividerColor = t?.border ?? PALETTE.legendDivider;
 
     const tile = (role) => {
-      const entry = roles[role.id] ?? null;
-      const unavailable = isModelUnavailable(entry?.model, machineModels);
+      const { entry, extra, unavailable, tip } = reviewerInfo(role);
       const isOpen = openRole === role.id;
       const valColor = isOpen ? titleColor : unavailable ? errorColor : entry?.model ? mutedColor : dimColor;
       const bg = isOpen ? openBg : unavailable ? (alpha(errorColor, "14") ?? tileBg) : tileBg;
       const border = isOpen ? openBorder : unavailable ? (alpha(errorColor, "66") ?? errorColor) : tileBorder;
-      const tip = entry?.model
-        ? (unavailable
-          ? `${entry.model} — not available on this machine`
-          : (entry.thinking ? `${entry.model} · ${entry.thinking}` : entry.model))
-        : null;
       return v_flex()
         .id(`role-tile-${role.id}`)
         .flex_1()
@@ -327,6 +338,7 @@ export function renderRoleSetPanel({
               .text_color(valColor)
               .child(div().flex_initial().min_w(0).truncate().child(displayModelName(entry.model)))
               .when(Boolean(entry.thinking), (el) => el.child(div().flex_none().child(` · ${entry.thinking}`)))
+              .when(extra > 0, (el) => el.child(div().flex_none().pl(4).font_semibold().text_color(isOpen ? titleColor : mutedColor).child(`+${extra}`)))
             : div().min_w(0).truncate().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.small).text_color(valColor).child("Any"),
         )
         .when(unavailable, (el) =>
@@ -569,18 +581,12 @@ export function renderRoleSetPanel({
   const dividerColor = t?.border ?? PALETTE.legendDivider;
 
   const tile = (role) => {
-    const entry = roles[role.id] ?? null;
-    const unavailable = isModelUnavailable(entry?.model, machineModels);
+    const { entry, extra, unavailable, tip } = reviewerInfo(role);
     const provider = providerOf(entry?.model);
     const isOpen = openRole === role.id;
     const valColor = isOpen ? titleColor : unavailable ? errorColor : providerAccent(t, PALETTE, provider);
     const bg = isOpen ? (t?.selected ?? tileBg) : unavailable ? (alpha(errorColor, "1a") ?? tileBg) : tileBg;
     const border = isOpen ? focusBorder : unavailable ? errorColor : tileBorder;
-    const tip = entry?.model
-      ? (unavailable
-        ? `${entry.model} — not available on this machine`
-        : (entry.thinking ? `${entry.model} · ${entry.thinking}` : entry.model))
-      : null;
     return v_flex()
       .id(`role-tile-${role.id}`)
       .flex_1()
@@ -624,6 +630,7 @@ export function renderRoleSetPanel({
             .text_color(valColor)
             .child(div().flex_initial().min_w(0).truncate().child(displayModelName(entry.model)))
             .when(Boolean(entry.thinking), (el) => el.child(div().flex_none().child(` · ${entry.thinking}`)))
+            .when(extra > 0, (el) => el.child(div().flex_none().pl(4).font_semibold().text_color(isOpen ? titleColor : mutedColor).child(`+${extra}`)))
           : div().min_w(0).truncate().font_family(mono).text_size(10).text_color(valColor).child("Any"),
       )
       .when(unavailable, (el) =>
@@ -861,7 +868,12 @@ export function renderRoleSetPanel({
   return card.child(innerContent);
 }
 
-export function renderRoleSetPopoverBody({ t = null, mono = "JetBrains Mono", spaceId, spaceMachine, role, roles, machineModels, sample, roleSet, shared, setShared, api }) {
+export function renderRoleSetPopoverBody(args) {
+  if (args.role?.id === "reviewer" && typeof args.api?.toggleReviewer === "function") return renderReviewerPopoverBody(args);
+  return renderSingleRolePopoverBody(args);
+}
+
+function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceId, spaceMachine, role, roles, machineModels, sample, roleSet, shared, setShared, api }) {
   const {
     PALETTE,
     providerOf,
@@ -1275,6 +1287,299 @@ export function renderRoleSetPopoverBody({ t = null, mono = "JetBrains Mono", sp
             .when(provider !== "any", (el) => el.child(provider)),
         )
         .child(v_flex().gap(2).children(thinkingLevels.map(thinkingRow))),
+    );
+}
+
+/**
+ * The Reviewer popover: a multiselect of up to `MAX_REVIEWERS` models. The order of selection is the slot
+ * order: slot 1 is the main reviewer for every review, and with two or more choices all of them are the
+ * council members. Each choice has its own thinking level. "Any" clears every choice.
+ */
+function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId, spaceMachine, role, roles, machineModels, sample, roleSet, shared, setShared, api }) {
+  const {
+    PALETTE,
+    providerOf,
+    thinkingLevelsFor,
+    readSpaceRoles,
+    writeSpaceRoles,
+    setRoleThinking,
+    toggleReviewer,
+    formatReviewerValue,
+    displayModelName,
+    copilotModelsOf,
+    isModelUnavailable,
+    REVIEWER_SLOTS,
+    MAX_REVIEWERS,
+  } = api;
+  const hair = isHairline();
+  const S = hair
+    ? {
+      rowH: HAIRLINE_SHAPES.rowHeight, body: HAIRLINE_SHAPES.fontSize.body, small: HAIRLINE_SHAPES.fontSize.small,
+      label: HAIRLINE_SHAPES.fontSize.label, dot: HAIRLINE_SHAPES.dot, px: 8, gap: 1, pad: 5,
+      radius: HAIRLINE_SHAPES.radius.card, model: "MODEL", thinking: "THINKING", copilot: "COPILOT",
+    }
+    : { rowH: 22, body: 11.5, small: 10.5, label: 10, dot: 6, px: 6, gap: 2, pad: 6, radius: 10, model: "Model", thinking: "Thinking", copilot: "Copilot" };
+
+  const choices = REVIEWER_SLOTS.map((key) => roles[key]).filter(Boolean);
+  const slotOf = new Map(choices.map((c, i) => [c.model, i]));
+  const full = choices.length >= MAX_REVIEWERS;
+  const errorColor = t?.ansi1 ?? PALETTE.errorText;
+  const anyUnavailable = choices.some((c) => isModelUnavailable(c.model, machineModels));
+  const headerValColor = anyUnavailable ? errorColor : providerAccent(t, PALETTE, providerOf(choices[0]?.model));
+  const unavailableChoices = choices.filter((c) => isModelUnavailable(c.model, machineModels));
+  const copilotModels = copilotModelsOf(machineModels);
+  const hasCopilotSection = copilotModels.length > 0 || unavailableChoices.length > 0;
+  const showModelsError = machineModels?.status === "error";
+
+  const popBg = t?.popover ?? PALETTE.popoverBg;
+  const popBorder = hair ? (t?.border ?? PALETTE.popoverDivider) : (t?.input ?? PALETTE.popoverBorder);
+  const popDivider = t?.border ?? PALETTE.popoverDivider;
+  const popSelected = t?.selected ?? PALETTE.popoverSelected;
+  const popHover = t?.hover ?? PALETTE.popoverHover;
+  const popAccent = t?.accent ?? PALETTE.popoverCheck;
+  const fgColor = t?.foreground ?? PALETTE.popoverSelectedText;
+  const mutedColor = t?.muted ?? PALETTE.legendText;
+  const dimColor = t?.dim ?? PALETTE.panelScope;
+  const sectionColor = hair ? dimColor : mutedColor;
+
+  const write = (change, cx) => {
+    if (sample) return;
+    const latestModels = roleSet.modelsForMachine(spaceMachine);
+    const next = change(readSpaceRoles(shared, spaceId, latestModels), latestModels);
+    writeSpaceRoles(setShared, spaceId, next, latestModels);
+    cx.notify();
+  };
+
+  const slotBadge = (i) =>
+    div()
+      .flex_none()
+      .font_family(mono)
+      .text_size(S.label)
+      .font_semibold()
+      .text_color(popAccent)
+      .child(i === 0 ? "1 main" : String(i + 1));
+
+  const modelRow = (model, i, isCopilot) => {
+    const isAny = model === "Any";
+    const slot = isAny ? -1 : (slotOf.get(model) ?? -1);
+    const selected = isAny ? choices.length === 0 : slot !== -1;
+    const disabled = !isAny && !selected && full;
+    const dot = providerAccent(t, PALETTE, providerOf(model));
+    const label = isCopilot ? displayModelName(model) : model;
+    return h_flex()
+      .id(`role-model-${role.id}-${i}`)
+      .h(S.rowH)
+      .flex_none()
+      .px(8)
+      .gap(hair ? HAIRLINE_SHAPES.gap : 7)
+      .items_center()
+      .text_size(S.body)
+      .when(hair, (el) => el.rounded(HAIRLINE_SHAPES.radius.panel))
+      .when(!hair, (el) => el.rounded_full().border_1())
+      .when(isCopilot, (el) => el.tooltip(model))
+      .when(disabled, (el) => el.opacity(0.5).text_color(mutedColor).when(!hair, (b) => b.border_color(popBg)).tooltip(`Up to ${MAX_REVIEWERS} reviewers`))
+      .when(selected, (el) => el.bg(popSelected).text_color(fgColor).font_semibold().when(!hair, (b) => b.border_color(popAccent)))
+      .when(selected && !disabled, (el) => el.cursor_pointer())
+      .when(!selected && !disabled, (el) => el.cursor_pointer().text_color(fgColor).when(!hair, (b) => b.border_color(popBg)).hover((st) => st.bg(popHover)))
+      .when(!disabled, (el) => el.on_click((_e, cx) => write((cur, mm) => toggleReviewer(cur, model, mm), cx)))
+      .child(div().size(S.dot).flex_none().when(hair, (d) => d.rounded(HAIRLINE_SHAPES.radius.dot)).when(!hair, (d) => d.rounded_full()).bg(dot))
+      .child(div().flex_1().min_w(0).truncate().child(label))
+      .when(selected && !isAny, (el) => el.child(slotBadge(slot)))
+      .when(selected && isAny, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(hair ? fgColor : popAccent)));
+  };
+
+  const unavailableRow = (model) =>
+    h_flex()
+      .id(`role-model-${role.id}-unavailable-${slotOf.get(model)}`)
+      .h(S.rowH)
+      .flex_none()
+      .px(8)
+      .gap(hair ? HAIRLINE_SHAPES.gap : 7)
+      .items_center()
+      .when(hair, (el) => el.rounded(HAIRLINE_SHAPES.radius.card))
+      .when(!hair, (el) => el.rounded_full())
+      .text_size(S.body)
+      .bg(alpha(errorColor, hair ? "14" : "1f") ?? PALETTE.unavailable.bg)
+      .border_1()
+      .border_color(hair ? (alpha(errorColor, "66") ?? errorColor) : errorColor)
+      .text_color(errorColor)
+      .font_medium()
+      .cursor_pointer()
+      .tooltip(`${model} — not available on this machine (click to remove)`)
+      .on_click((_e, cx) => write((cur, mm) => toggleReviewer(cur, model, mm), cx))
+      .child(div().size(S.dot).flex_none().rounded_full().bg(errorColor))
+      .child(div().flex_1().min_w(0).truncate().child(displayModelName(model)))
+      .child(div().flex_none().text_size(S.label).text_color(errorColor).child("not available"))
+      .child(slotBadge(slotOf.get(model)));
+
+  const modelItems = role.models.map((m, i) => modelRow(m, i, false));
+  if (hasCopilotSection) {
+    modelItems.push(
+      h_flex()
+        .id(`role-copilot-heading-${role.id}`)
+        .flex_none()
+        .mt(3)
+        .pt(3)
+        .px(S.px)
+        .pb(1)
+        .border_t_1()
+        .border_color(popDivider)
+        .child(div().text_size(hair ? S.label : S.small).font_semibold().text_color(sectionColor).child(S.copilot)),
+    );
+    for (const c of unavailableChoices) modelItems.push(unavailableRow(c.model));
+    copilotModels.forEach((m, i) => modelItems.push(modelRow(m, role.models.length + i, true)));
+  }
+  const rowCount = role.models.length + unavailableChoices.length + copilotModels.length;
+  const needsScroll = rowCount * (S.rowH + 1) + (hasCopilotSection ? 24 : 0) > MODEL_LIST_MAX_HEIGHT;
+
+  // One group per choice: its slot, its model, and the thinking levels as chips.
+  const thinkingGroup = (choice, i) => {
+    const provider = providerOf(choice.model);
+    const unavailable = isModelUnavailable(choice.model, machineModels);
+    const selectedThinking = choice.thinking ?? "Any";
+    const levels = unavailable ? [selectedThinking] : thinkingLevelsFor(choice.model, machineModels);
+    const chip = (level, j) => {
+      const selected = level === selectedThinking;
+      return div()
+        .id(`role-thinking-${role.id}-${i}-${j}`)
+        .flex_none()
+        .px(6)
+        .py(1)
+        .text_size(S.small)
+        .when(hair, (el) => el.rounded(HAIRLINE_SHAPES.radius.control))
+        .when(!hair, (el) => el.rounded_full().border_1())
+        .when(unavailable, (el) => el.opacity(0.65))
+        .when(selected, (el) => el.bg(popSelected).text_color(fgColor).font_semibold().when(!hair, (b) => b.border_color(popAccent)))
+        .when(!selected, (el) => el.text_color(unavailable ? mutedColor : fgColor).when(!hair, (b) => b.border_color(popDivider)))
+        .when(!selected && !unavailable, (el) => el.cursor_pointer().hover((st) => st.bg(popHover)))
+        .when(!unavailable, (el) =>
+          el.on_click((_e, cx) =>
+            write((cur, mm) => {
+              // Find the slot by its model: another window can have moved it since this render.
+              const at = REVIEWER_SLOTS.findIndex((key) => cur[key]?.model === choice.model);
+              return at === -1 ? cur : setRoleThinking(cur, REVIEWER_SLOTS[at], level, mm);
+            }, cx),
+          ),
+        )
+        .child(level);
+    };
+    return v_flex()
+      .id(`role-thinking-group-${role.id}-${i}`)
+      .flex_none()
+      .gap(2)
+      .px(S.px)
+      .pb(3)
+      .child(
+        h_flex()
+          .min_w(0)
+          .gap(6)
+          .items_center()
+          .child(slotBadge(i))
+          .child(div().min_w(0).truncate().font_family(mono).text_size(S.small).text_color(unavailable ? errorColor : mutedColor).child(displayModelName(choice.model)))
+          .when(provider !== "any", (el) => el.child(div().flex_none().font_family(mono).text_size(S.label).text_color(dimColor).child(provider))),
+      )
+      .child(h_flex().flex_wrap().gap(3).children(levels.map(chip)));
+  };
+  const thinkingItems = choices.length
+    ? choices.map(thinkingGroup)
+    : [div().px(S.px).text_size(S.small).text_color(dimColor).child("Choose a model first")];
+  const thinkingNeedsScroll = choices.length > 2;
+
+  const hint = choices.length > 2
+    ? `Slot 1 reviews; all ${choices.length} are the council members`
+    : choices.length === 2
+      ? "Slot 1 reviews; both are council members; a council needs 3"
+      : `Pick up to ${MAX_REVIEWERS}, in slot order; slot 1 reviews`;
+
+  return v_flex()
+    .id(`role-popover-${role.id}`)
+    .w_full()
+    .p(S.pad)
+    .rounded(S.radius)
+    .bg(popBg)
+    .border_1()
+    .border_color(popBorder)
+    .shadow_lg()
+    .child(
+      v_flex()
+        .flex_none()
+        .gap(2)
+        .px(S.px)
+        .pb(hair ? 5 : 4)
+        .border_b_1()
+        .border_color(popDivider)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(hair ? HAIRLINE_SHAPES.gap : 6)
+            .child(div().flex_none().text_size(S.body).font_semibold().text_color(fgColor).child(role.label))
+            .child(div().min_w(0).truncate().font_family(mono).text_size(S.small).text_color(hair && !anyUnavailable ? mutedColor : headerValColor).child(formatReviewerValue(roles, machineModels))),
+        )
+        .child(div().min_w(0).truncate().text_size(S.label).text_color(dimColor).child(hint)),
+    )
+    .child(
+      v_flex()
+        .pt(hair ? 4 : 3)
+        .child(div().px(S.px).pb(2).text_size(hair ? S.label : S.small).font_semibold().text_color(sectionColor).child(S.model))
+        .child(
+          needsScroll
+            ? v_flex()
+              .w_full()
+              .h(MODEL_LIST_MAX_HEIGHT)
+              .min_h(0)
+              .child(
+                v_flex()
+                  .id(`role-models-scroll-${role.id}`)
+                  .flex_1()
+                  .min_h(0)
+                  .pr(8)
+                  .overflow_y_scrollbar()
+                  .mode("always")
+                  .gap(S.gap)
+                  .children(modelItems),
+              )
+            : v_flex().gap(S.gap).children(modelItems),
+        )
+        .when(showModelsError, (el) =>
+          el.child(
+            div()
+              .id(`role-copilot-error-${role.id}`)
+              .px(S.px)
+              .pt(4)
+              .text_size(S.small)
+              .text_color(dimColor)
+              .child("Could not load Copilot models"),
+          ),
+        ),
+    )
+    .child(
+      v_flex()
+        .flex_none()
+        .mt(4)
+        .pt(4)
+        .border_t_1()
+        .border_color(popDivider)
+        .child(div().px(S.px).pb(2).text_size(hair ? S.label : S.small).font_semibold().text_color(sectionColor).child(S.thinking))
+        .child(
+          thinkingNeedsScroll
+            ? v_flex()
+              .w_full()
+              .h(REVIEWER_THINKING_MAX_HEIGHT)
+              .min_h(0)
+              .child(
+                v_flex()
+                  .id(`role-thinking-scroll-${role.id}`)
+                  .flex_1()
+                  .min_h(0)
+                  .pr(8)
+                  .overflow_y_scrollbar()
+                  .mode("always")
+                  .gap(2)
+                  .children(thinkingItems),
+              )
+            : v_flex().gap(2).children(thinkingItems),
+        ),
     );
 }
 

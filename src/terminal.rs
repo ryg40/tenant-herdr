@@ -797,6 +797,14 @@ impl TerminalView {
         if let Some(paths) = copied_files(&item) {
             self.dropped(paths, cx);
         } else if let Some(text) = item.text() {
+            // HERDR-FORK: refuse a pasted coordinator handoff command in a task pane.
+            if let Some(role) = crate::mods::terminal_label(&self.address, crate::paste_guard::ROLE_LABEL)
+                && crate::paste_guard::refuses_handoff_paste(&text, Some(&role))
+            {
+                let (title, body) = crate::paste_guard::notice(&role);
+                cx.emit(TerminalEvent::Notice { title, body });
+                return;
+            }
             let bytes = self.grid.borrow().vt.paste_bytes(&text);
             self.send(&bytes);
         } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {

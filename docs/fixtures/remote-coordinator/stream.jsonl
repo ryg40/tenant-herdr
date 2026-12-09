@@ -3,4 +3,5 @@
 {"type":"turn.start","seq":3,"turn":1,"at":1768467604000,"user":{"text":"Run the demo check.","from":"owner","hc_from":null,"hc_note":null},"notice":null}
 {"type":"message","seq":4,"turn":1,"item":"text:1:1","role":"assistant","text":"Pick one check to run.","at":1768467606000}
 {"type":"question.open","seq":5,"turn":1,"item":"tool:call-1","questions":[{"question":"Which check should run?","header":"Check","multi_select":false,"options":[{"label":"Unit","description":"Run unit checks.","preview":null},{"label":"Lint","description":"Run lint checks.","preview":null}]}]}
-{"type":"session.ready","seq":6,"session":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01"}
+{"type":"request.open","seq":6,"v":1,"id":"req_q_0123456789abcdef0123456789abcdef","session":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01","kind":"question","status":"pending","method":"keys","ui_visible":true,"summary":"Which check should run?","questions":[{"question":"Which check should run?","header":"Check","multi_select":false,"options":[{"label":"Unit","description":"Run unit checks."},{"label":"Lint","description":"Run lint checks."}]}],"respond":{"decisions":["accept"],"free_text":false},"expires_at":null}
+{"type":"session.ready","seq":7,"session":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01"}

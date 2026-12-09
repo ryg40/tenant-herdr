@@ -643,7 +643,9 @@ The main ones:
   screen and scrollback for copying; only the alternate screen in vim and similar apps;
   Cmd+A on macOS, no default on Linux/Windows), `terminal.copy`, `terminal.paste` (copied
   files, such as Finder's or a clipboard manager's image, as if dropped; an image
-  alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an
+  alone as `terminal.paste_image` pastes it; refuses a pasted `/handoff_coordinator` or
+  `/tenantext:handoff_coordinator` command with a notice in a task pane labeled `skill.role` =
+  `worker`, `reviewer`, `researcher`, or `scout`), `terminal.paste_image` (Ctrl+V: an
   image, into a terminal on another machine: copied there, its path pasted; on
   Windows, clipboard text is pasted; otherwise Ctrl+V goes to the program, which
   reads the clipboard itself). TIFF and BMP clipboard

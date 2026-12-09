@@ -29,11 +29,11 @@ function layout(t, hcText) {
   return { home, bin };
 }
 
-function runList({ home, bin }) {
+function runList({ home, bin }, extraEnv = {}) {
   return spawnSync(process.execPath, [path.join(home, "mods/chat-pane/bridge/main.mjs"), "list"], {
     encoding: "utf8",
     timeout: 20_000,
-    env: { PATH: fs.existsSync(path.join(bin, "hc")) ? `${bin}:/usr/bin:/bin` : bin, HOME: home },
+    env: { PATH: fs.existsSync(path.join(bin, "hc")) ? `${bin}:/usr/bin:/bin` : bin, HOME: home, ...extraEnv },
   });
 }
 
@@ -149,6 +149,106 @@ test("list gives the report kind for a blocked terminal and null for others", (t
   assert.equal(res.status, 0, res.stderr);
   const kinds = Object.fromEntries(JSON.parse(res.stdout).terminals.map((x) => [x.address, x.kind]));
   assert.deepEqual(kinds, { t1: "question", t2: null, t3: null, t4: null });
+});
+
+// A terminal with this `skill.role` and these more labels (a missing role gives no `skill.role`).
+const roled = (address, role, labels = {}, more = {}) =>
+  terminal(address, "bash", { labels: { ...(role ? { "skill.role": role } : {}), ...labels }, ...more });
+const linksOf = (res) => Object.fromEntries(JSON.parse(res.stdout).terminals.map((x) => [x.address, x.coordinator]));
+
+test("list links a task pane only to a live coordinator of its own machine", (t) => {
+  const link = (value) => ({ "skill.coordinator": value });
+  const run = layout(t, events([
+    roled("t1", "coordinator"),
+    roled("t2", "worker", link("t1")),
+    roled("t3", "scout", {}, { parent: "t1" }),
+    roled("t4", "worker", link("t2")),
+    roled("t5", "retired-coordinator", {}, { parent: "t1" }),
+    roled("t6", "reviewer", link("t5")),
+    roled("t7", "worker", link("t7")),
+    roled("t8", "worker", link("t9z")),
+    roled("t9", "worker", link("otherhost/t2a"), { parent: "t1" }),
+    roled("ta", "worker", link("junk"), { parent: "t1" }),
+    roled("tb", "worker", link("t1234567890abcde"), { parent: "t1" }),
+    roled("tc", "worker", link(" t1"), { parent: "t1" }),
+    roled("td", "worker", link(7), { parent: "t1" }),
+    roled("tf", "worker", {}, { parent: "t4" }),
+    roled("tg", "worker", {}, { parent: "tg" }),
+    roled("th", "worker", {}, { parent: "t9z" }),
+    roled("tj", "worker", {}, { parent: "otherhost/t2a" }),
+    roled("tk", null, {}, { parent: "t1" }),
+    roled("tm", null, link("t1")),
+    roled("tn", "coordinator", link("t1"), { parent: "t1" }),
+    roled("tp", "worker", link("t2a")),
+    // A label outside the bound gives null, also when it names a live coordinator.
+    roled("t0", "coordinator"),
+    roled("tq", "worker", link("t0")),
+    roled("t1234567890abcd", "coordinator"),
+    roled("tr", "worker", link("t1234567890abcd")),
+    roled("t1234567890abcde", "coordinator"),
+    roled("ts", "worker", link("t1234567890abcde")),
+    roled("otherhost/t2a", "coordinator"),
+    roled("otherhost/t2b", "worker", link("t2a")),
+    roled("otherhost/t2c", "worker", link("t1")),
+    roled("otherhost/t2d", "worker", {}, { parent: "otherhost/t2a" }),
+    roled("otherhost/t2e", "worker", {}, { parent: "t1" }),
+  ]));
+  const res = runList(run);
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(linksOf(res), {
+    t1: null, t2: "t1", t3: "t1", t4: null, t5: null, t6: null, t7: null, t8: null, t9: null, ta: null,
+    tb: null, tc: null, td: null, tf: null, tg: null, th: null, tj: null, tk: null, tm: "t1", tn: null,
+    tp: null, t0: null, tq: null, t1234567890abcd: null, tr: "t1234567890abcd", t1234567890abcde: null, ts: null,
+    "otherhost/t2a": null, "otherhost/t2b": "otherhost/t2a", "otherhost/t2c": null,
+    "otherhost/t2d": "otherhost/t2a", "otherhost/t2e": null,
+  });
+});
+
+test("list gives the same rows with and without coordinator links", (t) => {
+  const linked = [
+    roled("t1", "coordinator"),
+    roled("t2", "worker", { "skill.coordinator": "t1" }),
+    roled("t3", "scout", {}, { parent: "t1" }),
+    roled("t4", "worker", { "skill.coordinator": "junk" }),
+    roled("otherhost/t2a", "coordinator"),
+    roled("otherhost/t2b", "worker", { "skill.coordinator": "t2a" }),
+  ];
+  const plain = linked.map(({ parent, labels, ...rest }) => {
+    const { "skill.coordinator": _link, ...kept } = labels;
+    return { ...rest, labels: kept };
+  });
+  const rows = (list) => {
+    const res = runList(layout(t, events(list)));
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(res.stdout).terminals;
+  };
+  const withLinks = rows(linked);
+  const without = rows(plain);
+  assert.ok(withLinks.some((row) => row.coordinator !== null));
+  assert.ok(without.every((row) => row.coordinator === null));
+  const strip = (list) => list.map(({ coordinator, ...rest }) => rest);
+  assert.deepEqual(strip(withLinks), strip(without));
+});
+
+test("list rows have the fields and the links of the shared coordinator-link fixture", (t) => {
+  const fixture = JSON.parse(fs.readFileSync(path.join(REPO, "docs/fixtures/coordinator-link/list.json"), "utf8"));
+  // The core gives the `parent` of a terminal of another machine with that machine (herdr-core remote.rs).
+  const run = layout(t, events([
+    roled("t1", "coordinator", { "herdr.space": "sp1", where: "demo / 1" }),
+    roled("t2", "worker", { "herdr.space": "sp1", where: "demo / 2", "skill.coordinator": "t1" }, { parent: "t1" }),
+    roled("t3", "scout", {}, { parent: "t1" }),
+    roled("t4", "reviewer", { "herdr.space": "sp1", where: "demo / 2", "skill.coordinator": "t9" }, { parent: "t9" }),
+    roled("t5", null, { "herdr.space": "sp1", where: "demo / 3" }, { parent: "t1" }),
+    roled("otherhost/t2a", "coordinator", { "herdr.space": "sp2", where: "remote-demo / 1" }),
+    roled("otherhost/t2b", "worker", { "herdr.space": "sp2", where: "remote-demo / 1", "skill.coordinator": "t2a" }),
+  ]));
+  const res = runList(run);
+  assert.equal(res.status, 0, res.stderr);
+  const doc = JSON.parse(res.stdout);
+  const keys = (rows) => rows.map((row) => Object.keys(row).sort());
+  assert.deepEqual(keys(doc.terminals), keys(fixture.terminals));
+  const links = (rows) => Object.fromEntries(rows.map((row) => [row.address, row.coordinator]));
+  assert.deepEqual(links(doc.terminals), links(fixture.terminals));
 });
 
 // A fake `hc` for an idle Claude Code terminal t1 with the record of SID: `events` gives it, runs the
@@ -656,6 +756,75 @@ test("remote list and stream start match the shared remote-coordinator fixture s
   assert.equal(roStart[0].read_only_reason, "other_machine");
 });
 
+test("a stream of a Pi terminal on another machine that is no coordinator ends at its start with other_machine and reads nothing there", { timeout: 20_000 }, async (t) => {
+  for (const [label, labels] of [["worker", { "skill.role": "worker" }], ["no role", {}]]) {
+    const pi = terminal("otherhost/t2b", "pi", {
+      status: { app: "pi", state: "blocked", kind: "question" },
+      labels,
+      records: { "desktop-chat": { app: "pi", state: "blocked", title: SID, msg: `/h/.pi/agent/sessions/--work--/s_${SID}.jsonl` } },
+    });
+    // Each `hc` command but `events` is logged: a read on the other machine would be `hc exec`, an act
+    // `hc keys`, `hc send` or `hc interrupt`.
+    const run = layout(t, `[ "$1" = events ] || { echo "$*" >> "$HOME/hc.log"; exit 1; }\n${events([pi])}`);
+    const { child, lines, until, ended } = runStream(t, run, "otherhost/t2b");
+    await until((line) => line.type === "error");
+    child.stdin.end();
+    await ended;
+    const [hello] = lines;
+    assert.equal(hello.type, "hello", label);
+    assert.equal(hello.can_send, false, label);
+    assert.equal(hello.read_only_reason, "other_machine", label);
+    assert.ok(lines.some((line) => line.type === "error" && line.code === "other_machine" && line.fatal === true), label);
+    assert.equal(lines.some((line) => line.type === "session.snapshot" || line.type === "request.open"), false, label);
+    const log = path.join(run.home, "hc.log");
+    const calls = fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : [];
+    assert.deepEqual(calls.filter((call) => /^(exec|keys|send|interrupt)\b/.test(call)), [], label);
+  }
+});
+
+test("a remote Pi stream whose terminal loses the coordinator role ends with other_machine and gives no session line after the loss", { timeout: 20_000 }, async (t) => {
+  const run = layout(t, null);
+  const home = fs.realpathSync(run.home);
+  const piPath = path.join(home, `.pi/agent/sessions/--work--/2026-12-07T10-00-00-000Z_${SID}.jsonl`);
+  fs.mkdirSync(path.dirname(piPath), { recursive: true });
+  const entry = (id, role, text) => JSON.stringify({
+    type: "message", id, timestamp: "2026-12-07T10:00:01.000Z",
+    message: { role, content: [{ type: "text", text }], ...(role === "assistant" ? { stopReason: "stop" } : {}) },
+  });
+  fs.writeFileSync(piPath, `${[
+    JSON.stringify({ type: "session", version: 3, id: SID, timestamp: "2026-12-07T10:00:00.000Z", cwd: "/work" }),
+    entry("m1", "user", "Check the demo."),
+    entry("m2", "assistant", "The demo passed."),
+  ].join("\n")}\n`);
+  const pi = terminal("otherhost/t2c", "pi", {
+    status: { app: "pi", state: "idle" },
+    labels: { "skill.role": "coordinator" },
+    records: { "desktop-chat": { app: "pi", state: "idle", title: SID, msg: piPath } },
+  });
+  const loss = { jsonrpc: "2.0", method: "event", params: { type: "labels", terminal: "otherhost/t2c", seq: 2, data: { labels: {} } } };
+  fs.writeFileSync(path.join(run.bin, "hc"), [
+    "#!/bin/sh",
+    FAKE_HC_EXEC,
+    '[ "$1" = events ] || exit 1',
+    print({ channel: null, seq: 1, terminals: [pi] }),
+    waitForGo,
+    print(loss),
+    "exec sleep 30",
+  ].join("\n"), { mode: 0o755 });
+  const { lines, until, ended } = runStream(t, run, "otherhost/t2c");
+  await within(until((line) => line.type === "session.ready"), 10_000, "the first read");
+  assert.equal(lines[0].read_only_reason, "other_machine");
+  // New content that a later read of the session would show.
+  fs.appendFileSync(piPath, `${entry("m3", "assistant", "AFTER-ROLE-LOSS")}\n`);
+  const before = lines.length;
+  fs.writeFileSync(path.join(run.home, "go"), "");
+  const error = await within(until((line) => line.type === "error"), 8_000, "the error after the loss");
+  await within(ended, 5_000, "the end of the bridge");
+  assert.equal(error.code, "other_machine");
+  assert.equal(error.fatal, true);
+  assert.deepEqual(lines.slice(before).filter((line) => !["request.closed", "error", "exit"].includes(line.type)), []);
+});
+
 test("a remote prompt.send or turn.stop is refused on a changed or unread remote file, sends no hc command, and the stream goes on", { timeout: 20_000 }, async (t) => {
   const workTerm = terminal("otherhost/t2a", "claude", {
     status: { app: "claude-code", state: "working" },
@@ -769,4 +938,154 @@ test("the third concurrent remote stream gets error busy and ends", { timeout: 2
   second.child.stdin.end();
   fourth.child.stdin.end();
   await Promise.all([within(second.ended, 5_000, "second"), within(fourth.ended, 5_000, "fourth")]);
+});
+
+function makeSpool(run) {
+  const realHome = fs.realpathSync(run.home);
+  const spool = path.join(realHome, "spool");
+  fs.mkdirSync(spool, { mode: 0o700 });
+  return spool;
+}
+
+function writePermRec(spool, id, terminalName, session, extra = {}) {
+  const rec = {
+    v: 1, type: "request.open", id, session, terminal: terminalName, kind: "permission", status: "pending",
+    method: "terminal", tool: "Bash", arg: "git status", arg_truncated: false, created_at: new Date().toISOString(), ...extra,
+  };
+  fs.writeFileSync(path.join(spool, `${id}.json`), `${JSON.stringify(rec)}\n`, { mode: 0o600 });
+}
+
+test("a permission record of another terminal or session never shows on this terminal", (t) => {
+  const t1 = terminal("t1", "claude", { status: { app: "claude-code", state: "blocked", kind: "permission" }, records: record(SID) });
+  const run = layout(t, events([t1]));
+  addToSession(run, SID, [["user", "Hello"]]);
+  const spool = makeSpool(run);
+  writePermRec(spool, "req_11111111111111111111111111111111", "t9", SID, { arg: "other-terminal" });
+  writePermRec(spool, "req_22222222222222222222222222222222", "t1", NEXT_SID, { arg: "other-session" });
+  const first = JSON.parse(runList(run, { HERDR_CHAT_REQUESTS_DIR: spool }).stdout).terminals[0];
+  assert.equal(first.requests_state, "current");
+  assert.notEqual(first.requests[0].id, "req_11111111111111111111111111111111");
+  assert.notEqual(first.requests[0].id, "req_22222222222222222222222222222222");
+  assert.notEqual(first.requests[0].arg, "other-terminal");
+  assert.notEqual(first.requests[0].arg, "other-session");
+
+  const mine = "req_33333333333333333333333333333333";
+  writePermRec(spool, mine, "t1", SID, { arg: "my-command" });
+  const second = JSON.parse(runList(run, { HERDR_CHAT_REQUESTS_DIR: spool }).stdout).terminals[0];
+  assert.equal(second.requests[0].id, mine);
+  assert.equal(second.requests[0].arg, "my-command");
+});
+
+test("a permission request shows only while blocked with kind permission and closes when that ends", { timeout: 20_000 }, async (t) => {
+  const blocked = { app: "claude-code", state: "blocked", kind: "permission" };
+  const run = layout(t, [
+    print({ channel: null, seq: 1, terminals: [terminal("t1", "claude", { status: claude, records: record(SID) })] }),
+    waitFor("go-block"), event("status", 2, { status: blocked, records: record(SID), reported: true }),
+    waitFor("go-done"), event("status", 3, { status: { app: "claude-code", state: "done" }, records: record(SID), reported: true }),
+    waitFor("go-block2"), event("status", 4, { status: blocked, records: record(SID), reported: true }),
+    "exec sleep 30",
+  ].join("\n"));
+  addToSession(run, SID, [["user", "Hello"]]);
+  const spool = makeSpool(run);
+  const oldId = "req_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  writePermRec(spool, oldId, "t1", SID, { created_at: new Date(Date.now() - 60_000).toISOString(), arg: "stale" });
+
+  const { child, lines, until, ended } = runStream(t, run, "t1", { HERDR_CHAT_REQUESTS_DIR: spool });
+  await until((l) => l.type === "session.ready");
+  assert.equal(lines.some((l) => l.type === "request.open"), false);
+
+  const liveId = "req_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  writePermRec(spool, liveId, "t1", SID, { arg: "touch ./x" });
+  fs.writeFileSync(path.join(run.home, "go-block"), "");
+  const opened = await until((l) => l.type === "request.open" && l.id === liveId);
+  assert.equal(opened.kind, "permission");
+  assert.equal(opened.arg, "touch ./x");
+
+  fs.writeFileSync(path.join(run.home, "go-done"), "");
+  const closed = await until((l) => l.type === "request.closed" && l.id === liveId);
+  assert.equal(closed.kind, "permission");
+
+  fs.writeFileSync(path.join(run.home, "go-block2"), "");
+  const fallback = await until((l) => l.type === "request.open" && l.seq > closed.seq);
+  assert.notEqual(fallback.id, liveId);
+  assert.notEqual(fallback.id, oldId);
+  assert.notEqual(fallback.arg, "touch ./x");
+  assert.notEqual(fallback.arg, "stale");
+  child.stdin.end();
+  await ended;
+  assert.ok(lines.some((l) => l.type === "request.closed" && l.id === fallback.id && l.reason === "stdin_closed"));
+});
+
+test("a failed or timed-out spool read gives requests_state unknown or unavailable, never current", (t) => {
+  const localRun = layout(t, events([terminal("t1", "claude", { status: { app: "claude-code", state: "blocked", kind: "permission" }, records: record(SID) })]));
+  addToSession(localRun, SID, [["user", "Hello"]]);
+  const spool = makeSpool(localRun);
+  const link = path.join(fs.realpathSync(localRun.home), "spool-link");
+  fs.symlinkSync(spool, link);
+  const badLocal = JSON.parse(runList(localRun, { HERDR_CHAT_REQUESTS_DIR: link }).stdout).terminals[0];
+  assert.equal(badLocal.requests_state, "unavailable");
+  assert.deepEqual(badLocal.requests, []);
+
+  const remoteTerm = terminal("otherhost/t2a", "claude", {
+    status: { app: "claude-code", state: "blocked", kind: "permission" }, labels: { "skill.role": "coordinator" }, records: record(SID),
+  });
+  const timeoutSpool = [
+    'if [ "$1" = exec ]; then',
+    '  case " $* " in *" --verify-only "*) ;; *) echo \'{"code":-1,"stdout":"","stderr":"","timed_out":true}\'; exit 0 ;; esac',
+    "fi",
+    FAKE_HC_EXEC,
+    events([remoteTerm]),
+  ].join("\n");
+  const remoteRun = layout(t, timeoutSpool);
+  addToSession(remoteRun, SID, [["user", "Hello"]]);
+  const timedOut = JSON.parse(runList(remoteRun).stdout).terminals[0];
+  assert.equal(timedOut.requests_state, "unknown");
+  assert.deepEqual(timedOut.requests, []);
+});
+
+test("the remote reader returns no field outside the bounded set", (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "remote-reader-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const spool = path.join(dir, "spool");
+  fs.mkdirSync(spool, { mode: 0o700 });
+  writePermRec(spool, "req_44444444444444444444444444444444", "t2a", SID, {
+    secret_token: "TOP_SECRET_SHOULD_NEVER_LEAK", env: { AWS_SECRET_ACCESS_KEY: "AKIA_SECRET_999" }, raw_input: "PRIVATE_PAYLOAD",
+  });
+  const source = fs.readFileSync(path.join(MODS, "chat-pane/bridge/requests_read.py"), "utf8");
+  const res = spawnSync("python3", ["-I", "-c", source, "t2a", SID], {
+    encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir, HERDR_CHAT_REQUESTS_DIR: spool },
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.includes("TOP_SECRET_SHOULD_NEVER_LEAK"), false);
+  const data = JSON.parse(res.stdout);
+  assert.equal(data.ok, true);
+  assert.equal(data.records.length, 1);
+  const allowed = new Set(["id", "session", "terminal", "kind", "status", "method", "tool", "arg", "arg_truncated", "created_at", "expires_at"]);
+  for (const key of Object.keys(data.records[0])) assert.ok(allowed.has(key), `unexpected key: ${key}`);
+});
+
+test("closed or expired permission records are not shown as pending by requests_read.py or requests.mjs (L1)", async (t) => {
+  const { sanitizeSpoolRecord, selectPermissionRecord } = await import("../bridge/requests.mjs");
+  const run = layout(t, events([terminal("t1", "claude", { status: { app: "claude-code", state: "blocked", kind: "permission" }, records: record(SID) })]));
+  addToSession(run, SID, [["user", "Hello"]]);
+  const spool = makeSpool(run);
+  const oldId = "req_55555555555555555555555555555555";
+  const closedId = "req_66666666666666666666666666666666";
+  const expId = "req_77777777777777777777777777777777";
+  const now = Date.now();
+  // Newer closed record masks an older pending record (never fall back to the older record).
+  writePermRec(spool, oldId, "t1", SID, { created_at: new Date(now - 5_000).toISOString(), expires_at: new Date(now + 60_000).toISOString(), arg: "old" });
+  writePermRec(spool, closedId, "t1", SID, { status: "closed", created_at: new Date(now - 1_000).toISOString(), expires_at: new Date(now + 60_000).toISOString(), arg: "closed" });
+  const afterClosed = JSON.parse(runList(run, { HERDR_CHAT_REQUESTS_DIR: spool }).stdout).terminals[0];
+  assert.notEqual(afterClosed.requests[0].id, oldId);
+  assert.notEqual(afterClosed.requests[0].id, closedId);
+  assert.equal(sanitizeSpoolRecord({ id: closedId, session: SID, terminal: "t1", kind: "permission", status: "closed", tool: "Bash", arg: "x", arg_truncated: false, created_at: new Date(now).toISOString() }, "t1", SID), null);
+
+  // Newer expired pending record is also never shown as pending.
+  writePermRec(spool, expId, "t1", SID, { created_at: new Date(now).toISOString(), expires_at: new Date(now - 500).toISOString(), arg: "expired" });
+  const afterExpired = JSON.parse(runList(run, { HERDR_CHAT_REQUESTS_DIR: spool }).stdout).terminals[0];
+  assert.notEqual(afterExpired.requests[0].id, expId);
+  assert.notEqual(afterExpired.requests[0].id, oldId);
+  const expRec = sanitizeSpoolRecord({ id: expId, session: SID, terminal: "t1", kind: "permission", status: "pending", tool: "Bash", arg: "x", arg_truncated: false, created_at: new Date(now).toISOString(), expires_at: new Date(now - 500).toISOString() }, "t1", SID);
+  assert.equal(selectPermissionRecord([expRec], { nowMs: now }), null);
 });

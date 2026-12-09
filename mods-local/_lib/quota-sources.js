@@ -43,6 +43,8 @@ export const CODEX_FLOOR_MS = 2 * 300_000 + 33_000;
 const ACCOUNT_HASH = /^[0-9a-f]{12}$/;
 /** The footer runs `agy` one time in 5 minutes and keeps a reading for three poll periods. */
 export const ANTIGRAVITY_LIFETIME_MS = Math.max(3 * 5 * MINUTE, FLOOR_MS) + REFRESH_MS;
+/** The footer polls OpenRouter one time in 5 minutes and keeps a reading for three poll periods (15 minutes). */
+export const OPENROUTER_LIFETIME_MS = Math.max(3 * 5 * MINUTE, FLOOR_MS) + REFRESH_MS;
 /** The footer's back-off after a sign-in request of `agy`. A longer back-off in the file does not hold. */
 const ANTIGRAVITY_BACKOFF_MS = 6 * HOUR;
 /** A provider check older than this makes a saved period end `stale`. */
@@ -60,6 +62,16 @@ const countOf = (v) => {
   const n = finite(v);
   return n !== undefined && n >= 0 && n <= 10_000_000 ? n : undefined;
 };
+/** A US dollar limit or spend in 0..1,000,000,000 (OpenRouter). */
+const moneyOf = (v) => {
+  const n = finite(v);
+  return n !== undefined && n >= 0 && n <= 1_000_000_000 ? n : undefined;
+};
+/** A US dollar balance in -1,000,000,000..1,000,000,000 (OpenRouter). */
+const balanceOf = (v) => {
+  const n = finite(v);
+  return n !== undefined && n >= -1_000_000_000 && n <= 1_000_000_000 ? n : undefined;
+};
 /** The time of a reading in epoch ms: after 2001, and not later than the clock plus the skew. */
 const readingTime = (v, now) => {
   const n = finite(v);
@@ -71,7 +83,7 @@ const resetTime = (ms, now) => (ms !== undefined && Math.abs(ms - now) <= RESET_
 /** The reader of the files, in the folder of the mod. It takes no argument: its list of files is fixed. */
 export const READER = "quota_read.py";
 /** The keys of the files of quota_read.py. Any other key of its output is left. */
-export const FILE_KEYS = ["store", "usage", "usage-1", "usage-2", "rate-limits", "rate-limits-1", "rate-limits-2", "codex", "copilot", "antigravity"];
+export const FILE_KEYS = ["store", "usage", "usage-1", "usage-2", "rate-limits", "rate-limits-1", "rate-limits-2", "codex", "copilot", "antigravity", "openrouter"];
 
 /**
  * The files from the answer of quota_read.py: for each key, the checked fields of its file. The reader parses the
@@ -329,6 +341,7 @@ export function codexRows(file, now) {
 }
 
 const COPILOT_WINDOWS = ["premium", "chat", "compl"];
+const COPILOT_PLAN = /^[a-z_]{1,40}$/;
 /** `copilot-usage.json`: the `CopilotStatusSnapshot` in `snapshot`. */
 export function copilotRows(file, now) {
   const v = record(record(file)?.snapshot);
@@ -345,10 +358,57 @@ export function copilotRows(file, now) {
     const of = countOf(w.entitlement);
     windows.push({ label: w.label, remaining, resetsAt: resetTime(zonedTime(w.resetsAt), now), ...(left !== undefined && of ? { left, of } : {}) });
   }
-  // A plan whose every quota is unlimited has nothing to meter.
-  if (v.state !== "error" && !windows.length) return [];
-  windows.sort((a, b) => COPILOT_WINDOWS.indexOf(a.label) - COPILOT_WINDOWS.indexOf(b.label));
-  return [{ id: "copilot", provider: "copilot", label: "Copilot", order: 1000, state: v.state, windows: v.state === "error" ? [] : windows, checkedAt, lifetime: snapshotLifetime(v.staleAfter), sources: ["copilot-usage.json"] }];
+  const plan = typeof v.plan === "string" && COPILOT_PLAN.test(v.plan) ? v.plan : undefined;
+  // A plan whose every quota is unlimited has no metered window: show one `unlimited` chip.
+  if (v.state === "ok" && !windows.length) {
+    windows.push({ label: "unlimited", remaining: 100, unlimited: true });
+  } else {
+    windows.sort((a, b) => COPILOT_WINDOWS.indexOf(a.label) - COPILOT_WINDOWS.indexOf(b.label));
+  }
+  return [{
+    id: "copilot", provider: "copilot", label: "Copilot", order: 1000, state: v.state,
+    windows: v.state === "error" ? [] : windows, ...(plan ? { plan } : {}),
+    checkedAt, lifetime: snapshotLifetime(v.staleAfter), sources: ["copilot-usage.json"],
+  }];
+}
+
+// --- OpenRouter: the shared reading of ops-footer ---------------------------------------------------------------
+
+/** The fixed US dollar scale of the OpenRouter chip: empty at $0 left, full at $25 left or more. */
+export const OPENROUTER_SCALE_DOLLARS = 25;
+const OPENROUTER_WINDOWS = new Map([["daily", "24h"], ["weekly", "week"], ["monthly", "month"]]);
+/**
+ * The money that the key can still spend; the two copies agree (`openrouterLeft` of ops-footer): the account balance; the limit
+ * left (limit less spend) when there is no balance or when it is smaller than the balance. `undefined` with neither: no row.
+ */
+export function openrouterLeft({ limit, spent, balance }) {
+  const limitLeft = limit !== undefined && limit > 0 ? limit - spent : undefined;
+  if (balance !== undefined && (limitLeft === undefined || balance <= limitLeft)) return { left: balance, source: "balance" };
+  return limitLeft !== undefined ? { left: limitLeft, source: "limit" } : undefined;
+}
+/** `openrouter-usage.json` of ops-footer: `{ at, attemptAt, limit, spent, interval, resetsAt, balance }`. */
+export function openrouterRows(file, now) {
+  const v = record(file);
+  if (!v) return [];
+  const at = readingTime(v.at, now);
+  if (at === undefined || now - at > MAX_AGE_MS) return [];
+  const spent = moneyOf(v.spent);
+  if (spent === undefined) return [];
+  const limit = moneyOf(v.limit);
+  // A limit of $0 or less: no row, as ops-footer (`openrouterStatus`), also with a balance.
+  if (limit !== undefined && !(limit > 0)) return [];
+  const balance = balanceOf(v.balance);
+  const money = openrouterLeft({ limit, spent, balance });
+  if (!money) return [];
+  const fill = Math.max(0, Math.min(money.left, OPENROUTER_SCALE_DOLLARS)) / OPENROUTER_SCALE_DOLLARS;
+  const window = money.source === "balance" ? { label: "left", dollars: money.left, fill }
+    : { label: OPENROUTER_WINDOWS.get(v.interval) ?? "total", dollars: money.left, fill, resetsAt: resetTime(finite(v.resetsAt), now) };
+  return [{
+    id: "openrouter", provider: "openrouter", label: "OpenRouter", order: 1200, state: "ok",
+    windows: [window],
+    money: { left: money.left, source: money.source, ...(money.source === "limit" && balance === undefined ? { noBalance: true } : {}) },
+    checkedAt: at, lifetime: OPENROUTER_LIFETIME_MS, sources: ["openrouter-usage.json"],
+  }];
 }
 
 // --- Rows, chips and text ----------------------------------------------------------------------------------------
@@ -362,8 +422,28 @@ export function showsPercent(w, now) {
   return !w.unavailable && !passed && w.remaining !== undefined;
 }
 
-/** The state of a chip and its text, as in the footer: `5h 80%`, `⚠ 5h 20%`, `✗ 5h 2%`, `7d n/a`. */
+/** The fill ratio in 0..1 of a window: `fill` for a money window, else `remaining / 100`, clamped. */
+export function fillOf(w) {
+  if (w?.fill !== undefined) {
+    const raw = finite(w.fill);
+    return raw !== undefined ? Math.max(0, Math.min(1, raw)) : 0;
+  }
+  const rem = finite(w?.remaining);
+  return rem !== undefined ? Math.max(0, Math.min(1, rem / 100)) : 0;
+}
+
+/** The state of a chip and its text, as in the footer: `5h 80%`, `⚠ 5h 20%`, `✗ 5h 2%`, `7d n/a`, or `left $18.18`. */
 export function chipOf(w, now) {
+  if (w.unlimited) return { ...w, level: "normal", text: w.label };
+  if (w.dollars !== undefined) {
+    // A money window: the money left on its scale; an empty chip is the alarm, with the thresholds of a percent window.
+    const passed = w.resetsAt !== undefined && w.resetsAt <= now;
+    const pct = fillOf(w) * 100;
+    const level = w.unavailable || passed ? "unavailable"
+      : pct <= EXHAUSTED_PERCENT ? "exhausted" : pct <= LOW_PERCENT ? "low" : "normal";
+    const glyph = level === "exhausted" ? "✗ " : level === "low" ? "⚠ " : "";
+    return { ...w, level, text: level === "unavailable" ? `${w.label} n/a` : `${glyph}${w.label} ${formatDollars(w.dollars)}` };
+  }
   const level = !showsPercent(w, now) ? "unavailable"
     : w.remaining <= EXHAUSTED_PERCENT ? "exhausted" : w.remaining <= LOW_PERCENT ? "low" : "normal";
   return { ...w, level, text: chipText(w.label, level, w.remaining) };
@@ -384,6 +464,7 @@ export function buildRows(files, now, options = {}) {
     ...claudeRows(files, now, options),
     ...copilotRows(files.copilot, now),
     ...antigravityRows(files.antigravity, now),
+    ...openrouterRows(files.openrouter, now),
   ].filter((r) => r.state === "error" || r.windows.length);
   rows.sort((a, b) => a.order - b.order);
   return rows.map((r) => ({ ...r, stale: now - r.checkedAt >= r.lifetime, windows: r.windows.map((w) => chipOf(w, now)) }));
@@ -419,22 +500,35 @@ export function rowLines(row, now, columns = 3) {
   return lines;
 }
 
+/** `$3.40`, `$47.25`, `$150`: cents below 100 dollars, whole dollars from 100, matching `openrouter.ts`. */
+export function formatDollars(n) {
+  const abs = Math.abs(n);
+  const text = abs < 100 ? abs.toFixed(2) : Math.round(abs).toString();
+  return `${n < 0 && Number(text) !== 0 ? "-" : ""}$${text}`;
+}
+
 /** The details of a row for its hover card. Each text is built here from validated values. */
 export function details(row, now, timeZone) {
   const lines = row.windows.map((w) => ({
     label: w.label,
     level: w.level,
-    value: w.level === "unavailable" ? "n/a" : `${Math.round(w.remaining)}% left`,
+    value: w.unlimited ? "unlimited" : w.level === "unavailable" ? "n/a"
+      : w.dollars !== undefined ? `${formatDollars(w.dollars)} left` : `${Math.round(w.remaining)}% left`,
     ...(w.left !== undefined ? { count: `${Math.round(w.left)} of ${Math.round(w.of)}` } : {}),
-    reset: w.resetsAt === undefined ? "no reset time"
+    reset: w.unlimited ? "no metered quota" : w.resetsAt === undefined ? "no reset time"
       : `${w.resetsAt <= now ? "reset passed" : "resets"} ${formatWhen(w.resetsAt, timeZone)}`,
     ...(w.resetsAt !== undefined && w.resetsAt > now ? { relative: `in ${formatRelative(w.resetsAt - now)}` } : {}),
   }));
   const note = row.state === "error" ? "the last collection failed" : row.active ? "active login" : undefined;
+  const budget = row.money
+    ? (row.money.source === "balance" ? `${formatDollars(row.money.left)} left of the balance`
+      : `${formatDollars(row.money.left)} left of the key limit${row.money.noBalance ? " (no balance)" : ""}`)
+    : undefined;
   return {
     title: row.label,
     ...(note ? { note } : {}),
     lines,
+    ...(budget ? { budget } : {}),
     ...(row.period ? { period: periodText(row.period, now, timeZone) } : {}),
     ...(row.plan ? { plan: `plan ${row.plan}` } : {}),
     age: `${row.stale ? "stale · " : ""}read ${formatRelative(now - row.checkedAt)} ago`,
@@ -461,6 +555,7 @@ export function sourceNotes(rows) {
     { name: "Claude", text: has(/^claude\d?$/) ? "usage and rate-limits files" : "no shared reading" },
     { name: "Copilot", text: has(/^copilot$/) ? "copilot-usage.json" : "no shared reading" },
     { name: "Antigravity", text: has(/^antigravity$/) ? "antigravity-usage.json" : "no shared reading" },
+    { name: "OpenRouter", text: has(/^openrouter$/) ? "openrouter-usage.json" : "no shared reading" },
   ];
 }
 

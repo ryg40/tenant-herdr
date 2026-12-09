@@ -23,7 +23,7 @@ It prints one JSON document and ends with exit code 0:
 
 ```json
 { "v": 1, "terminals": [ { "address": "t7", "name": "worker-1", "machine": null, "space": "demo",
-  "role": "worker", "agent": "claude-code", "state": "working", "kind": null, "chat": "record", "can_send": true, "title": "Fix the tests",
+  "role": "worker", "coordinator": "t2", "agent": "claude-code", "state": "working", "kind": null, "chat": "record", "can_send": true, "title": "Fix the tests",
   "cwd": "/work/demo" } ] }
 ```
 
@@ -36,6 +36,7 @@ It holds each live terminal of this core and of its connected machines, in no fi
 | `machine` | string or null | The name of another machine. Null: this machine. |
 | `space` | string or null | The name of the Herdr space of the terminal, as the app shows it. The name that the window of the app gives (`herdr-app ls`, also for other machines) wins. Else the name in the core document `herdr-app` of this machine (spaces that someone named; not read on macOS, where `hc connect` can restart a running core). Each source that answers before the end of the list counts, also when the other one does not answer, and also when its `hc` command has not ended yet. Else the first part of the label `where` of the terminal, which the app writes as `<space> / <tab>` (`demo / 1` gives `demo`; a name with ` / ` in it comes back cut). With no window, a space of another machine has only `where`. Null when none is known, and for a terminal with no label `herdr.space`. |
 | `role` | string or null | The `skill.role` label of the terminal (for example `coordinator` or `worker`), else null. |
+| `coordinator` | string or null | The `address` of the coordinator of a task pane: another row of the same document, with `role` `coordinator` and the same `machine`. The source is the label `skill.coordinator` of the terminal (`docs/labels.md`). With no such label, a row whose `role` is `researcher`, `scout`, `worker` or `reviewer` takes the `parent` of the core (the terminal that started it). Null for a coordinator, for a label that is not a bare address (`^t[1-9][0-9a-z]{0,13}$`; it does not fall back to `parent`), and when the target is no live coordinator row of the same machine or is the row itself. The bridge adds the machine of the row to the label of a row of another machine. It is for display only: it gives no permission and does not change `can_send`. |
 | `agent` | string or null | `claude-code`, `pi` or the app that the program reports. Null for a shell. |
 | `state` | string or null | The state that the agent itself reports: `idle`, `working`, `done`, `blocked`, `error`. |
 | `kind` | string or null | What a `blocked` agent waits for, when it says so: `question`, `permission` or `auth`. Null when `state` is not `blocked` or the agent reports no kind. |
@@ -146,7 +147,7 @@ each line of the content of that file. A reader takes `can_send` from the last `
 | `v` | number | The version of this contract: 1. |
 | `address` | string or null | The address that the bridge was started with. |
 | `agent` | string or null | `claude-code` or `pi`, else what the terminal reports, as in the mode `list`. Null when the bridge did not see the terminal. |
-| `can_send` | boolean | True: this connection is eligible for `prompt.send`, `turn.stop` and `question.answer`, because the record of the terminal names the session (on this machine, or for a Claude Code terminal on another machine whose `skill.role` is `coordinator`). It is no promise: each command reads the terminal again, and a rule can refuse it (see the part on the commands). It changes inside one connection only from false with `no_session_file` to true, by one more `hello` (above). Each other value stays: a terminal that gets its record later is eligible in a new connection. |
+| `can_send` | boolean | True: this connection is eligible for `prompt.send`, `turn.stop`, `question.answer` and `request.respond`, because the record of the terminal names the session (on this machine, or for a Claude Code terminal on another machine whose `skill.role` is `coordinator`). It is no promise: each command reads the terminal again, and a rule can refuse it (see the part on the commands). It changes inside one connection only from false with `no_session_file` to true, by one more `hello` (above). Each other value stays: a terminal that gets its record later is eligible in a new connection. A Pi `coordinator` on another machine has `can_send` false (`other_machine`), but takes `request.respond` on a Pi question `hook` request (see `request.respond`). |
 | `read_only_reason` | string or null | Why `can_send` is false (below), or null. |
 | `limits` | object | `line_bytes` (number): the limit of one line of the bridge with its line feed. `command_bytes` (number): the limit of one command line without its line feed. |
 
@@ -156,7 +157,7 @@ each line of the content of that file. A reader takes `can_send` from the last `
 | `no_session_file` | The record of the terminal names a session, but the bridge has read no session file of it yet: its agent writes the file at the first prompt, or the first read failed. | The stream of that session, as for `can_send` true: with no file, a snapshot with no turns; after a failed first read, an `error` `read_failed` and no snapshot yet. When the file of this session appears, one more `hello` with `can_send` true, then its turns. Not when the terminal ends first, and not after the terminal named a session with another ID: that change ends this wait for the connection, also when the terminal names the first session again later, with its file. A new record with the same ID does not end it. Version 1 sends no first prompt of a new session: a person types it in the terminal. |
 | `guessed` | The bridge guessed the session: the terminal names none, and the bridge found one by its running process or its folder, or the reader does not confirm that the session of the record is not a guess. | The stream of that session. `session` is null when no record gives an ID, else the ID of the record. |
 | `unsupported_agent` | No Claude Code and no Pi runs in the terminal. | A fatal `error`, and `exit`. |
-| `other_machine` | The terminal is on another machine and is not a Claude Code `coordinator`. | For a Claude Code terminal whose `skill.role` is `coordinator`: `hello` follows the local rules (`can_send` true and `read_only_reason` null once its session file is verified; `no_session_file`, `no_record` or `guessed` otherwise). For any other Claude Code terminal on another machine (workers, task panes, or no role): read-only stream (`can_send` false, `read_only_reason` `other_machine`), and every command (`prompt.send`, `turn.stop`, `question.answer`) is refused with reason `other_machine`. For all remote Claude Code streams, session reads run through `hc exec --on <machine>` at most once every 3 seconds per stream, and at most 2 remote streams run at once per user (a third gets fatal `error` `busy` and `exit`). For Pi, agy or any other terminal on another machine: a fatal `error` (`other_machine`), and `exit`. |
+| `other_machine` | The terminal is on another machine and is not a Claude Code `coordinator`. | For a Claude Code terminal whose `skill.role` is `coordinator`: `hello` follows the local rules (`can_send` true and `read_only_reason` null once its session file is verified; `no_session_file`, `no_record` or `guessed` otherwise). For any other Claude Code terminal on another machine (workers, task panes, or no role): read-only stream (`can_send` false, `read_only_reason` `other_machine`), and every command (`prompt.send`, `turn.stop`, `question.answer`, `request.respond`) is refused with reason `other_machine`. For all remote Claude Code streams, session reads run through `hc exec --on <machine>` at most once every 3 seconds per stream, and at most 2 remote streams run at once per user (a third gets fatal `error` `busy` and `exit`). For a Pi terminal whose `skill.role` is `coordinator` when the stream starts: a read-only stream (`can_send` false, `read_only_reason` `other_machine`) of its Pi session, read through `hc exec --on <machine>` with the path of its record, under the same limits as a remote Claude Code stream. Its Pi question can get a `hook` request that `request.respond` answers (see `request.respond`); every other command is refused with `other_machine`. For a Pi terminal with another role or no role, agy or any other terminal on another machine: a fatal `error` (`other_machine`), and `exit`. After `hello`, a remote stream ends with a fatal `error` (`other_machine`) and `exit` when another chat agent runs in its terminal (Pi after Claude Code, or Claude Code after Pi), or when the terminal of a Pi stream is no `coordinator` any more; a read that runs then writes no line. A new stream gets the `hello` of the terminal as it is then. A record that goes away does not end the stream. |
 | null with `can_send` false | The bridge or the terminal ended before the bridge read the session. | `exit`, after a fatal `error` when there is one. When the terminal ended, the thread can come before `exit`. |
 
 ### `session.snapshot`
@@ -377,7 +378,7 @@ A problem.
 | `no_session` | false | No session of this terminal is found. One line when it starts; the bridge looks again. |
 | `no_terminal` | true | The core has no such terminal, or it has ended. |
 | `unsupported_agent` | true | No agent with a chat runs in the terminal. |
-| `other_machine` | true | The terminal is on another machine (`screen`, or `stream` for a terminal that does not run Claude Code). |
+| `other_machine` | true | The terminal is on another machine (`screen`, or `stream` for a terminal that runs neither Claude Code nor a Pi `coordinator`; later in a `stream`, when another chat agent runs in the terminal, or a Pi is no `coordinator` any more). |
 | `busy` | true | `stream`: at most 2 remote streams can run at once for this user. |
 | `no_hc` | true | There is no command `hc` on the `PATH`. |
 | `no_core` | true | No Herdr core answers. |
@@ -410,13 +411,19 @@ Only the line feed ends a line. Each line gets one `command.result`, the first o
 - The bridge reads standard input only after its start. A start that fails before (a remote stream
   over the 2-stream limit, a wrong command line, a Node that is too old) ends with `hello`, a fatal
   `error` and `exit`, and no line of standard input gets a `command.result`. On a remote terminal
-  that is not a Claude Code `coordinator`, every `prompt.send`, `turn.stop` and `question.answer`
-  gets `command.result` `refused` with reason `other_machine` without running `hc send`, `hc keys`,
-  `hc interrupt`, `hc get` or a claim. On a remote Claude Code `coordinator` stream, the three
-  commands run every local check in the same order, using a fresh verify-only read through
-  `hc exec --on <machine>` (fixed program text and the reader's own session path; no phone text in
-  the arguments) where a local check reads local disk, and sending `hc send`, `hc keys` and
-  `hc interrupt` to `<machine>/<address>` with the same core conditions.
+  that is not a Claude Code `coordinator`, every `prompt.send`, `turn.stop`, `question.answer` and
+  `request.respond` gets `command.result` `refused` with reason `other_machine` without running
+  `hc send`, `hc keys`, `hc interrupt`, `hc get`, the permission helper or a claim. On a remote
+  Claude Code `coordinator` stream, the commands run every local check in the same order, using a
+  fresh verify-only read through `hc exec --on <machine>` (fixed program text and the reader's own
+  session path; no phone text in the arguments) where a local check reads local disk, sending
+  `hc send`, `hc keys` and `hc interrupt` to `<machine>/<address>` with the same core conditions,
+  and passing permission answers only on stdin through `hc exec -i --json --on <machine> -- python3 -I -c <helper source>`.
+  A Pi terminal on another machine takes one command only: `request.respond` on a Pi question
+  `hook` request, when its `skill.role` is `coordinator` when the line was read and at each check, with
+  the same checks and helper run (the helper through `hc exec -i --json --on <machine>`, the answer on
+  stdin only); every other command for it gets `other_machine`, also `request.respond` on any other
+  request.
 - At most 32 lines wait, for `hello` and for the answer of an earlier command. A line above that gets
   `refused` at once (`too many commands wait`), so before the answers of the lines that wait. Before
   `hello`, all lines above that get one `command.result` together, after the others, with `id` and
@@ -436,8 +443,9 @@ Only the line feed ends a line. Each line gets one `command.result`, the first o
 | `type` | Fields | What it does |
 | --- | --- | --- |
 | `prompt.send` | `id`, `text` (string, at most 60,000 bytes in UTF-8) | Types `text` into the agent and presses its submit key (`hc send`): Enter, unless the template of the terminal names another key. It sends with conditions that the core checks again as typing starts: the state of a new read (`idle`, `working` or `done`), the app of the agent and the record `desktop-chat` of the session. `accepted`, with `reason` null: the core gave its receipt, so the text went in. The receipt says that the agent started working, or that the core does not know it (an agent that reports no state). |
-| `question.answer` | `id`, `item`, `answers` | Answers the open question of the session with a checked answer. `item` is the `item` of its `question.open`. `answers` holds one object for each question: `question_index` (the place in `questions`, from 0) and `selected` (an array of option labels; exactly one for a single-select question, at least one for a multi-select question). The bridge builds the keys itself from the labels (the digits of the options, and Tab or Enter to submit, never Esc) and presses each key with its own `hc keys`. Before the first key it claims the question for all bridge processes of the user (see "One answer per question"). Directly before each key it reads the terminal again (`hc get`: the same process in front, still the agent, the same terminal instance and session, `blocked` with the kind `question`), reads the screen (`hc read`: the question of the item at the step of that key, see "Screen checks"), and checks the session file again (its size on disk now is the part that the stream read; the item is still the newest open question of its turn in the session). As each key goes out, the core checks its own conditions (see "What the core checks"). `accepted`, with `reason` null: each key got a receipt of the core, and the same session (no new `session.ready`, the same file) showed `question.answered` with the state `answered` for `item` in its turn within 15 seconds after the last key (the time when the stream wrote that line counts, not the time when the bridge looked). Proven live through the bridge on Claude Code 2.1.337: one single-select question, one multi-select question, and two streams that answered one item at the same moment. Pi is refused (see the reason `the bridge cannot read the key bindings of Pi`). Not supported: Pi, custom text, the agent agy, a question with more than 9 options, more than 12 questions, and a skipped question. |
+| `question.answer` | `id`, `item`, `answers` | Answers the open question of the session with a checked answer. `item` is the `item` of its `question.open`. `answers` holds one object for each question: `question_index` (the place in `questions`, from 0) and `selected` (an array of option labels; exactly one for a single-select question, at least one for a multi-select question). The bridge builds the keys itself from the labels (the digits of the options, and Tab or Enter to submit, never Esc) and presses each key with its own `hc keys`. Before the first key it claims the question for all bridge processes of the user (see "One answer per question"). Directly before each key it reads the terminal again (`hc get`: the same process in front, still the agent, the same terminal instance and session, `blocked` with the kind `question`), reads the screen (`hc read`: the question of the item at the step of that key, see "Screen checks"), and checks the session file again (its size on disk now is the part that the stream read; the item is still the newest open question of its turn in the session). As each key goes out, the core checks its own conditions (see "What the core checks"). `accepted`, with `reason` null: each key got a receipt of the core, and the same session (no new `session.ready`, the same file) showed `question.answered` with the state `answered` for `item` in its turn within 15 seconds after the last key (the time when the stream wrote that line counts, not the time when the bridge looked). Proven live through the bridge on Claude Code 2.1.337: one single-select question, one multi-select question, and two streams that answered one item at the same moment. On Claude Code 2.1.339: one single-select question, one multi-select question, and 3 questions with a multi-select question in the middle. Pi is refused (see the reason `the bridge cannot read the key bindings of Pi`). Not supported: Pi, custom text, the agent agy, a question with more than 9 options, more than 12 questions, and a skipped question. |
 | `turn.stop` | `id` | Presses the stop key of the agent (`hc interrupt`), only when a new read of the terminal shows the state `working` and the record of the session of the stream. `accepted`: the receipt of the core names the key that went out, and `reason` is what the core saw after it: `stopped`, `still_working`, `exited` or `unknown`. The core has no condition for this key: a change between the read and the key is not caught. |
+| `request.respond` | `id`, `request_id`, `session`, `decision`, `answers` (frame limit: 16,384 bytes) | Answers an open `request.open` of the stream. A non-null `message` is refused. A `permission` request gets `method: "hook"` and `respond: {"decisions":["accept","decline"],"free_text":false}` only on a sendable Claude Code terminal when its spool record is `pending`, not expired on the host clock, has `expires_at`, and `arg_truncated: false` (records without `expires_at` stay `method: "terminal"`). For `permission` (`method: "hook"`), the bridge re-checks the session, open request, expiry, session file, and a new `hc get` (`blocked` with kind `permission`), then runs `request-answer.py` once with `{"v":1,"id":...,"session":...,"terminal":...,"decision":...}` on stdin (<= 4,096 bytes; local `python3 -I <helper>`, remote `hc exec -i --json --on <machine> -- python3 -I -c <source>`). Never logs answers or decisions and never retries. `accepted` with `confirmed:true` gives `accepted`; `confirmed:false` or any timeout/lost link/unparsable reply gives `unconfirmed`; `stale`, `replayed`, `unknown`, `invalid`, or a helper that never started gives `refused`. For `question` (`method: "keys"`), maps `request_id` to its `question.open` item and runs `question.answer` with the same `answers` and checks. A Pi `question` gets `method: "hook"`, `respond: {"decisions":["accept"],"free_text":true}`, `expires_at: null` and `item` (the `item` of its `question.open`) when the stream can send (for a Pi `coordinator` on another machine, whose stream is read-only: when a read verified its session, until the terminal ends), the live `desktop-chat` record of the terminal names the session, and the record of `pi-requests.js` (`docs/fixtures/chat-requests/question-record-pi.json`) of this terminal, verified session and running question call is pending and its lease has not passed; the earlier `method: "terminal"` request of the same question (the line of the call or of the blocked state) closes with `superseded` (`docs/fixtures/chat-requests/request-open-question-pi.json`). When the live record no longer names the session (the stream still reads it), the line goes back to `method: "terminal"` at the terminal update that shows it, with the same `id` and lease, with no wait for a read of the session or of the spool, also while those reads fail. A later `request.open` with the same `id` replaces the whole open request, also `method` and `respond`, with no `request.closed` between them. For it, `decision` is `accept` only and `answers` holds one object for each question: `question_index`, `selected` (labels of that question, no repeat) and `custom_text` (null or a typed answer of at most 2,000 characters, not blank; new line and tab pass, each other control character, DEL, C1 and a lone surrogate are refused). A single-select question takes one label or `custom_text`, not both; a multi-select question takes labels, `custom_text` or both. The bridge checks them against the `questions` of the line, then checks again directly before the helper: the session file, a new `hc get` (the same terminal instance, process and session, `blocked` with kind `question`), the open line, the lease of its record and the open question of its call. Then it runs `request-answer.py` once with `{"v":1,"id":...,"session":...,"terminal":...,"decision":"accept","answers":[...]}` on stdin (<= 16,384 bytes; `docs/fixtures/chat-requests/question-answer-pi.json`). Never a key, never a retry. `accepted` with `confirmed:true` (the publisher applied the answer) gives `accepted`; `not_applied` with a receipt code, `stale`, `replayed`, `unknown` or `invalid` gives `refused`; `confirmed:false`, no reply, a bad reply or a lost link gives `unconfirmed`. `question.answer` still refuses Pi. `auth`, `method: "terminal"`, unknown, or closed requests are refused without running any helper. |
 
 The commands act only on a stream with `can_send` true in its last `hello`. The bridge binds each
 line, when it reads it, to the session that the stream shows at that moment: the session after its
@@ -489,7 +497,7 @@ A command that a rule refuses gets `refused`, and nothing goes to the terminal:
 | `text too long` | `prompt.send` | `text` is above 60,000 bytes in UTF-8. |
 | `text with a NUL character` | `prompt.send` | `text` holds the character U+0000. No program argument can hold it. |
 | `the stream is read-only` | all | `can_send` of the last `hello` is false when the command runs (on this machine, or on a remote Claude Code `coordinator` whose session file is not verified). |
-| `other_machine` | all | The terminal is on another machine and is not a Claude Code `coordinator` (or its `skill.role` is no longer `coordinator`). The chat bridge sends nothing to it and makes no claim. |
+| `other_machine` | all | The terminal is on another machine and is not a Claude Code `coordinator` (or its `skill.role` is no longer `coordinator`). A Pi `coordinator` passes only for `request.respond` on a Pi question `hook` request. The chat bridge sends nothing to it and makes no claim. |
 | `the command came before this session was ready` | all | When the bridge read the line, the stream showed no session after its `session.ready`, or at a check of the command, up to the moment before the text or the key, the stream shows another session than then. |
 | `the session is not ready` | all | The session file of the session of the command started again or was replaced after the command came, and its next `session.ready` has not come yet. |
 | `the session file cannot be read` | all | No session file of the session is known yet (a record can name a session before its agent writes the file), or the verify-only check of the file before the command (or before a key on another machine) failed or timed out. |
@@ -508,14 +516,16 @@ A command that a rule refuses gets `refused`, and nothing goes to the terminal:
 | `the core refused the send` | `prompt.send` | Another answer that proves that nothing was typed: a refusal of the core before typing (for example a `blocked` agent), or a check of the send helper before it runs `hc`. |
 | `the core refused the stop` | `turn.stop` | A refusal of the core that it gives only before the key: the terminal is not found or has finished, the time is not valid, or text that `hc type` typed waits in the input. |
 | `no item` | `question.answer` | `item` is missing, or is no text that is not empty. |
-| `no answers` | `question.answer` | `answers` is missing, is no array, or is empty. |
+| `no answers` | `question.answer`, `request.respond` | `answers` is missing, is no array, or is empty. |
 | `custom text is not supported` | `question.answer` | An answer has `custom_text` that is not null. No key path for a typed answer is proven, and the bridge types no free text into a question. |
-| `no such question` | `question.answer` | An answer is no object, or its `question_index` is no whole number of a question of the item. |
-| `a question has two answers` | `question.answer` | Two answers name the same `question_index`. |
-| `a label is not an option of the question` | `question.answer` | A label in `selected` is no text, or is not the exact `label` of an option of that question. |
-| `a single-select question needs exactly one label` | `question.answer` | `selected` of a single-select question is no array, or holds no label or more than one. |
-| `a multi-select question needs at least one label` | `question.answer` | `selected` of a multi-select question is no array, or is empty. |
-| `a question has no answer` | `question.answer` | A question of the item has no answer. The bridge does not skip a question. |
+| `no such question` | `question.answer`, `request.respond` | An answer is no object, or its `question_index` is no whole number of a question of the item. |
+| `a question has two answers` | `question.answer`, `request.respond` | Two answers name the same `question_index`. |
+| `a label is not an option of the question` | `question.answer`, `request.respond` | A label in `selected` is no text, or is not the exact `label` of an option of that question. |
+| `a single-select question needs exactly one label` | `question.answer`, `request.respond` | `selected` of a single-select question is no array, or holds no label or more than one. For a Pi question: one label or `custom_text`, not both and not none. |
+| `a multi-select question needs at least one label` | `question.answer`, `request.respond` | `selected` of a multi-select question is no array, or is empty. For a Pi question: no label and no `custom_text`. |
+| `a label is given twice` | `request.respond` | A label of a Pi question appears twice in `selected`. |
+| `the typed answer is not valid` | `request.respond` | `custom_text` of a Pi question is no string, is blank, has more than 2,000 characters, or holds a control character other than new line and tab, DEL, a C1 character or a lone surrogate. Nothing is cut. |
+| `a question has no answer` | `question.answer`, `request.respond` | A question of the item has no answer. The bridge does not skip a question. |
 | `this question must be answered in the terminal` | `question.answer` | The agent or the form has no proven key path: agy, a question with no option or with more than 9 options, more than 12 questions, or two options with the same label. |
 | `the item is not the open question` | `question.answer` | The stream showed no `question.open` for `item` in this session, or that question is not the newest call of the last turn that waits for its result (for example a permission prompt or a login with no question item). |
 | `the question is already answered` | `question.answer` | The stream showed `question.answered` for `item`. |
@@ -523,13 +533,29 @@ A command that a rule refuses gets `refused`, and nothing goes to the terminal:
 | `the bridge cannot keep a claim for the answer` | `question.answer` | The bridge cannot make its claim file: no private folder for claims (see "One answer per question"). No key went out. |
 | `the bridge cannot read the key bindings of Pi` | `question.answer` | The agent is Pi. Its question UI (`@juicesharp/rpiv-ask-user-question`) checks the key bindings of Pi and its own `notesKey` and `collapseKey` before the digit of an option, so a user binding can give a digit another action. Pi reads them at its start from the files of its own profile (`PI_CODING_AGENT_DIR`, `XDG_CONFIG_HOME`), which the bridge cannot read safely. |
 | `the agent is not blocked` | `question.answer` | The state of the new read is not `blocked`. |
-| `the agent waits for something other than a question` | `question.answer` | The new read is `blocked`, but its kind is not `question` (a permission, a login). |
+| `the agent waits for something other than a question` | `question.answer`, `request.respond` | The new read is `blocked`, but its kind is not `question` (a permission, a login). |
 | `the session has lines that the stream did not read yet` | `question.answer` | Directly before the first key, the session file on disk is longer than the part that the stream read: the question can already have its answer there. Send again after the stream reads it. |
 | `the terminal does not show the question as expected` | `question.answer` | Directly before the first key, the screen of the terminal (`hc read`) does not show the question of the item at its start (see "Screen checks"), or it cannot be read. |
 | `the agent changed before the key went` | `question.answer` | The new read of the terminal directly before the first key gave other key conditions, or failed; or as the first key went out, the core found that a condition was no longer true (blocked with the kind `question`, the app or the record). No key went out. |
 | `hc cannot check the key conditions` | `question.answer` | `hc keys` ended with a usage error (exit code 2): update herdr-core. |
 | `the core cannot check the key conditions` | `question.answer` | The core has no conditions for `hc keys`: update herdr-core. |
 | `the core refused the keys` | `question.answer` | The core refused the first key as not valid. No key went out. |
+| `no request_id` | `request.respond` | `request_id` is missing or invalid. |
+| `unsupported request version` | `request.respond` | `v` is present and not `1`. |
+| `permission message is not supported` | `request.respond` | `message` is present and not null. |
+| `wrong session` | `request.respond` | `session` is missing or does not match the bound session. |
+| `the request is not open` | `request.respond` | `request_id` is unknown, closed, or not `pending`. |
+| `this request must be answered in the terminal` | `request.respond` | The request is `auth`, has `method: "terminal"`, or uses no supported method. |
+| `unsupported decision` | `request.respond` | `decision` is not `accept` or `decline` (permission), or is not `accept` (question). |
+| `permission requests do not take answers` | `request.respond` | `answers` is non-empty on a permission request. |
+| `the request has expired` | `request.respond` | The permission request expired on the host clock, or the lease of the record of a Pi question passed. |
+| `the agent waits for something other than a permission` | `request.respond` | The new `hc get` is `blocked` with a kind other than `permission`. |
+| `the request is no longer pending` | `request.respond` | The helper reported `stale` (closed or expired). |
+| `an answer to this request was already sent` | `request.respond` | The helper reported `replayed` (already claimed). |
+| `the request was not found in the spool` | `request.respond` | The helper reported `unknown`. |
+| `the permission response is not valid` | `request.respond` | The helper reported `invalid` (or rejected the fields). |
+| `the permission helper could not start` | `request.respond` | The helper binary or script could not start; nothing reached the spool. |
+| `the agent did not take the answer` | `request.respond` | Pi question: the helper reported `not_applied`. The publisher wrote a receipt `applied: false` (for example the dialog closed or the answer did not fit it) and closed the record; the question stays in the terminal. |
 | `the chat bridge ends` | all | The end of the bridge started before the command acted. |
 | `id is not a safe integer` | each line | Its `id` is a number that is not a whole number from -9007199254740991 to 9007199254740991. A reader that reads JSON numbers as floating-point numbers could get it back as another number. The answer has `id` null. |
 
@@ -542,6 +568,8 @@ A command that a rule refuses gets `refused`, and nothing goes to the terminal:
 | `the session changed before the answer showed` | `question.answer` only: all keys went out, but before the stream showed the answer, it showed another session, read the session file again from its start (a new `session.ready`), or found another file. An answer to an item with the same ID in the new session does not count. |
 | `the session shows no answer in time` | `question.answer` only: all keys went out, but the stream showed no `question.answered` with the state `answered` for the item within 15 seconds (or it showed the state `cancelled`). A line written after the 15 seconds does not count, also when the bridge sees it late. |
 | `the agent did not start working` | The receipt of the core (`started: false`) says that it typed the text, but the agent did not report `working` within a few seconds. Only a receipt gives this reason. |
+| `the hook gave no receipt` | `request.respond` only: the helper claimed the answer (`accepted`), but saw no receipt of the hook or of the Pi publisher within 2 seconds (`confirmed: false`). |
+| `the permission helper gave no valid reply` | `request.respond` only: the helper timed out, lost the remote link, exited non-zero without JSON, or printed unparsable output. The claim may have happened; do not retry. |
 | `the chat bridge ends` | The command had not finished when the end of the bridge started: it can still have been checking, or its `hc send`, `hc interrupt` or `hc keys` can have run. |
 | `The chat bridge failed. Its standard error names the cause.` | A failure of the bridge. |
 
@@ -601,15 +629,41 @@ ms apart, and needs the screen of that step:
 
 | Key | The screen before it |
 | --- | --- |
-| The first key of a question | The question of the item at its start: its text, its options in order, the row `Type something` untouched, the cursor on option 1, no box checked, no answer mark, the tab bar (Claude Code: `☐ <header>` alone for one single-select question; else `← ☐ ... ✔ Submit →` with the questions before it marked). |
-| A later digit, or Tab, of a multi-select question | The same question with exactly the boxes of the digits before it checked, its tab marked, and the cursor on an option row (not on `Type something`, which is a text field). The row below `Type something` is `Next` in a call of several questions, `Submit` for one question; on the last question of several, Claude Code 2.1.337 shows `Submit` and an earlier recording shows `Next`: both match. |
-| The last Enter | The Review step with the summary of all picks and the cursor on `1. Submit answers`. |
+| The first key of a question | The question of the item at its start: its text, its options in order, the row `Type something` untouched, the cursor on option 1, no box checked, no answer mark, the tab bar (Claude Code: `☐ <header>` alone for one single-select question; else `← ☐ ... ✔ Submit →` with the questions before it marked). Claude Code 2.1.339 draws the dialog in another form, the Ask form (below). |
+| A later digit, or Tab, of a multi-select question | The same question with exactly the boxes of the digits before it checked, its tab marked, and the cursor on an option row (not on `Type something`, which is a text field). The row below `Type something` is `Next` in a call of several questions, `Submit` for one question; on the last question of several, Claude Code 2.1.337 shows `Submit` and an earlier recording shows `Next`: both match. Claude Code 2.1.339 shows `Next` on each question of several, also the last. |
+| The last Enter | The Review step with the summary of all picks and the cursor on `1. Submit answers`. Claude Code 2.1.339 has no Review step for one multi-select question: Tab puts the cursor on its `Submit` row. That screen must show exactly the boxes of the picks checked. |
 
 An open custom-answer field (the cursor on its row, or a draft in it), a notes line, another dialog
 step, another program, a hidden dialog, or a screen that cannot be read gives no match: no more keys
 go out (`refused` before the first key, `unconfirmed` after it). Not checked: the key bindings of
 Claude Code (`~/.claude/keybindings.json`); a binding that gives a digit of the question dialog
 another action is not caught.
+
+The Ask form of Claude Code 2.1.339 differs from the older form in these parts:
+
+- Below the last rule: `Ask · <header>` for one question. For several questions, the tab bar
+  `Ask  <h1>   <h2>   Submit`, with ` ✔` after each answered header. A checked box marks the header
+  of its own question too. A narrow terminal puts the tab bar on more lines (4 headers of 12
+  characters take 2 lines at 70 columns). The check reads up to 4 lines of it as one line.
+- No rule below the options, and no `Chat about this` row. The custom row is `Type something else`.
+- The Review step of several questions has no `Review your answers` heading. It shows one row
+  `<header>:  <answer>` for each question in order, then `❯ 1. Submit answers`, `2. Cancel` and the
+  footer. A long answer goes on in the rows below its row. Each answer must be the exact text of its
+  pick (the labels of a multi-select question in option order, joined with `, `).
+- The footer is the last line and names the step:
+
+| Step | Footer |
+| --- | --- |
+| One single-select question | `↑/↓ to navigate · Enter to select · Esc to cancel` |
+| One multi-select question | `↑/↓ to navigate · Space to toggle · Esc to cancel` |
+| Its `Submit` row (the last Enter) | `↑/↓ to navigate · Enter to confirm · Esc to cancel` |
+| A single-select question of several, and the Review step | `↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel` |
+| A multi-select question of several | `↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel` |
+
+A screen with a footer that starts with `↑/↓ to navigate` is checked only in the Ask form; any other
+screen only in the older form. So a mix of the parts of the two forms does not match. An open
+custom-answer field shows another footer (`Enter to confirm · ctrl+g to edit in nano · Esc to
+cancel`, or `Enter to submit · ...` for one single-select question) and does not match.
 
 #### What the core checks
 
@@ -633,8 +687,12 @@ screen check before each key limit the damage. The owner accepted this window fo
 
 #### Versions
 
-Proven through the bridge: Claude Code 2.1.337. The chat view's card was proven on Claude Code
-2.1.333 and on Pi 1.7.0 with `@juicesharp/rpiv-ask-user-question` 2.16.0 (the source names it
+Proven through the bridge: Claude Code 2.1.337 and 2.1.339. On 2.1.339 (2026-12-07, a sandbox
+core, a 70-column terminal): one single-select question, one multi-select question, and a call of 3
+questions with a multi-select question in the middle each got its answer; with the cursor moved
+before the answer, the bridge refused it and sent no key. Real 2.1.339 screens of each step of
+calls of 1, 2, 3 and 4 questions match their checks, also a tab bar on 2 lines and a long Review
+answer on 3 lines. The chat view's card was proven on Claude Code 2.1.333 and on Pi 1.7.0 with `@juicesharp/rpiv-ask-user-question` 2.16.0 (the source names it
 "Pi-Bolt 1.7.0"). `pi --version` on this machine prints `1.7.0 (Pi-Bolt 1.4.0, linux-x64, JIT off)`:
 Pi 1.7.0, Pi-Bolt build 1.4.0.
 
@@ -652,3 +710,4 @@ A recorded session with made-up texts: `mods-local/chat-pane/test/fixtures/chat-
 Shared remote-coordinator fixtures (shape only): `docs/fixtures/remote-coordinator/list.json`,
 `docs/fixtures/remote-coordinator/stream.jsonl` (sendable remote coordinator) and
 `docs/fixtures/remote-coordinator/stream-readonly.jsonl` (read-only remote worker).
+Shared coordinator-link fixture (the field `coordinator`): `docs/fixtures/coordinator-link/list.json`.

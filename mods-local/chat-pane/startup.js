@@ -113,18 +113,28 @@ function shellWord(text) {
   return `'${text.replaceAll("'", "'\\''")}'`;
 }
 
+function siblingHook(hook, name) {
+  const slash = Math.max(hook.lastIndexOf("/"), hook.lastIndexOf("\\"));
+  return slash >= 0 ? `${hook.slice(0, slash + 1)}${name}` : name;
+}
+
+const PERMISSION_HOOK_TIMEOUT_S = 630;
+
 /**
  * The `--settings` JSON text of a Claude Code menu chat: `hook` (the path of claude-session.py on
  * the agent's machine) as its SessionStart, SessionEnd and PreToolUse (matcher AskUserQuestion)
- * hook. Claude Code writes a waiting question into its session file only with a matching PreToolUse
- * hook (Claude Code 2.1.337). Claude Code adds these hooks to those of its settings files; a hook
- * with the same command text in the user settings runs once.
+ * hook, and sibling `permission-request.py` as its PermissionRequest hook (timeout 630 s). Claude
+ * Code adds these hooks to those of its settings files; a hook with the same command text in the
+ * user settings runs once.
  */
-export function claudeHookSettings(hook) {
+export function claudeHookSettings(hook, permissionHook = siblingHook(hook, "permission-request.py")) {
   const hooks = [{ type: "command", command: `python3 -I ${shellWord(hook)}` }];
   const session = [{ hooks }];
   const question = [{ matcher: "AskUserQuestion", hooks }];
-  return JSON.stringify({ hooks: { SessionStart: session, SessionEnd: session, PreToolUse: question } });
+  const permission = [{ hooks: [{ type: "command", command: `python3 -I ${shellWord(permissionHook)}`, timeout: PERMISSION_HOOK_TIMEOUT_S }] }];
+  return JSON.stringify({
+    hooks: { SessionStart: session, SessionEnd: session, PreToolUse: question, PermissionRequest: permission },
+  });
 }
 
 /**

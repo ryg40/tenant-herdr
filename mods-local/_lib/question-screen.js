@@ -4,7 +4,8 @@
 // Reads a live terminal screen via `hc read --json --lines 0 -- <address>` and verifies with a
 // fail-closed harness-specific parser (Claude Code `AskUserQuestion` or Pi + rpiv
 // `ask_user_question`) that the screen shows THIS exact transcript question call at its start
-// (or at an expected mid-sequence transition step). Any unknown layout, wrapped/clipped tab bar or
+// (or at an expected mid-sequence transition step). Any unknown layout, clipped tab bar, wrapped tab
+// bar (except the Ask form of Claude Code 2.1.339, whose tab bar may take up to 4 lines), clipped
 // option, scrolled view, checked box, answered tab, moved cursor, open notes/input editor, Review
 // step, alternate program, or incomplete read returns `{ ok: false }` so zero keys go out.
 
@@ -36,10 +37,28 @@ const CANCEL_ANSWERS_RE = /^(\s*)(❯)?\s*2\.\s+Cancel\s*$/;
 // takes 5 lines there. The exact comparison of the joined text is the guard; this is only a bound.
 const MAX_QUESTION_WRAP_LINES = 12;
 const MAX_DESCRIPTION_WRAP_LINES = 8;
-// Claude Code (2.1.331 to 2.1.334 at least) draws a dim left bar and one space before each line of a
+// Claude Code (2.1.331 to 2.1.339 at least) draws a dim left bar and one space before each line of a
 // question text that holds a newline or is wider than 80 cells, on its question step and before its
 // Review heading. Accepted only there, on every line of that text at once.
 const CLAUDE_GUTTER = "│ ";
+// Claude Code 2.1.339 draws the dialog in a new form (the Ask form): below the last rule
+// `Ask · <header>` for one question, or the tab bar `Ask  <h1>   <h2>   Submit` (` ✔` after each
+// answered header; in a narrow terminal it goes on over more lines); no rule below the options; the
+// last row `Type something else`; and a footer that starts with `↑/↓ to navigate` and names the step.
+const CLAUDE_ASK_FOOTER_START = "↑/↓ to navigate";
+const CLAUDE_ASK_FOOTERS = Object.freeze({
+  single: "↑/↓ to navigate · Enter to select · Esc to cancel",
+  multi: "↑/↓ to navigate · Space to toggle · Esc to cancel",
+  // One multi-select question with the cursor on its Submit row (after Tab).
+  submit: "↑/↓ to navigate · Enter to confirm · Esc to cancel",
+  // Several questions: a single-select question or the Review step, then a multi-select question.
+  tabsSingle: "↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
+  tabsMulti: "↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel",
+});
+const CLAUDE_ASK_OTHER = "Type something else";
+const CLAUDE_ASK_MARK = " ✔";
+// Four headers of 12 characters take 2 lines at 70 columns.
+const MAX_ASK_TAB_LINES = 4;
 
 function normText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim();
@@ -190,11 +209,13 @@ function isDescriptionLine(line) {
  * - Row `N+1` is untouched `"Type something."` (or `"Type something"` on Claude multi-select)
  * - Multi-select ends with `"Submit"` (1 question) or `"Next"` (2+ questions)
  * - Cursor `❯` is strictly on option `1.` (for `mode === "question"`) or on `Submit` (for
- *   `mode === "pi_single_multi_submit"`)
+ *   `mode === "submit_row"`)
  * - Checkboxes are all `[ ]` (for `mode === "question"`) or match `selectedSet` exactly (for
- *   `mode === "pi_single_multi_submit"`)
+ *   `mode === "submit_row"`)
  * - No extra non-blank lines appear after the last expected row (catches notes editor, saved
  *   notes, stacked preview pane, scroll indicators, or extra rows).
+ * `otherLabel` and `commitLabel` (Claude Code 2.1.339) name the only label of the custom row and of
+ * the row below it; null keeps the labels of the older forms.
  */
 function verifyQuestionBody({
   bodyLines,
@@ -203,6 +224,8 @@ function verifyQuestionBody({
   harness,
   mode = "question",
   selectedIndices = null,
+  otherLabel = null,
+  commitLabel = null,
 }) {
   const q = questions[questionIndex];
   const opts = Array.isArray(q?.options) ? q.options : [];
@@ -254,10 +277,20 @@ function verifyQuestionBody({
   // "toggled": a multi-select question between two keys of an answer. The boxes of `selectedIndices`
   // are checked and no other; the cursor is on one authored option row (a digit names its row).
   const toggled = mode === "toggled";
-  if (toggled && (!isMulti || !Array.isArray(selectedIndices))) {
+  if (toggled && (!isMulti || !Array.isArray(selectedIndices) || selectedIndices.length === 0)) {
     return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
   }
-  const selectedSet = (mode === "pi_single_multi_submit" || toggled) && Array.isArray(selectedIndices)
+  // Each box to check names one authored option, once.
+  if (Array.isArray(selectedIndices)) {
+    const seen = new Set();
+    for (const idx of selectedIndices) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= n || seen.has(idx)) {
+        return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+      }
+      seen.add(idx);
+    }
+  }
+  const selectedSet = (mode === "submit_row" || toggled) && Array.isArray(selectedIndices)
     ? new Set(selectedIndices)
     : null;
   let cursor = firstOptIdx;
@@ -287,7 +320,7 @@ function verifyQuestionBody({
       if (rawLabel !== expectedLabel) {
         return fail("screen_option_mismatch", SCREEN_UNRECOGNIZED_LINE);
       }
-      if (mode === "pi_single_multi_submit") {
+      if (mode === "submit_row") {
         if (hasPointer) return fail("screen_cursor_moved", SCREEN_CURSOR_MOVED_LINE);
         const wantChecked = Boolean(selectedSet?.has(oi));
         if (wantChecked ? box !== "✔" : box !== " ") {
@@ -355,8 +388,8 @@ function verifyQuestionBody({
     const hasPointer = Boolean(m[2]);
     const box = m[4];
     const label = normText(m[5]);
-    const validOther = harness === "claude"
-      ? (label === "Type something" || label === "Type something.")
+    const validOther = otherLabel !== null ? label === otherLabel
+      : harness === "claude" ? (label === "Type something" || label === "Type something.")
       : label === "Type something.";
     if (!validOther) return fail("screen_other_modified", SCREEN_PAST_START_LINE);
     if (box !== " ") sawCheckedBox = true;
@@ -370,7 +403,7 @@ function verifyQuestionBody({
     const label = normText(m[4]);
     if (label.endsWith("✔")) {
       sawAnsweredMark = true;
-    } else if (label !== "Type something.") {
+    } else if (label !== (otherLabel ?? "Type something.")) {
       return fail("screen_other_modified", SCREEN_PAST_START_LINE);
     }
     if (hasPointer) sawMovedCursor = true;
@@ -383,15 +416,15 @@ function verifyQuestionBody({
     while (cursor < slice.length && slice[cursor].trim() === "") cursor += 1;
     if (cursor >= slice.length) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
     const cm = COMMIT_ROW_RE.exec(slice[cursor]);
-    const wantCommit = questions.length === 1 ? ["Submit"] : ["Next"];
-    if (harness === "claude" && questions.length > 1 && questionIndex === questions.length - 1) {
+    const wantCommit = commitLabel !== null ? [commitLabel] : questions.length === 1 ? ["Submit"] : ["Next"];
+    if (commitLabel === null && harness === "claude" && questions.length > 1 && questionIndex === questions.length - 1) {
       wantCommit.push("Submit");
     }
     if (!cm || !wantCommit.includes(cm[3])) {
       return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
     }
     const hasPointer = Boolean(cm[2]);
-    if (mode === "pi_single_multi_submit") {
+    if (mode === "submit_row") {
       if (!hasPointer) return fail("screen_cursor_moved", SCREEN_CURSOR_MOVED_LINE);
     } else if (hasPointer) {
       sawMovedCursor = true;
@@ -485,9 +518,162 @@ function verifyReviewSummaryLines({ lines, questions, picks, labelOf, claudeGutt
   return { ok: true };
 }
 
+// The header of one question in the Ask form (Claude Code 2.1.339): `Ask · <header>`.
+function verifyAskHeader(head, q) {
+  const header = normText(q?.header);
+  return header && head === `Ask · ${header}` ? { ok: true } : fail("screen_tab_mismatch", SCREEN_UNRECOGNIZED_LINE);
+}
+
+// The tab bar of several questions in the Ask form, its lines joined: `Ask <h1> <h2> ... Submit`
+// with ` ✔` after each of the first `answeredCount` headers and after no other one.
+function verifyAskTabBar(head, questions, answeredCount) {
+  const parts = [];
+  for (let i = 0; i < questions.length; i += 1) {
+    const header = normText(questions[i]?.header);
+    if (!header) return fail("screen_missing_header", SCREEN_UNRECOGNIZED_LINE);
+    parts.push(i < answeredCount ? `${header}${CLAUDE_ASK_MARK}` : header);
+  }
+  const expected = `Ask ${parts.join(" ")} Submit`;
+  if (head === expected) return { ok: true };
+  const marks = (text) => text.split(CLAUDE_ASK_MARK).length - 1;
+  const unmarked = (text) => text.replaceAll(CLAUDE_ASK_MARK, "");
+  return unmarked(head) === unmarked(expected) && marks(head) > marks(expected)
+    ? fail("screen_question_answered", SCREEN_PAST_START_LINE)
+    : fail("screen_tab_mismatch", SCREEN_UNRECOGNIZED_LINE);
+}
+
+// The summary of the Review step in the Ask form: one row `<header>:  <answer>` for each question in
+// order; a long answer goes on in the rows right below it, indented more than its header row. A notes
+// line is refused, as in verifyReviewSummaryLines. Each answer must be the exact text of its pick.
+function verifyAskReviewSummary(lines, questions, picks) {
+  if (!Array.isArray(picks) || picks.length !== questions.length) {
+    return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
+  }
+  const answers = [];
+  let headerIndent = 0;
+  let blankAfterRow = false;
+  for (const raw of lines) {
+    const t = normText(raw);
+    if (!t) {
+      if (answers.length > 0) blankAfterRow = true;
+      continue;
+    }
+    const indent = raw.length - raw.trimStart().length;
+    const header = normText(questions[answers.length]?.header);
+    if (header && t.startsWith(`${header}: `)) {
+      answers.push(t.slice(header.length + 2));
+      headerIndent = indent;
+      blankAfterRow = false;
+    } else if (answers.length > 0) {
+      if (blankAfterRow || indent <= headerIndent
+          || t.startsWith("Notes:") || t.startsWith("Note for this answer:") || t.startsWith("Global note:")) {
+        return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
+      }
+      answers[answers.length - 1] = `${answers[answers.length - 1]} ${t}`;
+    } else {
+      return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
+    }
+  }
+  if (answers.length !== questions.length) return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
+  for (let i = 0; i < questions.length; i += 1) {
+    const want = expectedAnswerSummary(questions[i], picks[i]);
+    if (!want || answers[i] !== want) return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
+  }
+  return { ok: true };
+}
+
+// The reasons of a question body that win over a tab bar mismatch: they name the state more exactly.
+const BODY_FIRST_REASONS = new Set([
+  "screen_checked_box", "screen_wrong_question", "screen_question_answered", "screen_review_active",
+]);
+
+/**
+ * The Ask form of Claude Code 2.1.339 (see CLAUDE_ASK_FOOTERS), for the steps of
+ * verifyClaudeQuestionScreen. The footer must be the one of the step. Differences to the older form:
+ * - One multi-select question has no Review step: Tab moves the cursor to its `Submit` row, and
+ *   Enter there submits. Its `review` step is that screen: the boxes of `picks[0]` and no other
+ *   checked, the cursor on `Submit`.
+ * - A multi-select question of several shows `Next`, also the last one.
+ * - The Review step of several questions shows `<header>:  <answer>` rows, then `❯ 1. Submit answers`,
+ *   `2. Cancel` and the footer.
+ */
+function verifyClaudeAskScreen({ qs, lines, step }) {
+  const lastIdx = lines.length - 1;
+  const footer = normText(lines[lastIdx]);
+  const several = qs.length > 1;
+  const ruleIdx = findLastRule(lines, lastIdx);
+  const headIdx = ruleIdx < 0 ? -1 : nextNonBlank(lines, ruleIdx + 1, lastIdx);
+  if (headIdx < 0) return fail("screen_tab_mismatch", SCREEN_UNRECOGNIZED_LINE);
+  // The header or the tab bar runs to the first blank line.
+  let bodyIdx = headIdx + 1;
+  while (bodyIdx < lastIdx && lines[bodyIdx].trim() !== "") bodyIdx += 1;
+  if (bodyIdx - headIdx > (several ? MAX_ASK_TAB_LINES : 1)) return fail("screen_tab_mismatch", SCREEN_UNRECOGNIZED_LINE);
+  const head = normText(lines.slice(headIdx, bodyIdx).join(" "));
+  const body = lines.slice(bodyIdx, lastIdx);
+  const rows = body.filter((l) => l.trim() !== "");
+  const submitRow = rows.length >= 2 ? SUBMIT_ANSWERS_RE.exec(rows[rows.length - 2]) : null;
+  const cancelRow = rows.length >= 2 ? CANCEL_ANSWERS_RE.exec(rows[rows.length - 1]) : null;
+  const isReview = Boolean(submitRow && cancelRow);
+
+  if (step?.kind === "review") {
+    if (!several) {
+      const picked = Array.isArray(step.picks) && step.picks.length === 1 ? step.picks[0] : null;
+      if (!qs[0]?.multiSelect || footer !== CLAUDE_ASK_FOOTERS.submit || !Array.isArray(picked) || picked.length === 0) {
+        return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
+      }
+      const headCheck = verifyAskHeader(head, qs[0]);
+      if (!headCheck.ok) return headCheck;
+      return verifyQuestionBody({
+        bodyLines: body, questions: qs, questionIndex: 0, harness: "claude", mode: "submit_row",
+        selectedIndices: picked, otherLabel: CLAUDE_ASK_OTHER, commitLabel: "Submit",
+      });
+    }
+    if (footer !== CLAUDE_ASK_FOOTERS.tabsSingle || !isReview) return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
+    if (!submitRow[2] || cancelRow[2]) return fail("screen_cursor_moved", SCREEN_CURSOR_MOVED_LINE);
+    const tabCheck = verifyAskTabBar(head, qs, qs.length);
+    if (!tabCheck.ok) return tabCheck;
+    const submitIdx = body.findLastIndex((l) => SUBMIT_ANSWERS_RE.test(l));
+    return verifyAskReviewSummary(body.slice(0, submitIdx), qs, step.picks);
+  }
+
+  if (step?.kind !== "question" && step?.kind !== "toggled") {
+    return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+  }
+  const qi = step.questionIndex ?? 0;
+  if (!Number.isInteger(qi) || qi < 0 || qi >= qs.length) {
+    return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+  }
+  if (several && hasAmbiguousLaterQuestion(qs, qi)) {
+    return fail("screen_ambiguous_questions", SCREEN_UNRECOGNIZED_LINE);
+  }
+  if (isReview) return fail("screen_review_active", SCREEN_REVIEW_ACTIVE_LINE);
+  const multi = Boolean(qs[qi]?.multiSelect);
+  const wantFooter = several
+    ? (multi ? CLAUDE_ASK_FOOTERS.tabsMulti : CLAUDE_ASK_FOOTERS.tabsSingle)
+    : (multi ? CLAUDE_ASK_FOOTERS.multi : CLAUDE_ASK_FOOTERS.single);
+  // Another footer: an open custom-answer field, the Submit row, another dialog or step.
+  if (footer !== wantFooter) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+  const toggled = step.kind === "toggled";
+  // A checked box marks its own tab too (seen on 2.1.339).
+  const headCheck = several ? verifyAskTabBar(head, qs, toggled ? qi + 1 : qi) : verifyAskHeader(head, qs[0]);
+  const bodyCheck = verifyQuestionBody({
+    bodyLines: body,
+    questions: qs,
+    questionIndex: qi,
+    harness: "claude",
+    mode: toggled ? "toggled" : "question",
+    selectedIndices: toggled ? step.checked : null,
+    otherLabel: CLAUDE_ASK_OTHER,
+    commitLabel: several ? "Next" : "Submit",
+  });
+  if (!bodyCheck.ok) return BODY_FIRST_REASONS.has(bodyCheck.reason) || headCheck.ok ? bodyCheck : headCheck;
+  return headCheck;
+}
+
 /**
  * Pure fail-closed verifier for Claude Code `AskUserQuestion` screens (proven on v2.1.333 and,
- * with the `│ ` bar before each line of a question text wider than 80 cells, on v2.1.334).
+ * with the `│ ` bar before each line of a question text wider than 80 cells, on v2.1.334; on
+ * v2.1.339 in its Ask form, verifyClaudeAskScreen, chosen by its footer).
  * Supports:
  * - `step = { kind: "question", questionIndex }`: verifies active question `questionIndex`
  *   (all earlier tabs `☒`, current and later tabs `☐`, question text + options + untouched
@@ -508,6 +694,10 @@ export function verifyClaudeQuestionScreen({ question, screenText, step = { kind
   if (lines.length < 4) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
 
   const lastIdx = lines.length - 1;
+  // Claude Code 2.1.339: its footer selects the Ask form, so no part of the older form passes there.
+  if (normText(lines[lastIdx]).startsWith(CLAUDE_ASK_FOOTER_START)) {
+    return verifyClaudeAskScreen({ qs, lines, step });
+  }
   const secondLastIdx = lines.length - 2;
   const isReviewBottom = SUBMIT_ANSWERS_RE.test(lines[secondLastIdx]) && CANCEL_ANSWERS_RE.test(lines[lastIdx]);
 
@@ -779,7 +969,7 @@ export function verifyPiQuestionScreen({ question, screenText, step = { kind: "q
     questions: qs,
     questionIndex: qi,
     harness: "pi",
-    mode: isSingleMultiSubmit ? "pi_single_multi_submit" : "question",
+    mode: isSingleMultiSubmit ? "submit_row" : "question",
     selectedIndices: isSingleMultiSubmit ? step.picks?.[0] : null,
   });
   if (!bodyCheck.ok) {

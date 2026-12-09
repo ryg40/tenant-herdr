@@ -101,14 +101,16 @@ export function ended(child) {
 function stopProgram(child) {
   child.kill("SIGKILL");
   // A program that it started can hold the pipes open.
+  child.stdin?.destroy();
   child.stdout.destroy();
   child.stderr.destroy();
 }
 
-function runLocal(command, args, { cwd = null, limit, env = null, maxBytes = EXEC_OUTPUT }) {
+function runLocal(command, args, { cwd = null, limit, env = null, maxBytes = EXEC_OUTPUT, input = null }) {
   return new Promise((resolve, reject) => {
+    const hasInput = input !== null && input !== undefined;
     const child = spawn(command, args, {
-      cwd: cwd ?? homedir(), env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"],
+      cwd: cwd ?? homedir(), env: env ?? process.env, stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"],
     });
     children.set(child, ended(child));
     const stdout = collect(child.stdout, maxBytes);
@@ -120,13 +122,19 @@ function runLocal(command, args, { cwd = null, limit, env = null, maxBytes = EXE
     child.on("error", (error) => {
       children.delete(child);
       clearTimeout(timer);
-      reject(new Error(`cannot run ${command}: ${error.message}`));
+      const err = new Error(`cannot run ${command}: ${error.message}`);
+      err.notStarted = true;
+      reject(err);
     });
     child.on("close", (code) => {
       children.delete(child);
       clearTimeout(timer);
       resolve({ code: code ?? -1, stdout: stdout(), stderr: stderr(), stdoutCut: stdout.cut() });
     });
+    if (hasInput) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(input);
+    }
   });
 }
 
@@ -140,14 +148,17 @@ function parseJsonObject(text) {
   }
 }
 
-async function runRemote(machine, command, args, { cwd = null, limit }) {
-  const hcArgs = ["exec", "--json", "--on", machine, "--timeout", String(limit / 1000)];
+async function runRemote(machine, command, args, { cwd = null, limit, input = null }) {
+  const hasInput = input !== null && input !== undefined;
+  const hcArgs = ["exec"];
+  if (hasInput) hcArgs.push("-i");
+  hcArgs.push("--json", "--on", machine, "--timeout", String(limit / 1000));
   if (cwd) hcArgs.push("--cwd", cwd);
   hcArgs.push("--", command, ...args);
   const env = hcEnv();
   delete env.HC_TERMINAL_ID;
   // Let the remote timeout end the program and deliver its result before the local wrapper expires.
-  const res = await runLocal("hc", hcArgs, { limit: limit + REMOTE_GRACE_MS, env, maxBytes: REMOTE_OUTPUT });
+  const res = await runLocal("hc", hcArgs, { limit: limit + REMOTE_GRACE_MS, env, maxBytes: REMOTE_OUTPUT, input });
   const data = parseJsonObject(res.stdout.trim()) ?? parseJsonObject(res.stderr.trim());
   if (!data) throw new Error(`hc exec: ${res.stderr.trim() || `exited ${res.code}`}`);
   if (data.error) {
@@ -173,11 +184,11 @@ async function runRemote(machine, command, args, { cwd = null, limit }) {
  * { code, stdout, stderr, stdoutCut }. Rejects on a timeout and when it cannot start.
  * `env`: the environment of the program (only the bridge sets it for local runs), else that of the bridge.
  */
-export async function exec(command, args = [], { cwd = null, on = null, timeout = null, env = null } = {}) {
+export async function exec(command, args = [], { cwd = null, on = null, timeout = null, env = null, input = null } = {}) {
   const limit = execTimeout(timeout);
-  if (typeof on === "string" && on) return runRemote(on, command, args, { cwd, limit });
+  if (typeof on === "string" && on) return runRemote(on, command, args, { cwd, limit, input });
   if (on) throw new Error("The chat bridge runs on another machine only with a machine name.");
-  return runLocal(command, args, { cwd, limit, env });
+  return runLocal(command, args, { cwd, limit, env, input });
 }
 
 /** Ends each program that exec() runs now. Settles when each one has ended. */

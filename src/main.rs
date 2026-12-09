@@ -26,6 +26,8 @@ mod macos;
 mod macos_check;
 mod mods;
 mod mod_files;
+// HERDR-FORK: refuse a pasted coordinator handoff command in a task pane.
+mod paste_guard;
 mod process_cwd;
 mod programs;
 mod remote_shell;

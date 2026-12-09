@@ -46,7 +46,7 @@ export {
   verifyQuestionScreenStep,
 };
 
-// Proven in real sandbox probes (2026-11-30):
+// Proven in real sandbox probes (2026-11-30; the same key sequences on Claude Code 2.1.339, 2026-12-07):
 // - claude (Claude Code v2.1.333 AskUserQuestion):
 //   * 1 single-select question: [digit]
 //   * 1 multi-select question: [...sortedDigits, "tab", "enter"]
@@ -249,6 +249,7 @@ export function questionKeyStepsForSubmission({ harness, question, picks }) {
       const digits = normPicks[0].map((idx) => String(idx + 1));
       if (harness === "claude") {
         // Claude Code v2.1.333: single multi-select renders a Submit tab; digits toggle, Tab moves to Review, Enter submits.
+        // Claude Code v2.1.339: no Submit tab; Tab moves the cursor to the Submit row, and Enter there submits.
         for (const d of digits) steps.push({ key: d, verifyBefore: null });
         steps.push({ key: "tab", verifyBefore: null });
         steps.push({ key: "enter", verifyBefore: { kind: "review", picks: normPicks } });

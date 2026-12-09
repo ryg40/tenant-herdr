@@ -193,6 +193,26 @@ export function roleById(id) {
   return ROLE_BY_ID.get(id) ?? null;
 }
 
+// The reviewer slots, as the helper reads them (role_models_text.REVIEWER_SLOTS of tenant-pi): slot 1 is
+// `reviewer`, the main reviewer for every review; `reviewer2` to `reviewer4` are the optional slots 2 to 4.
+// With two or more filled slots, the filled slots are the members of a council. The Reviewer row is a
+// multiselect: the order of selection is the slot order, the slots stay dense, and a model fills one slot
+// at most.
+export const REVIEWER_SLOTS = ["reviewer", "reviewer2", "reviewer3", "reviewer4"];
+export const MAX_REVIEWERS = REVIEWER_SLOTS.length;
+/** Every storage and payload key of a role set, in a fixed order. */
+export const ROLE_KEYS = [...ROLES.map((r) => r.id), ...REVIEWER_SLOTS.slice(1)];
+const REVIEWER_SLOT_SET = new Set(REVIEWER_SLOTS);
+
+export function isReviewerSlot(key) {
+  return REVIEWER_SLOT_SET.has(key);
+}
+
+/** The role of a storage key: the reviewer role for each reviewer slot key. */
+export function roleForKey(key) {
+  return roleById(key) ?? (isReviewerSlot(key) ? roleById("reviewer") : null);
+}
+
 export function machineKey(machine) {
   return typeof machine === "string" && machine.length > 0 ? machine : "";
 }
@@ -325,29 +345,79 @@ export function isMachineReadyForTokens(machine, liveMachines, knownMachines = [
  * thinking levels. Saved `copilot/<id>` keys with valid syntax are kept even when
  * the machine no longer offers them so the UI can mark them unavailable and the
  * helper's dry run can report the refusal instead of dropping them silently.
+ * The reviewer slots are read in slot order, a model that an earlier slot holds is
+ * dropped, and the rest move up so the slots stay dense (`reviewer` first).
  */
 export function sanitizeRoles(raw, machineModels = null) {
   const source = raw && typeof raw === "object" && !Array.isArray(raw)
     ? (raw.roles && typeof raw.roles === "object" && !Array.isArray(raw.roles) ? raw.roles : raw)
     : {};
   const clean = {};
-  for (const role of ROLES) {
-    const entry = source[role.id];
-    if (!entry || typeof entry !== "object") continue;
-    const model = entry.model;
-    if (typeof model !== "string" || model === "Any") continue;
-    const isFixed = role.models.includes(model);
-    const isCopilot = !isFixed && isValidCopilotModel(model);
-    if (!isFixed && !isCopilot) continue;
-    const item = { model };
-    const unavailable = isCopilot && isModelUnavailable(model, machineModels);
-    const levels = unavailable ? THINKING.copilot : thinkingLevelsFor(model, machineModels);
-    if (typeof entry.thinking === "string" && entry.thinking !== "Any" && levels.includes(entry.thinking)) {
-      item.thinking = entry.thinking;
+  const reviewers = [];
+  for (const key of ROLE_KEYS) {
+    const role = roleForKey(key);
+    const item = cleanRoleEntry(role, source[key], machineModels);
+    if (!item) continue;
+    if (role.id !== "reviewer") {
+      clean[key] = item;
+    } else if (!reviewers.some((r) => r.model === item.model)) {
+      reviewers.push(item);
     }
-    clean[role.id] = item;
   }
-  return clean;
+  reviewers.forEach((item, i) => {
+    clean[REVIEWER_SLOTS[i]] = item;
+  });
+  // Keep the ROLE_KEYS order whatever order the slots were found in.
+  const ordered = {};
+  for (const key of ROLE_KEYS) if (clean[key]) ordered[key] = clean[key];
+  return ordered;
+}
+
+function cleanRoleEntry(role, entry, machineModels) {
+  if (!role || !entry || typeof entry !== "object") return null;
+  const model = entry.model;
+  if (typeof model !== "string" || model === "Any") return null;
+  const isFixed = role.models.includes(model);
+  const isCopilot = !isFixed && isValidCopilotModel(model);
+  if (!isFixed && !isCopilot) return null;
+  const item = { model };
+  const unavailable = isCopilot && isModelUnavailable(model, machineModels);
+  const levels = unavailable ? THINKING.copilot : thinkingLevelsFor(model, machineModels);
+  if (typeof entry.thinking === "string" && entry.thinking !== "Any" && levels.includes(entry.thinking)) {
+    item.thinking = entry.thinking;
+  }
+  return item;
+}
+
+/** The reviewer choices of a role set in slot order (slot 1 first), each `{ model, thinking? }`. */
+export function reviewerChoices(roles, machineModels = null) {
+  const clean = sanitizeRoles(roles, machineModels);
+  return REVIEWER_SLOTS.map((key) => clean[key]).filter(Boolean);
+}
+
+function withReviewerChoices(clean, choices, machineModels = null) {
+  const next = {};
+  for (const key of ROLE_KEYS) if (clean[key] && !isReviewerSlot(key)) next[key] = clean[key];
+  choices.slice(0, MAX_REVIEWERS).forEach((item, i) => {
+    next[REVIEWER_SLOTS[i]] = item;
+  });
+  return sanitizeRoles(next, machineModels);
+}
+
+/**
+ * Multiselect of the Reviewer row: "Any" clears every reviewer slot; a chosen model is removed
+ * (the later slots move up); a new model takes the next free slot, with no thinking level.
+ * With four slots filled, a new model changes nothing.
+ */
+export function toggleReviewer(roles, model, machineModels = null) {
+  const clean = sanitizeRoles(roles, machineModels);
+  const choices = REVIEWER_SLOTS.map((key) => clean[key]).filter(Boolean);
+  if (typeof model !== "string" || model === "Any") return withReviewerChoices(clean, [], machineModels);
+  const at = choices.findIndex((c) => c.model === model);
+  if (at !== -1) return withReviewerChoices(clean, choices.filter((_c, i) => i !== at), machineModels);
+  if (choices.length >= MAX_REVIEWERS) return clean;
+  if (!modelsForRole("reviewer", machineModels).includes(model)) return clean;
+  return withReviewerChoices(clean, [...choices, { model }], machineModels);
 }
 
 export function readSpaceRoles(sharedFn, spaceId, machineModels = null) {
@@ -364,6 +434,10 @@ export function writeSpaceRoles(setSharedFn, spaceId, roles, machineModels = nul
   setSharedFn(spaceKey(spaceId), storageValue(roles, machineModels));
 }
 
+/**
+ * Sets the model of one role. For `reviewer` it sets slot 1; "Any" empties slot 1 and the later
+ * slots move up. Slots 2 to 4 change only through `toggleReviewer`.
+ */
 export function setRoleModel(roles, roleId, model, machineModels = null) {
   const next = sanitizeRoles(roles, machineModels);
   const role = roleById(roleId);
@@ -371,7 +445,7 @@ export function setRoleModel(roles, roleId, model, machineModels = null) {
   const allowed = modelsForRole(role, machineModels);
   if (typeof model !== "string" || model === "Any" || !allowed.includes(model)) {
     delete next[roleId];
-    return next;
+    return sanitizeRoles(next, machineModels);
   }
   const prevThinking = next[roleId]?.thinking;
   const levels = thinkingLevelsFor(model, machineModels);
@@ -380,7 +454,7 @@ export function setRoleModel(roles, roleId, model, machineModels = null) {
     entry.thinking = prevThinking;
   }
   next[roleId] = entry;
-  return next;
+  return sanitizeRoles(next, machineModels);
 }
 
 export function setRoleThinking(roles, roleId, thinking, machineModels = null) {
@@ -401,6 +475,14 @@ export function formatRoleValue(entry) {
   if (!entry?.model) return "Any";
   const name = displayModelName(entry.model);
   return entry.thinking ? `${name} · ${entry.thinking}` : name;
+}
+
+/** One line for the Reviewer row: slot 1, and "+N" for the other filled slots. */
+export function formatReviewerValue(roles, machineModels = null) {
+  const choices = reviewerChoices(roles, machineModels);
+  if (!choices.length) return "Any";
+  const first = formatRoleValue(choices[0]);
+  return choices.length > 1 ? `${first} +${choices.length - 1}` : first;
 }
 
 /** Validates a coordinator token count (non-negative whole number) or returns null. */

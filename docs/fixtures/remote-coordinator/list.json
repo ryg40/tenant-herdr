@@ -7,13 +7,16 @@
       "machine": null,
       "space": "demo",
       "role": "coordinator",
+      "coordinator": null,
       "agent": "claude-code",
       "state": "idle",
       "kind": null,
       "chat": "record",
       "can_send": true,
       "title": "Demo coordinator",
-      "cwd": "/work/demo"
+      "cwd": "/work/demo",
+      "requests": [],
+      "requests_state": "current"
     },
     {
       "address": "otherhost/t2a",
@@ -21,13 +24,18 @@
       "machine": "otherhost",
       "space": "remote-demo",
       "role": "coordinator",
+      "coordinator": null,
       "agent": "claude-code",
       "state": "blocked",
       "kind": "question",
       "chat": "record",
       "can_send": true,
       "title": "Remote demo coordinator",
-      "cwd": "/work/remote-demo"
+      "cwd": "/work/remote-demo",
+      "requests": [
+        {"v":1,"type":"request.open","id":"req_q_0123456789abcdef0123456789abcdef","session":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01","kind":"question","status":"pending","method":"keys","ui_visible":true,"summary":"Which check should run?","questions":[{"question":"Which check should run?","header":"Check","multi_select":false,"options":[{"label":"Unit","description":"Run unit checks."},{"label":"Lint","description":"Run lint checks."}]}],"respond":{"decisions":["accept"],"free_text":false},"expires_at":null}
+      ],
+      "requests_state": "current"
     }
   ]
 }

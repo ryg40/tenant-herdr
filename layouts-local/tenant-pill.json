@@ -72,19 +72,6 @@
                       "lone": true
                     }
                   }
-                },
-                {
-                  "id": "owner-rail",
-                  "type": "block",
-                  "content": {
-                    "mod": "owner-rail",
-                    "props": {
-                      "address": "ws://127.0.0.1:18766/a2ui",
-                      "block": "owner-rail",
-                      "place": "right"
-                    }
-                  },
-                  "size": { "px": 0 }
                 }
               ]
             },
@@ -127,20 +114,7 @@
                   "children": [
                     { "id": "tree", "type": "block", "content": { "mod": "rail-files" }, "size": { "weight": 2 }, "min": 42, "title": "Files" },
                     { "id": "artifacts", "type": "block", "content": { "mod": "artifacts" }, "size": { "px": 322 }, "min": 42, "title": "Artifactr" },
-                    { "id": "walkr", "type": "block", "content": { "mod": "walkr" }, "size": { "px": 116 }, "min": 42, "title": "Walkr" },
-                    {
-                      "id": "owner-rail-right",
-                      "type": "block",
-                      "content": {
-                        "mod": "owner-rail",
-                        "props": {
-                          "role": "display",
-                          "block": "owner-rail-right",
-                          "host": "owner-rail"
-                        }
-                      },
-                      "size": { "px": 0 }
-                    }
+                    { "id": "walkr", "type": "block", "content": { "mod": "walkr" }, "size": { "px": 116 }, "min": 42, "title": "Walkr" }
                   ]
                 },
                 {

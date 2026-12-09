@@ -20,6 +20,7 @@ import {
 } from "../_lib/transcript.js";
 import {
   details as quotaRowDetails,
+  fillOf as quotaWindowFill,
   formatRelative as formatQuotaRelative,
   formatWhen as formatQuotaWhen,
 } from "../_lib/quota-sources.js";
@@ -2315,7 +2316,7 @@ function renderOpsQuotaChip(mono, m, p, w) {
   const cells = Math.max(10, chars.length + 2);
   const fillCells = w.level === "unavailable"
     ? cells
-    : Math.round((Math.min(100, Math.max(0, w.remaining ?? 0)) / 100) * cells);
+    : Math.round(quotaWindowFill(w) * cells);
   const padRight = Math.max(1, cells - 1 - chars.length);
   const padded = `\u00a0${text}${"\u00a0".repeat(padRight)}`;
   const leftChars = [...padded].slice(0, fillCells).join("");
@@ -2546,16 +2547,19 @@ function renderPickedContextSection(c, mono, { used, window, estimates, usage, w
 function renderPickedQuotaMeter(c, mono, w, meterW) {
   const isLow = w.level === "low" || w.level === "exhausted";
   const isUnavailable = w.level === "unavailable";
-  const pct = isUnavailable ? 100 : Math.min(100, Math.max(0, Number(w.remaining ?? 0)));
+  const isMoney = w.dollars !== undefined;
   const innerW = Math.max(0, meterW - 2);
-  const fillW = isUnavailable ? innerW : Math.round((pct / 100) * innerW);
+  const fillW = isUnavailable ? innerW : Math.round(quotaWindowFill(w) * innerW);
   const borderColor = isLow ? c.destructive : c.borderStrong;
   const trackBg = isUnavailable ? c.stage : c.surface;
   const fillBg = isUnavailable ? c.stage : (isLow ? c.meterLow : c.meter);
   const fg = isUnavailable ? c.faint : (isLow ? c.destructive : c.strong);
+  const pct = Math.min(100, Math.max(0, Number(w.remaining ?? 0)));
   const text = isUnavailable
     ? `${w.label} n/a`
-    : (meterW >= 136 ? `${w.label} ${Math.round(pct)}% left` : `${w.label} ${Math.round(pct)}%`);
+    : isMoney
+      ? String(w.text ?? "")
+      : (meterW >= 136 ? `${w.label} ${Math.round(pct)}% left` : `${w.label} ${Math.round(pct)}%`);
 
   return div().relative().w(meterW).flex_none().h(22).rounded(6).overflow_hidden()
     .border_1().border_color(borderColor).bg(trackBg)

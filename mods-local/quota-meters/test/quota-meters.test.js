@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ANTIGRAVITY_LIFETIME_MS, CODEX_FLOOR_MS, FILE_KEYS, FLOOR_MS, READER, REFRESH_MS,
-  buildRows, chipOf, claudeRows, codexRows, copilotRows, antigravityRows, details,
+  buildRows, chipOf, claudeRows, codexRows, copilotRows, antigravityRows, details, fillOf,
   formatDay, formatRelative, formatWhen, layoutColumns, parseJson, periodState, readerFiles, rowLines, rowMeta, snapshotLifetime,
   sourceNotes, textWidth, withAlpha, zonedTime,
 } from "../sources.js";
@@ -67,6 +67,7 @@ const PERMITTED = [
   ["codex", ".cache/claude-pi-footer/codex-usage.json"],
   ["copilot", ".cache/claude-pi-footer/copilot-usage.json"],
   ["antigravity", ".cache/claude-pi-footer/antigravity-usage.json"],
+  ["openrouter", ".cache/claude-pi-footer/openrouter-usage.json"],
 ];
 
 /** Every source at once: three Codex accounts out of order, two Claude slots, Copilot and Antigravity. */
@@ -302,14 +303,43 @@ test("Codex: a signed-out account takes no row; an error and the saved period en
   assert.equal(future.period, undefined);
 });
 
-test("Copilot: absent gives no row, an error gives an error row, counts go to the details", () => {
+test("Copilot: absent gives no row, ok with no window gives unlimited, an error gives an error row, counts go to the details", () => {
   assert.equal(copilotRows(copilotFile("absent", []), NOW).length, 0);
-  assert.equal(copilotRows(copilotFile("ok", []), NOW).length, 0);
+  const [unlimited] = buildRows({ copilot: copilotFile("ok", []) }, NOW);
+  assert.deepEqual([unlimited.windows[0].level, unlimited.windows[0].remaining], ["normal", 100]);
   const [error] = copilotRows(copilotFile("error", [{ label: "premium", remainingPercent: 50 }]), NOW);
   assert.deepEqual([error.state, error.windows.length], ["error", 0]);
   const [row] = buildRows({ copilot: copilotFile("ok", [{ label: "premium", remainingPercent: 40, remaining: 120, entitlement: 300, resetsAt: iso(NOW + 6 * DAY) }]) }, NOW);
   const d = details(row, NOW, "UTC");
   assert.deepEqual([d.lines[0].value, d.lines[0].count], ["40% left", "120 of 300"]);
+});
+
+test("OpenRouter: the reader drops the key field", (t) => {
+  const key = "0123456789abcdef";
+  const reading = { attemptAt: NOW - MIN, at: NOW - MIN, key, limit: 50, spent: 10, interval: "monthly", resetsAt: NOW + 5 * DAY, balance: 25 };
+  const stdout = runReader(madeUpHome(t, { ".cache/claude-pi-footer/openrouter-usage.json": JSON.stringify(reading) }));
+  const out = JSON.parse(stdout);
+  assert.equal(Object.hasOwn(out.files.openrouter, "key"), false);
+  assert.equal(stdout.includes(key), false);
+});
+
+test("OpenRouter: the chip fills with the money left on the $25 scale: full at $25 or more, empty at $0", () => {
+  for (const [name, reading, wantFill, wantLevel] of [
+    ["balance over $25", { limit: 200, spent: 1.92, balance: 31.2, interval: "monthly" }, 1, "normal"],
+    ["balance $0", { limit: 200, spent: 5, balance: 0, interval: "monthly" }, 0, "exhausted"],
+  ]) {
+    const [row] = buildRows({ openrouter: { at: NOW - MIN, ...reading } }, NOW);
+    assert.ok(row, name);
+    assert.deepEqual([row.windows[0].fill, fillOf(row.windows[0]), row.windows[0].level], [wantFill, wantFill, wantLevel], name);
+  }
+  const [limitRow] = buildRows({ openrouter: { at: NOW - MIN, limit: 20, spent: 7.5, interval: "weekly" } }, NOW);
+  assert.equal(limitRow?.windows[0].fill, 0.5, "no balance: the limit left");
+  for (const [name, w, want] of [
+    ["money window", { dollars: 12.4, fill: 12.4 / 25 }, 12.4 / 25],
+    ["percent window", { remaining: 72 }, 0.72],
+  ]) {
+    assert.equal(fillOf(w), want, name);
+  }
 });
 
 test("the reader reads made-up files named codex-usage.json, copilot-usage.json and antigravity-usage.json", (t) => {

@@ -6,7 +6,7 @@ import { h_flex, v_flex, HoverCard } from "gpui-base";
 import { appHome, checking, exec, settings, theme } from "herdr";
 import { HAIRLINE_SHAPES, isHairline } from "../_lib/look.js";
 import { providerColor } from "../_lib/provider-color.js";
-import { READER, REFRESH_MS, buildRows, details, layoutColumns, readerFiles, rowLines, sourceNotes, withAlpha } from "./sources.js";
+import { READER, REFRESH_MS, buildRows, details, fillOf, layoutColumns, readerFiles, rowLines, sourceNotes, withAlpha } from "./sources.js";
 
 /** The chip states as theme tokens. The mod writes no color of its own. */
 const INK = { normal: "working", low: "blocked", exhausted: "ansi1", unavailable: "dim" };
@@ -136,11 +136,11 @@ export default class QuotaMeters extends View {
     return div().w(width).flex_none().overflow_hidden().whitespace_nowrap().text_size(S.text).text_color(color).child(item.text);
   }
 
-  // The fill has the width of the remaining percent; an unavailable chip is dim and full.
+  // The fill has the width of `fillOf(w)` (remaining percent, or the money left on its scale for a money chip); an unavailable chip is dim and full.
   chip(t, S, hair, w, width) {
     const ink = t[INK[w.level]] ?? t.dim;
     const inner = width - 2 * S.edge;
-    const fill = w.level === "unavailable" ? inner : Math.round((inner * Math.max(0, Math.min(100, w.remaining))) / 100);
+    const fill = w.level === "unavailable" ? inner : Math.round(inner * fillOf(w));
     const textColor = w.level === "normal" ? t.foreground : w.level === "unavailable" ? t.dim : ink;
     const shell = div().relative().flex_none().w(width).h(S.chipH).overflow_hidden();
     const framed = hair
@@ -169,7 +169,8 @@ export default class QuotaMeters extends View {
           .child(div().flex_1())
           .when(Boolean(l.relative), (el) => el.child(div().text_size(10.5).text_color(t.dim).child(l.relative))))
         .child(div().pl(54).text_size(10.5).text_color(t.dim).child(l.reset))))))
-      .when(Boolean(d.period) || Boolean(d.plan), (el) => el.child(v_flex().px(10).pb(7).gap(2)
+      .when(Boolean(d.period) || Boolean(d.plan) || Boolean(d.budget), (el) => el.child(v_flex().px(10).pb(7).gap(2)
+        .when(Boolean(d.budget), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(d.budget)))
         .when(Boolean(d.period), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(d.period)))
         .when(Boolean(d.plan), (el) => el.child(div().text_size(10.5).text_color(t.dim).child(d.plan)))))
       .when(d.sources.length > 0, (el) => el.child(div().px(10).py(6).border_t(1).border_color(t.border).text_size(10).text_color(t.dim)

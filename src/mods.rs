@@ -736,6 +736,16 @@ pub fn terminal_address(word: &str, source: &str) -> Option<String> {
     })
 }
 
+// HERDR-FORK: read one label of a live terminal from the published snapshot.
+pub fn terminal_label(address: &str, key: &str) -> Option<String> {
+    SNAPSHOT.with(|s| {
+        let s = s.borrow();
+        let live = s.terminals.as_array()?;
+        let terminal = live.iter().find(|t| t["address"].as_str() == Some(address))?;
+        terminal.get("labels")?.get(key)?.as_str().map(str::to_owned)
+    })
+}
+
 pub fn publish_floats(v: Value) -> bool {
     publish("floats", |s| (std::mem::replace(&mut s.floats, v.clone()), v))
 }

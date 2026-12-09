@@ -74,19 +74,6 @@
                       "lone": true
                     }
                   }
-                },
-                {
-                  "id": "owner-rail",
-                  "type": "block",
-                  "content": {
-                    "mod": "owner-rail",
-                    "props": {
-                      "address": "ws://127.0.0.1:18766/a2ui",
-                      "block": "owner-rail",
-                      "place": "right"
-                    }
-                  },
-                  "size": { "px": 0 }
                 }
               ]
             },
@@ -132,20 +119,7 @@
                     { "id": "artifacts", "type": "block", "content": { "mod": "artifacts" }, "size": { "px": 244 }, "min": 42, "title": "Artifactr" },
                     { "id": "walkr", "type": "block", "content": { "mod": "walkr" }, "size": { "px": 112 }, "min": 42, "title": "Walkr" },
                     { "id": "todo-panel", "type": "block", "hidden": true, "content": { "mod": "todo-panel" }, "size": { "weight": 1 }, "min": 42, "title": "To-do" },
-                    { "id": "timeline-panel", "type": "block", "hidden": true, "content": { "mod": "timeline-panel" }, "size": { "weight": 1 }, "min": 42, "title": "Timeline" },
-                    {
-                      "id": "owner-rail-right",
-                      "type": "block",
-                      "content": {
-                        "mod": "owner-rail",
-                        "props": {
-                          "role": "display",
-                          "block": "owner-rail-right",
-                          "host": "owner-rail"
-                        }
-                      },
-                      "size": { "px": 0 }
-                    }
+                    { "id": "timeline-panel", "type": "block", "hidden": true, "content": { "mod": "timeline-panel" }, "size": { "weight": 1 }, "min": 42, "title": "Timeline" }
                   ]
                 },
                 {

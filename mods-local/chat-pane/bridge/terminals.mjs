@@ -1,9 +1,9 @@
 // The terminal map: from a terminal of `hc` to the shape of the app and to its chat.
 import { APP_OF, foregroundAgentKind, isLiveTerminal } from "../../_lib/chat-target.js";
-import { appTerminal, chatTarget, foregroundIdentity, splitAddress } from "../target.js";
+import { appTerminal, chatTarget, foregroundIdentity, splitAddress, terminalInstanceKey } from "../target.js";
 import { hcEvents } from "./hc.mjs";
 
-export { appTerminal, chatTarget, foregroundIdentity };
+export { appTerminal, chatTarget, foregroundIdentity, terminalInstanceKey };
 
 /**
  * What runs in a terminal (in the app's shape), apart from the session that the stream reads:
@@ -47,9 +47,50 @@ export function roleOf(terminal) {
   return typeof role === "string" && role.trim() ? role.trim() : null;
 }
 
+// The roles of a task pane, and the bound of the label `skill.coordinator`: the bare address of a
+// terminal on the same core (docs/chat-stream.md, the field `coordinator` of the mode `list`).
+const TASK_ROLES = new Set(["researcher", "scout", "worker", "reviewer"]);
+const COORDINATOR_LABEL = /^t[1-9][0-9a-z]{0,13}$/;
+
+/**
+ * The field `coordinator` of each terminal of one snapshot, in its order: the address of the live
+ * coordinator on the same machine that the label `skill.coordinator` names, else for a task pane with
+ * no such label its `parent`; else null. Labels and `parent` are not trusted: a bad label gives null
+ * and does not fall back to `parent`, and only a row with `role` `coordinator` is a target.
+ */
+export function coordinatorLinks(terminals) {
+  const coordinators = new Set(terminals.filter((t) => roleOf(t) === "coordinator").map((t) => t.address));
+  return terminals.map((terminal) => {
+    const role = roleOf(terminal);
+    if (role === "coordinator") return null;
+    const { machine } = splitAddress(terminal.address);
+    const labels = terminal?.labels && typeof terminal.labels === "object" ? terminal.labels : {};
+    let target;
+    if (Object.hasOwn(labels, "skill.coordinator")) {
+      const value = labels["skill.coordinator"];
+      if (typeof value !== "string" || !COORDINATOR_LABEL.test(value)) return null;
+      // The core gives a label of another machine as it is: the machine of the row itself is added.
+      target = machine ? `${machine}/${value}` : value;
+    } else if (TASK_ROLES.has(role) && typeof terminal.parent === "string") {
+      target = terminal.parent;
+    } else {
+      return null;
+    }
+    // The row itself is no target: a coordinator row has null above.
+    if (!coordinators.has(target)) return null;
+    return splitAddress(target).machine === machine ? target : null;
+  });
+}
+
 /** True when a terminal on another machine is eligible to send: Claude Code with `skill.role` "coordinator". */
 export function remoteCanSend(terminal, target = chatTarget(terminal)) {
   return target?.agent === "claude" && roleOf(terminal) === "coordinator";
+}
+
+/** True for Pi with `skill.role` "coordinator": on another machine the bridge reads it (a read-only stream), and it
+ *  takes only `request.respond` on a Pi question `hook` request (contract B3, owner approval of 2026-12-07). */
+export function remotePiCoordinator(terminal, target = chatTarget(terminal)) {
+  return target?.agent === "pi" && roleOf(terminal) === "coordinator";
 }
 
 /** One terminal of the list document, from a terminal in the app's shape. The mode `list` fills in
@@ -65,6 +106,8 @@ export function listEntry(terminal) {
     machine,
     space: null,
     role,
+    // The mode `list` fills it in from the whole snapshot (coordinatorLinks).
+    coordinator: null,
     agent: agentName(terminal, target),
     state: terminal.status,
     kind: terminal.status === "blocked" ? terminal.report?.kind ?? null : null,
@@ -73,6 +116,8 @@ export function listEntry(terminal) {
     can_send: chat === "record" && (machine === null || remoteCanSend(terminal, target)),
     title: terminal.title || null,
     cwd: terminal.cwd || null,
+    requests: [],
+    requests_state: "current",
   };
 }
 

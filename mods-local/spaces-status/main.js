@@ -28,6 +28,10 @@ import {
   hasAnyRoleSet,
   copilotModelsOf,
   isModelUnavailable,
+  REVIEWER_SLOTS,
+  MAX_REVIEWERS,
+  toggleReviewer,
+  formatReviewerValue,
   sharedRoleSetRunner,
   helperCommandFromLayout,
   isSpaceReachable,
@@ -76,6 +80,10 @@ const ROLE_SET_PANEL_API = {
   hasAnyRoleSet,
   copilotModelsOf,
   isModelUnavailable,
+  REVIEWER_SLOTS,
+  MAX_REVIEWERS,
+  toggleReviewer,
+  formatReviewerValue,
 };
 
 // Derived from an asset path prefix, which `mod.clone` rewrites: a clone reads props.helper of its own block.

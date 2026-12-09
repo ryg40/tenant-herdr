@@ -56,6 +56,13 @@ function normalizeQuestionOption(raw) {
   return { label, description, preview };
 }
 
+// The raw `questions` input of each parsed Pi question call, off the item (its JSON stays as is): the
+// chat-pane bridge checks the raw text, which parseQuestionCall trims and drops, with the bounds of a Pi record.
+const PI_RAW_QUESTIONS = new WeakMap();
+
+/** The raw `questions` input of the Pi question call parsed as `question` (`item.question`), or undefined. */
+export const piRawQuestions = (question) => PI_RAW_QUESTIONS.get(question);
+
 function parseQuestionCall(tool, input) {
   const harness = questionToolHarness(tool);
   if (!harness || !input || typeof input !== "object" || Array.isArray(input)) return null;
@@ -77,7 +84,7 @@ function parseQuestionCall(tool, input) {
     questions.push({ question: text, header, multiSelect, options });
   }
   if (questions.length === 0) return null;
-  return {
+  const question = {
     tool,
     harness,
     questions,
@@ -86,6 +93,8 @@ function parseQuestionCall(tool, input) {
     globalNote: null,
     cancelReason: null,
   };
+  if (harness === "pi") PI_RAW_QUESTIONS.set(question, input.questions);
+  return question;
 }
 
 function parseMultiAnswerValue(options, rawValue) {

@@ -1,5 +1,6 @@
 // Pure state machine and view controller for the owner-task rail: parses props, keeps all live
-// surfaces of one A2UI WebSocket stream, filters which surfaces show in the active space, tells
+// surfaces of one A2UI WebSocket stream (or of the sockets of `props.sources`, through the one
+// link of sources.js), filters which surfaces show in the active space, tells
 // the cards of closed coordinators (terminalState) and keeps the owner's dismissals of them, owns
 // block-scoped link lifecycle across hot reloads (waiting for confirmed close before dialing),
 // tracks per-surface pending sends with owner-initiated Reconnect, guards view dispatch against
@@ -349,12 +350,52 @@ export function normalizeMachine(value) {
   return typeof value === "string" && MACHINE_NAME.test(value) ? value : null;
 }
 
+/** The most sources (`props.sources`) of one rail. */
+export const MAX_SOURCES = 4;
+/**
+ * The `machine` of a rail with two or more sources: the rail ID of each surface names the machine
+ * of its source (`sourcedId`), and the space rule and the closed rule read it there.
+ */
+export const BY_SOURCE = Object.freeze({ bySource: true });
+// The tag of this computer in a rail ID. A machine name starts with a letter or a digit, so no
+// machine has this tag.
+const HERE_TAG = "_";
+
+/** The tag of a source in the rail IDs of its surfaces: its machine name, or `_` for this computer. */
+export function sourceTag(machine) {
+  return normalizeMachine(machine) ?? HERE_TAG;
+}
+
+/** The rail ID of the surface `surfaceId` of the source `tag`: `<tag>:<surfaceId>`. */
+export function toSourcedId(tag, surfaceId) {
+  return `${tag}:${surfaceId}`;
+}
+
+/**
+ * Splits a rail ID of a rail with sources into `{ tag, machine, id }`: `machine` is null for this
+ * computer, and `id` is the surface ID as its producer sent it. Null when the ID has no source tag.
+ */
+export function sourcedId(railId) {
+  if (typeof railId !== "string") return null;
+  const colon = railId.indexOf(":");
+  if (colon <= 0 || colon === railId.length - 1) return null;
+  const tag = railId.slice(0, colon);
+  const id = railId.slice(colon + 1);
+  if (tag === HERE_TAG) return { tag, machine: null, id };
+  return MACHINE_NAME.test(tag) ? { tag, machine: tag, id } : null;
+}
+
 /**
  * Extracts the app-qualified terminal address from a surface ID (`<prefix>:<terminal>`), or null
  * when the ID has no colon part or its terminal part is not a valid bare core terminal ID.
- * With `machine`, returns `<machine>/<terminal>`; without it, returns `<terminal>`.
+ * With `machine`, returns `<machine>/<terminal>`; without it, returns `<terminal>`. With
+ * `BY_SOURCE`, the machine and the surface ID come from the rail ID (`sourcedId`).
  */
 export function surfaceTerminal(surfaceId, machine = null) {
+  if (machine === BY_SOURCE) {
+    const from = sourcedId(surfaceId);
+    return from ? surfaceTerminal(from.id, from.machine) : null;
+  }
   if (typeof surfaceId !== "string") return null;
   const colon = surfaceId.indexOf(":");
   if (colon <= 0) return null;
@@ -460,8 +501,13 @@ function closedRuleMachine(value) {
  *   lengths the text order is not the counter order (`t10` sorts before `t9`), so a witness of
  *   another length proves nothing.
  * - null in every other case.
+ * With `BY_SOURCE`, the machine and the surface ID come from the rail ID (`sourcedId`).
  */
 export function terminalState(surfaceId, context = null, machine = null) {
+  if (machine === BY_SOURCE) {
+    const from = sourcedId(surfaceId);
+    return from ? terminalState(from.id, context, from.machine) : null;
+  }
   if (typeof surfaceId !== "string" || !surfaceId.startsWith(OWNER_TASKS_PREFIX)) return null;
   const id = surfaceId.slice(OWNER_TASKS_PREFIX.length);
   const host = closedRuleMachine(machine);
@@ -492,6 +538,8 @@ export function shownKey(surfaces) {
  * guessed from the layout), optional `props.machine` (`machine` is the valid name or null for this
  * computer, `machineProp` the raw value for the closed rule), optional `props.place` (`"right"`
  * for the right-rail overlay form, else `"bottom"`), and optional `props.rail` (default `"right"`).
+ * `props.sources` (see `sourcesOf`) replaces `address` and `machine`: one source starts as those
+ * two would, and two or more start with `sources` and the machine `BY_SOURCE`.
  */
 export function startOf(isChecking, readProps) {
   if (isChecking) {
@@ -524,14 +572,70 @@ export function startOf(isChecking, readProps) {
       rail,
     };
   }
+  const place = obj && given.place === "right" ? "right" : "bottom";
+  if (obj && Object.hasOwn(given, "sources")) {
+    const found = sourcesOf(given);
+    if (!found.ok) {
+      return { kind: "refused", error: found.error, block, host: null, rightBlock, machine: null, machineProp: null, place, rail };
+    }
+    if (found.sources.length === 1) {
+      const [one] = found.sources;
+      return { kind: "connect", url: one.url, block, host: null, rightBlock, machine: one.machine, machineProp: one.machine, place, rail };
+    }
+    return {
+      kind: "connect",
+      url: found.sources[0].url,
+      sources: found.sources,
+      block,
+      host: null,
+      rightBlock,
+      machine: BY_SOURCE,
+      machineProp: BY_SOURCE,
+      place,
+      rail,
+    };
+  }
   const machine = obj ? normalizeMachine(given.machine) : null;
   const machineProp = obj ? given.machine : null;
-  const place = obj && given.place === "right" ? "right" : "bottom";
   const present = obj && Object.hasOwn(given, "address");
   const address = checkAddress(present ? given.address : DEFAULT_ADDRESS);
   return address.ok
     ? { kind: "connect", url: address.url, block, host: null, rightBlock, machine, machineProp, place, rail }
     : { kind: "refused", error: address.error, block, host: null, rightBlock, machine, machineProp, place, rail };
+}
+
+/**
+ * Reads `props.sources`: a list of 1 to MAX_SOURCES producers, each `{ address, machine? }`.
+ * Each address passes the loopback guard of transport.js (it has no default here). A machine that
+ * is absent, null or empty is this computer; any other value must be a valid machine name. Two
+ * sources never share an address or a machine (this computer counts as one machine), so the rail
+ * ID of each surface names one source. `address` or `machine` beside `sources` is refused.
+ * Returns `{ ok: true, sources: [{ url, machine }] }` or `{ ok: false, error }`.
+ */
+export function sourcesOf(given) {
+  const refused = (why) => ({ ok: false, error: clipLine(`The sources are refused: ${why}`) });
+  if (Object.hasOwn(given, "address") || Object.hasOwn(given, "machine")) {
+    return refused("give either sources, or address and machine, not both.");
+  }
+  const list = given.sources;
+  if (!Array.isArray(list) || list.length === 0 || list.length > MAX_SOURCES) {
+    return refused(`give a list of 1 to ${MAX_SOURCES} sources.`);
+  }
+  const sources = [];
+  for (const [index, entry] of list.entries()) {
+    const n = index + 1;
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return refused(`source ${n} is not an object.`);
+    const address = checkAddress(entry.address);
+    if (!address.ok) return refused(`source ${n}: ${address.error}`);
+    const raw = entry.machine;
+    const here = raw === undefined || raw === null || raw === "";
+    const machine = here ? null : normalizeMachine(raw);
+    if (!here && machine === null) return refused(`source ${n} names no valid machine.`);
+    if (sources.some((s) => s.url === address.url)) return refused(`source ${n} has the address of an earlier source.`);
+    if (sources.some((s) => s.machine === machine)) return refused(`source ${n} names the machine of an earlier source.`);
+    sources.push({ url: address.url, machine });
+  }
+  return { ok: true, sources };
 }
 
 const closeReason = (error, fallback = UNCONFIRMED_CLOSE_FALLBACK) => {
@@ -551,6 +655,7 @@ export class Rail {
     displayBlock = null,
     machine = null,
     machineProp = machine,
+    sources = 1,
     place = "bottom",
     minOpenPx = MIN_OPEN_PX,
     maxOpenPx = MAX_OPEN_PX,
@@ -569,7 +674,7 @@ export class Rail {
   } = {}) {
     this.block = block;
     this.displayBlock = typeof displayBlock === "string" && displayBlock !== "" ? displayBlock : null;
-    this.machine = normalizeMachine(machine);
+    this.machine = machine === BY_SOURCE ? BY_SOURCE : normalizeMachine(machine);
     // The raw props.machine for the closed rule: an invalid name gives "not known" there (terminalState),
     // while the space rule (visibleSurfaces) reads it as this computer.
     this.machineProp = machineProp;
@@ -588,7 +693,10 @@ export class Rail {
     this.onEditorEvent = typeof onEditorEvent === "function" ? onEditorEvent : null;
     this.run = run;
     this.readContext = typeof readContext === "function" ? readContext : () => null;
-    this.surfaces = new Surfaces(STREAM_LIMITS, { keepUnsent: true });
+    // Each source of the link keeps the surface limit of one connection.
+    const count = Number.isInteger(sources) && sources > 1 ? Math.min(sources, MAX_SOURCES) : 1;
+    const limits = count > 1 ? { ...STREAM_LIMITS, surfaces: STREAM_LIMITS.surfaces * count } : STREAM_LIMITS;
+    this.surfaces = new Surfaces(limits, { keepUnsent: true });
     this.controls = new Controls(this.surfaces, makeEditor);
 
     this.link = null;
@@ -1044,6 +1152,13 @@ export class Rail {
               this.onFrame(data);
               armPending();
               try { notify(); } catch { /* ignore */ }
+            },
+            // Only a link with sources (sources.js) calls it: one source lost its socket, another is open.
+            onDrop: (test) => {
+              if (reconnecting || !this.isActiveLink(link)) return;
+              if (this.dropSurfaces(test)) {
+                try { notify(); } catch { /* ignore */ }
+              }
             },
           });
           this.linkRun = { link, ended: runPromise.then(() => {}, () => {}) };
@@ -1633,6 +1748,31 @@ export class Rail {
     this.syncControls();
     this.open = true;
     this.syncSize();
+  }
+
+  /**
+   * One source of a link with sources (sources.js) lost its socket while another source is still
+   * open: drops each surface whose rail ID passes `test`, with its pending send, notes and drafts,
+   * as onState drops all surfaces when the only socket closes. The owner's dismissals stay, as they
+   * stay across a reconnect. Returns true when a surface was dropped.
+   */
+  dropSurfaces(test) {
+    if (typeof test !== "function") return false;
+    let dropped = false;
+    for (const surface of this.surfaces.list()) {
+      let match = false;
+      try { match = test(surface.id) === true; } catch { match = false; }
+      if (!match) continue;
+      // Surfaces has no delete outside a frame; a frame would end the dismissal (onFrame).
+      this.surfaces.map.delete(surface.id);
+      this.surfaceFrameSeq.set(surface.id, (this.surfaceFrameSeq.get(surface.id) ?? 0) + 1);
+      dropped = true;
+    }
+    if (!dropped) return false;
+    this.pruneLifetimes();
+    this.syncControls();
+    this.syncSize();
+    return true;
   }
 
   /** Incoming frame from transport.js `onFrame`. */

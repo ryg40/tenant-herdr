@@ -8,8 +8,10 @@ import {
   deliverQuestionAnswers,
   deliverQuestionKey,
   probeKeysConditionsSupport,
+  questionScreensBeforeKeys,
   sendQuestionKeySequence,
   sendQuestionKeys,
+  verifyQuestionScreenRead,
   verifyQuestionScreenStep,
 } from "../question-keys.js";
 import { nodes } from "../a2ui/tree.js";
@@ -1908,4 +1910,188 @@ test("Claude Code question text of 5 lines in a 70-column terminal passes at the
     verifyQuestionScreenStep({ harness: "claude", question: { questions }, screenText: screen(thirteen), step }).reason,
     "screen_unrecognized",
   );
+});
+
+// The dialog part of a real Claude Code 2.1.339 screen (`hc read --json --lines 0`, a 70-column
+// terminal as behind the chat view) of the question that the card refused on 2026-12-07. Two host
+// names are replaced by words of the same length, so each line wraps as captured.
+const ASK_QUESTION = {
+  state: "pending",
+  harness: "claude",
+  questions: [
+    {
+      question: "Your screenshot shows the owner-task card panel for this coordinator (tenant-herdr/coordinator, Laptop producer on port 18767). What should I turn off?",
+      header: "Turn off",
+      multiSelect: false,
+      options: [
+        { label: "Laptop cards (Recommended)", description: "Set \"enabled\": false in ~/.config/owner-popup/settings.json. Laptop Claude sessions make no new cards from the next turn end. remote01 cards (18766) still show. One key; I keep a .bak copy; you can turn it on again." },
+        { label: "Only this card", description: "Keep the cards on. I drop the live-rail check (action A) from my reports and close this surface, so the card goes away. Other cards still come." },
+        { label: "The whole rail panel", description: "Remove the rail from the tenant-hairline layout, so no card shows from Laptop or remote01. This changes a layout file and needs a window close and reopen." },
+      ],
+    },
+  ],
+};
+const ASK_SCREEN = [
+  "──────────────────────────────────────────────────────────────────────",
+  "  Ask · Turn off",
+  "",
+  "  │ Your screenshot shows the owner-task card panel for this",
+  "  │ coordinator (tenant-herdr/coordinator, Laptop producer on port",
+  "  │ 18767). What should I turn off?",
+  "  ❯ 1. Laptop cards (Recommended)",
+  "       Set \"enabled\": false in ~/.config/owner-popup/settings.json.",
+  "       Laptop Claude sessions make no new cards from the next turn",
+  "       end. remote01 cards (18766) still show. One key; I keep a",
+  "       .bak copy; you can turn it on again.",
+  "    2. Only this card",
+  "       Keep the cards on. I drop the live-rail check (action A) from",
+  "       my reports and close this surface, so the card goes away.",
+  "       Other cards still come.",
+  "    3. The whole rail panel",
+  "       Remove the rail from the tenant-hairline layout, so no card",
+  "       shows from Laptop or remote01. This changes a layout file and",
+  "       needs a window close and reopen.",
+  "    4. Type something else",
+  "",
+  "  ↑/↓ to navigate · Enter to select · Esc to cancel",
+].join("\n");
+
+test("Claude Code 2.1.339 start screen of one single-select question passes the check before the first key", () => {
+  const form = { harness: "claude", question: ASK_QUESTION, picks: [0] };
+  const [step] = questionScreensBeforeKeys(form);
+  assert.equal(verifyQuestionScreenRead({ ...form, screenRead: hcReadJson(ASK_SCREEN), step }).ok, true);
+});
+
+test("Claude Code 2.1.339 single-select question with its custom-answer field open, or a draft in it, is refused", () => {
+  const form = { harness: "claude", question: ASK_QUESTION, picks: [0] };
+  const [step] = questionScreensBeforeKeys(form);
+  // As captured: the cursor on the field with a draft (another footer), then the draft left behind.
+  const open = ASK_SCREEN
+    .replace("  ❯ 1. Laptop cards (Recommended)", "    1. Laptop cards (Recommended)")
+    .replace("    4. Type something else", "  ❯ 4. abc")
+    .replace("  ↑/↓ to navigate · Enter to select · Esc to cancel", "  Enter to submit · ctrl+g to edit in nano · Esc to cancel");
+  const draft = ASK_SCREEN.replace("    4. Type something else", "    4. abc");
+  for (const screen of [open, draft]) {
+    assert.notEqual(screen, ASK_SCREEN);
+    assert.equal(verifyQuestionScreenRead({ ...form, screenRead: hcReadJson(screen), step }).ok, false);
+  }
+});
+
+// The dialog parts of real Claude Code 2.1.339 screens (`hc read --json --lines 0`, 70 columns) of a
+// call of 3 questions with a multi-select question in the middle, at the steps of the bridge's key
+// plan for the picks Blue, Small + Large, Round; and of one multi-select question after Tab.
+const ASK3_QUESTION = { state: "pending", harness: "claude", questions: [{"question": "Pick a color for the test card?", "header": "Color", "multiSelect": false, "options": [{"label": "Red", "description": "A warm color."}, {"label": "Blue", "description": "A cool color."}]}, {"question": "Pick the sizes that fit?", "header": "Sizes", "multiSelect": true, "options": [{"label": "Small", "description": "The small size."}, {"label": "Medium", "description": "The medium size."}, {"label": "Large", "description": "The large size."}]}, {"question": "Pick a shape for the card?", "header": "Shape", "multiSelect": false, "options": [{"label": "Round", "description": "Soft corners."}, {"label": "Square", "description": "Sharp corners."}]}] };
+const ASK3_PICKS = [1, [0, 2], 0];
+const ASK3_START = [
+  "──────────────────────────────────────────────────────────────────────",
+  "  Ask  Color   Sizes   Shape   Submit",
+  "",
+  "  Pick a color for the test card?",
+  "  ❯ 1. Red",
+  "       A warm color.",
+  "    2. Blue",
+  "       A cool color.",
+  "    3. Type something else",
+  "",
+  "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
+].join("\n");
+const ASK3_TOGGLED = [
+  "──────────────────────────────────────────────────────────────────────",
+  "  Ask  Color ✔   Sizes ✔   Shape   Submit",
+  "",
+  "  Pick the sizes that fit?",
+  "  ❯ 1. [✔] Small",
+  "           The small size.",
+  "    2. [ ] Medium",
+  "           The medium size.",
+  "    3. [ ] Large",
+  "           The large size.",
+  "    4. [ ] Type something else",
+  "       Next",
+  "",
+  "  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel",
+].join("\n");
+const ASK3_REVIEW = [
+  "──────────────────────────────────────────────────────────────────────",
+  "  Ask  Color ✔   Sizes ✔   Shape ✔   Submit",
+  "",
+  "  Color:  Blue",
+  "  Sizes:  Small, Large",
+  "  Shape:  Round",
+  "",
+  "  ❯ 1. Submit answers",
+  "    2. Cancel",
+  "",
+  "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
+].join("\n");
+const ASK_MULTI_QUESTION = { state: "pending", harness: "claude", questions: [{"question": "Pick the toppings that you want on the test card?", "header": "Toppings", "multiSelect": true, "options": [{"label": "Cheese", "description": "Soft white cheese."}, {"label": "Olives", "description": "Black olives."}, {"label": "Basil", "description": "Fresh basil leaves."}]}] };
+const ASK_MULTI_SUBMIT = [
+  "──────────────────────────────────────────────────────────────────────",
+  "  Ask · Toppings",
+  "",
+  "  Pick the toppings that you want on the test card?",
+  "    1. [✔] Cheese",
+  "           Soft white cheese.",
+  "    2. [ ] Olives",
+  "           Black olives.",
+  "    3. [✔] Basil",
+  "           Fresh basil leaves.",
+  "    4. [ ] Type something else",
+  "  ❯    Submit",
+  "",
+  "  ↑/↓ to navigate · Enter to confirm · Esc to cancel",
+].join("\n");
+
+// The first step of the key plan for ASK3_PICKS that `match` accepts.
+function ask3Step(match) {
+  return questionScreensBeforeKeys({ harness: "claude", question: ASK3_QUESTION, picks: ASK3_PICKS }).find(match);
+}
+
+function ask3Check(screen, step) {
+  return verifyQuestionScreenRead({ harness: "claude", question: ASK3_QUESTION, screenRead: hcReadJson(screen), step }).ok;
+}
+
+const isToggledWith = (count) => (s) => s.kind === "toggled" && s.checked.length === count;
+
+test("Claude Code 2.1.339 screens of several questions pass before the first key and after a toggle", () => {
+  const start = ask3Step((s) => s.kind === "question" && s.questionIndex === 0);
+  assert.deepEqual(start, { kind: "question", questionIndex: 0 });
+  assert.equal(ask3Check(ASK3_START, start), true);
+  // The key after the first digit of the multi-select question: Small checked, its tab marked.
+  const toggled = ask3Step(isToggledWith(1));
+  assert.deepEqual(toggled, { kind: "toggled", questionIndex: 1, checked: [0] });
+  assert.equal(ask3Check(ASK3_TOGGLED, toggled), true);
+});
+
+test("Claude Code 2.1.339 Review step passes only with the summary of the picks", () => {
+  const review = ask3Step((s) => s.kind === "review");
+  assert.equal(review.kind, "review");
+  assert.equal(ask3Check(ASK3_REVIEW, review), true);
+  const other = ASK3_REVIEW.replace("Color:  Blue", "Color:  Red");
+  assert.notEqual(other, ASK3_REVIEW);
+  assert.equal(ask3Check(other, review), false);
+  // A wrapped answer goes on in the row right below it, never after a blank line.
+  const split = ASK3_REVIEW.replace("  Sizes:  Small, Large", "  Sizes:  Small,\n\n           Large");
+  assert.notEqual(split, ASK3_REVIEW);
+  assert.equal(ask3Check(split, review), false);
+  // One multi-select question has no Review step: Tab puts the cursor on its Submit row.
+  const form = { harness: "claude", question: ASK_MULTI_QUESTION, picks: [[0, 2]] };
+  const last = questionScreensBeforeKeys(form).at(-1);
+  const check = (picks) => verifyQuestionScreenRead({ ...form, screenRead: hcReadJson(ASK_MULTI_SUBMIT), step: { ...last, picks } }).ok;
+  assert.equal(check(last.picks), true);
+  assert.equal(check([[0]]), false);
+});
+
+test("Claude Code 2.1.339 multi-select screen with a wrong box set is refused", () => {
+  // The screen before Tab must show Small and Large; this one shows Small only.
+  const smallLarge = ask3Step(isToggledWith(2));
+  assert.deepEqual(smallLarge, { kind: "toggled", questionIndex: 1, checked: [0, 2] });
+  assert.equal(ask3Check(ASK3_TOGGLED, smallLarge), false);
+  const small = ask3Step(isToggledWith(1));
+  assert.deepEqual(small, { kind: "toggled", questionIndex: 1, checked: [0] });
+  const medium = ASK3_TOGGLED.replace("1. [✔] Small", "1. [ ] Small").replace("2. [ ] Medium", "2. [✔] Medium");
+  assert.notEqual(medium, ASK3_TOGGLED);
+  assert.equal(ask3Check(medium, small), false);
+  // A box number past the options is refused, though no such box can show.
+  assert.equal(ask3Check(ASK3_TOGGLED, { ...small, checked: [0, 99] }), false);
 });

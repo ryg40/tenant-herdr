@@ -1,0 +1,1 @@
+{"type":"request.open","seq":6,"v":1,"id":"req_a_0123456789abcdef0123456789abcdef","session":null,"kind":"auth","status":"unknown","method":"terminal","ui_visible":true,"summary":"Login needed in terminal","questions":[],"respond":{"decisions":[],"free_text":false},"expires_at":null}

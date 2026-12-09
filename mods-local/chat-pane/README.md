@@ -60,7 +60,8 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
 - `transcript.js`: the parser of Claude Code and Pi transcripts and of agy logs, including the
   shared context-token formula (`contextTokensOf`, `contextPercent`), incremental context-source
   estimates (`sys`, `prompt`, `assistant`, `think`, `tools`), thinking blocks (shown in chat mode
-  only), and per-turn changed files, commands, and output tokens.
+  only), and per-turn changed files, commands, and output tokens. `piRawQuestions(item.question)`
+  gives the raw `questions` input of a Pi question call, which the parser keeps off the item.
 - `quota_read.py`, `quota-sources.js`, and `quota-read.js`: the shared quota file reader and
   validation rules (shared with `quota-meters` with no copy), runnable locally or on another
   machine (`{ on: machine }`).
@@ -157,6 +158,12 @@ connected machines.
 - `can_send`: true for a `record` on this machine whose session file the reader finds. A new
   session has no file before its first prompt: false then. It does not follow the state: a
   `blocked` agent keeps it, and a send to it is refused then.
+- `requests`: array of the open `request.open` objects for the row (same shape as `stream`,
+  without `seq`), empty when no open request was found.
+- `requests_state`: `current`, `unknown` (timed out or hit the 4 s budget) or `unavailable` (failed
+  or unsafe spool/transcript read). A failed, timed-out or budget-limited read is never reported as
+  an empty `current` list. Remote permission spools are read through `hc exec --on <machine>` using
+  `bridge/requests_read.py` sent via `python3 -I -c`.
 
 Standard output holds only JSON. On a failure it holds one line
 `{"type":"error","code":...,"text":...,"fatal":true}`, and the exit code is not 0. The codes are
@@ -201,6 +208,40 @@ made-up texts.
   closes and on a signal.
 - A record of another session gives `session.changed` and a new snapshot. A record that goes away
   alone changes nothing: `/clear` and `/new` clear it before the next one comes.
+- Open requests emit `request.open` (re-sent after `session.snapshot` on reconnect, before
+  `session.ready`) and `request.closed` when no longer actionable (`answered`, `cancelled`,
+  `state_changed`, `superseded`, `session_changed`, `terminal_ended`, `stdin_closed`, `signal`,
+  `error`). Question requests derive from `question.open` (which stays for existing clients) with
+  `method: "keys"` within bounds (1–4 questions, 1–4 options, 16,384 B max) for verified Claude Code
+  sessions, else `method: "terminal"`. A verified Pi session blocked on a question reads the spool
+  for the record of `pi-requests.js` (below): the newest valid record of this terminal, session and
+  running question call (`tool_call_id`; a closed record counts), when it is pending and unexpired,
+  gives the request line in its place (the line of the call or of the blocked state closes with
+  `superseded`), with the record's `id` and `questions`, `item` (the `item` of its `question.open`)
+  and `expires_at: null`, within 16,384 B as a whole stream line; `list` does the same. When the
+  stream (or the row of `list`) can send, or the terminal is a Pi `coordinator` on another machine
+  whose session a read verified, and the live `desktop-chat` record of the terminal names the
+  session, the line has `method: "hook"` and
+  `respond: {"decisions":["accept"],"free_text":true}`, else `method: "terminal"`. When the record ends, no line of the call follows. A
+  failed or late spool read keeps an open record line as it is while the session, the call and the
+  blocked question stay the same and the last lease of the record (`expires_at`, turned into the
+  bridge clock) is in the future, but a `hook` line goes back to `method: "terminal"` (the same `id`
+  and lease) at the terminal update that shows that the live record no longer names the session, with
+  no wait for a read of the session or of the spool. A later `request.open` with the same `id`
+  replaces the whole open request, also `method` and `respond`, with no `request.closed` between
+  them. The line closes (`state_changed`) when that lease passes before the
+  terminal ends, also when the session file cannot be read. A Pi
+  line from the call (no valid record) passes the checks of a record on the raw `questions` input of
+  the call (before the parser trims text and drops blank options), else it carries no question
+  text. Permission requests read the host spool
+  (`permission-request.py` records, remotely via `requests_read.py`, comparing timestamps on the
+  host clock via `now_ms`) only while `blocked` with kind `permission`, showing only the newest
+  pending, unexpired record bound to the bare terminal, verified session and current blocked
+  episode (`method: "terminal"` with `tool`, `arg`, `arg_truncated`, `expires_at`; fallback
+  `method: "terminal"` line when no record matches). The hook closes its record on every exit and
+  sets `expires_at`; the readers never fall back to an older pending record in place of a closed or
+  expired one. Auth requests emit `method: "terminal"` from the blocked state. Shared wire fixtures
+  live under `docs/fixtures/chat-requests/`.
 - A terminal without a record streams read-only, with the session that the reader guesses. A Claude
   Code terminal on another machine reads its session through `hc exec --on <machine>` (the same
   `chat_read.py` program text as the desktop chat) at most once every 3 seconds per stream. At most
@@ -216,8 +257,19 @@ made-up texts.
   conditions. If a remote verify fails or times out, the command is refused (`the session file
   cannot be read`) and the stream goes on. Every other remote Claude Code terminal stays read-only
   (`can_send` false, `read_only_reason` `other_machine`) and refuses all commands with
-  `other_machine` before any `hc` call or claim. Pi, agy and other terminals on another machine keep
-  the fatal `other_machine` refusal.
+  `other_machine` before any `hc` call or claim. A Pi terminal on another machine whose `skill.role`
+  is `coordinator` when the stream starts streams read-only (`can_send` false, `read_only_reason`
+  `other_machine`): its Pi session (the path of its record) and its question record are read through
+  `hc exec --on <machine>`, under the same limits. `request.respond` on its Pi question `hook`
+  request runs the checks above and the fixed helper through `hc exec -i --json --on <machine>`, the
+  answer on stdin only; each other command, also `request.respond` on another request, stays
+  `other_machine`. As for a Claude Code `coordinator`, a Pi `coordinator` on any machine that is
+  connected to the Herdr core takes these answers: no list of machines limits it. A Pi worker or a
+  Pi with no role, agy and other terminals on another machine keep the fatal `other_machine` refusal
+  at the start of the stream. After its `hello`, a remote stream ends with the same fatal error when
+  another chat agent runs in its terminal, or when the terminal of a Pi stream is no `coordinator`
+  any more; a read that runs then writes no line, and a new stream gets the right `hello`. A record
+  that goes away keeps the reads.
 - A record whose session has no file yet (a new session before its first prompt) streams read-only
   with `read_only_reason` `no_session_file`. When the file of that session appears, one more `hello`
   says `can_send` true, but not after the terminal named another session. The first prompt of a new
@@ -302,7 +354,8 @@ locally or via `hc exec --on <machine>`, and `readTextFile` for this machine onl
 of a command),
 `terminals.mjs` (the map from a terminal of `hc` to the shape of the app and to its chat, and one
 terminal with its changes), `list.mjs` and `stream.mjs` (one for each mode), `session.mjs` (the read of
-a session), `thread.mjs` (the turns as lines), `commands.mjs` (standard input), `handlers.mjs` (the
+a session), `thread.mjs` (the turns as lines), `requests.mjs` and `requests_read.py` (request lines and bounded
+local/remote spool reader), `commands.mjs` (standard input), `handlers.mjs` (the
 commands `prompt.send`, `turn.stop` and `question.answer`), `lines.mjs` (lines end at the line feed only), `fit.mjs` (the
 size limit of a line) and `output.mjs`. The tests are `test/bridge.test.js`, with a fake `hc`, and
 `test/bridge-commands.test.js`, with a fake `hc` function.
@@ -549,7 +602,7 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
        marks and labels derived from that same floored percentage and `contextStageForPercent` rule.
     3. **Quota rows**: one single-line aligned row per account showing the first `cols` windows
        that fit the pane width (1–3 slots) as 22 px filled meter boxes (`meter` / `meter_low`,
-       `"<window> <pct>% left"` or `"<window> n/a"`) and relative reset times beside each meter
+       `"<window> <pct>% left"`, `"<window> $<left>"` for OpenRouter (the money left on a $25 scale), or `"<window> n/a"`) and relative reset times beside each meter
        when wide enough (`again.svg`), keeping remaining windows and full period/reset details in
        the row hover tooltip.
     With no context file and no quota files, the footer renders a calm empty state (`no context
@@ -594,7 +647,8 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
      The bar reads both files below `~/.cache` of the terminal's machine only. When
      `XDG_CACHE_HOME` names another folder there, the status line writes to that folder, and the
      app does not see the new files.
-  4. **Quota rows**: one row per account from `../_lib/quota-sources.js` and `../_lib/quota_read.py`,
+  4. **Quota rows**: one row per account from `../_lib/quota-sources.js` and `../_lib/quota_read.py`
+     (including the `OpenRouter` row of the money left and an `unlimited` `Copilot` row when present),
      refreshed calmly every 45 seconds (never during `render()`). Reads `maximumRows` (3..12,
      default 8) and `antigravityUsage` (`auto`|`on`|`off`, default `auto`) read-only from the
      terminal machine's ops-footer settings files (`.pi/agent/ops-footer/settings.json` overridden
@@ -656,6 +710,17 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
     break), on the question step and on the Review heading, only when every line of that text has it.
     A question text can take up to 12 screen lines: the terminal behind the chat view can be about
     70 columns wide, where a text of about 300 characters takes 5 lines.
+  - Claude Code 2.1.339 draws the dialog in a new form, the Ask form, and the screen check matches
+    each of its steps: `Ask · <header>` for one question, or the tab bar `Ask  <h1>   <h2>   Submit`
+    with ` ✔` after each answered header (in a narrow terminal on up to 4 lines); no rule below the
+    options; the last row `Type something else`; `Next` below a multi-select question of several;
+    the Review rows `<header>:  <answer>` above `❯ 1. Submit answers`. One multi-select question
+    has no Review step: Tab puts the cursor on its `Submit` row, and that screen must show exactly
+    the picked boxes. The footer starts with `↑/↓ to navigate` and names the step; a screen with
+    such a footer is checked only in the Ask form, so a mix with the older form is refused. The
+    full list is in "Screen checks" of `docs/chat-stream.md`. Proven through the bridge on 2.1.339:
+    one single-select question, one multi-select question, and 3 questions with a multi-select
+    question in the middle.
   - Limit: the screen check fails closed whenever the dialog screen cannot be confirmed (a narrow,
     wrapped, clipped, or scrolled terminal, a preview box, another version of the program, or an
     incomplete read) and sends nothing; **Submit** also cannot see a keystroke typed in the
@@ -829,10 +894,13 @@ its MIT copyright and permission notice.
   nothing, and exits 0. Two places can give Claude Code the hook:
   - **A Desktop Chat from the menu passes it at its start**, with no install step and in every
     Claude Code account or config folder: `--settings <JSON text>` before `--`, whose
-    `SessionStart`, `SessionEnd` and `PreToolUse` (`AskUserQuestion`) hook is `python3 -I '<path>'`,
-    the path of `claude-session.py` in the installed `chat-pane` of the space's machine as one
+    `SessionStart`, `SessionEnd` and `PreToolUse` (`AskUserQuestion`) hook is `python3 -I '<path>'`
+    for `claude-session.py` and whose `PermissionRequest` hook is `python3 -I '<path>'` for
+    `permission-request.py` in the installed `chat-pane` of the space's machine as one
     shell word (a `'` in it as `'\''`). No file is written for it. Claude Code adds these hooks to
-    those of its settings files. When the file is not there, the chat starts nothing and says so.
+    those of its settings files. When `claude-session.py` is not there, the chat starts nothing and
+    says so; when `permission-request.py` is not there, Claude Code falls back to its normal
+    permission prompt.
   - **A Claude Code started by hand in a terminal** needs the hook in the Claude Code settings.
     `scripts/mods-local claude-hook --config <folder>` shows that change first and adds it there
     with `--apply`; with this text (the menu's form) a menu chat runs it once:
@@ -840,7 +908,8 @@ its MIT copyright and permission notice.
     "hooks": {
       "SessionStart": [{ "hooks": [{ "type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'" }] }],
       "SessionEnd": [{ "hooks": [{ "type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'" }] }],
-      "PreToolUse": [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'" }] }]
+      "PreToolUse": [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "python3 -I '<app home>/mods/chat-pane/claude-session.py'" }] }],
+      "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "python3 -I '<app home>/mods/chat-pane/permission-request.py'", "timeout": 630 }] }]
     }
     ```
   When the menu's Claude Code command has its own `--settings` (a JSON text or a file), the chat
@@ -884,6 +953,96 @@ its MIT copyright and permission notice.
   macOS, which has no `/proc`), its card names the hook (`scripts/mods-local claude-hook`) and
   `/compact` or restarting the session. The first message of a new chat needs no
   record: it is the launch task.
+- **Claude Code permission hook and answer helper** (`permission-request.py`, `request-answer.py`):
+  `permission-request.py` is a `PermissionRequest` hook (Claude hook `"timeout": 630`). Inside a
+  herdr-core terminal (`HC_TERMINAL_ID` set, not a subagent event), it writes one pending JSON
+  record (`req_<32 hex>.json`, mode 0600, created exclusively via temp file and link/rename) to
+  `~/.local/state/herdr-app/chat-requests/` (from `HOME`, mode 0700, refused if the spool or a
+  parent is a symlink; test override `HERDR_CHAT_REQUESTS_DIR`), with `v`, `type`
+  (`"request.open"`), random `id`, verified `session`, `terminal`, `kind` (`"permission"`), `status`
+  (`"pending"`), `method` (`"terminal"`), `tool` (capped at 128 chars), `arg` (one allowlisted tool
+  input string, keeping newlines with `\r\n`/`\r` turned into `\n`, NUL rejected, other control
+  characters turned into a space, ends stripped, capped at 2,000 chars with `…`), `arg_truncated`
+  (`true` when `arg` was cut; answers are refused when `true`), `created_at`, and `expires_at`
+  (`created_at` plus the 600 s deadline). It then waits up to 600 s for `<id>.answer.json` while
+  watching its terminal state via `hc get --json <id>` about every 250 ms; if the initial state
+  cannot be read it does not wait. When the terminal leaves `blocked` with kind `permission`, ends,
+  receives `SIGTERM`/`SIGHUP`, or hits the deadline, it exits 0 with no stdout. On every exit path
+  it atomically marks `<id>.json` closed (`status: "closed"`). On a valid `accept` or `decline`
+  answer, it writes `<id>.receipt.json` (mode 0600) just before printing the Claude `allow` or fixed
+  `deny` decision (`"Denied from the phone."`) and exiting 0 (never exits 2). Pruning drops
+  records, answers, receipts, and `.tmp.*` files older than 1 hour and caps at 200 records
+  (removing answer/receipt files only after their record, preserving replay protection).
+  `request-answer.py` (runnable directly or via `python3 -I -c <source>`) reads one JSON object on
+  stdin (<= 4,096 bytes: `v`, `id`, `session`, `terminal`, `decision`), validates every field
+  against `<id>.json` in its own `HOME` spool, atomically claims `<id>.answer.json` with an
+  exclusive create (mode 0600; a second answer returns `replayed`), waits up to 2 s for
+  `<id>.receipt.json` (it opens the record and the receipt with no block, so a FIFO there is
+  `invalid` or no receipt; very deep JSON on stdin or in the record is `invalid`, and a receipt that
+  does not decode, very deep JSON too, counts as no receipt: `confirmed: false` after the wait), prints one JSON
+  line (`{"ok":true,"result":"accepted","confirmed":true|false}` or
+  `{"ok":false,"result":"stale"|"replayed"|"unknown"|"invalid"}`), and logs no answer.
+  An input with `answers` is the question form of a Pi record (<= 16,384 bytes; exact keys `v`, `id`,
+  `session`, `terminal`, `decision` `accept`, `answers`): the record must be `kind: "question"`,
+  `agent: "pi"`, pending and unexpired, with questions within the bounds of the publisher. Each answer
+  is `{"question_index","selected","custom_text"}`: each question one time, labels of that question
+  with no repeat, one choice with one label or a text, several choices with at least one. A typed
+  text has at most 2,000 characters and is not blank; new line and tab pass, each other control
+  character, DEL, C1 and a lone surrogate give `invalid`. Nothing is cut. The answer file holds the
+  input (`docs/fixtures/chat-requests/question-answer-pi.json`). A receipt that exists before the claim
+  gives `replayed`. A receipt counts only with the exact keys of the publisher's receipt and `code`
+  `null` exactly when `applied` is `true`. A receipt with `applied: true` gives
+  `{"ok":true,"result":"accepted","confirmed":true}`, one with `applied: false` gives
+  `{"ok":false,"result":"not_applied","code":"<code>"}`; no valid receipt in 2 s gives
+  `confirmed: false`.
+  In `list` and `stream`, a pending spool record with `expires_at` and `arg_truncated: false` on a
+  sendable Claude Code terminal gets `method: "hook"` and `respond: {"decisions":["accept","decline"],"free_text":false}`
+  (records without `expires_at` stay `method: "terminal"`). The stream command `request.respond`
+  (16,384-byte frame limit; keeps the remote `coordinator` rule and refuses non-null `message`)
+  answers `method: "hook"` permissions by re-checking `hc get` (`blocked`/`permission`) and running
+  `request-answer.py` once on stdin (local `python3 -I <helper>`, remote `hc exec -i --json --on <machine> -- python3 -I -c <source>`)
+  without retrying or logging decisions, delegates `method: "keys"` questions to `question.answer`,
+  and refuses `auth` and `method: "terminal"` requests. For a Pi question `hook` request it takes
+  `decision` `accept` and `answers` only: it checks them against the `questions` of the line by the
+  rules of the helper above (labels of the question with no repeat, a typed text of at most 2,000
+  characters with no control character but new line and tab), then checks again directly before the
+  helper (the session file, `hc get` with `blocked`/`question`, the open line, the lease of its record
+  and the open question of its call), runs the helper once with `answers` on stdin, and never sends a
+  key. `accepted` with `confirmed: true` gives `accepted`; `not_applied`, `stale`, `replayed`, `unknown`
+  and `invalid` give `refused`; `confirmed: false` and no or a bad reply give `unconfirmed`.
+- **Pi question publisher** (`pi-requests.js`, loaded by `pi-session.js`): in a herdr-core
+  terminal (`HC_TERMINAL_ID`) of a Pi in `tui` mode on Linux or macOS, each `rpiv:ask-user:prompt`
+  event of the question tool writes one record `req_<32 hex>.json` (mode 0600, exclusive) to the
+  spool of the permission hook (same path, checks and prune; the checks again before each write,
+  rename and prune, also of the heartbeat, the close and the exit handler), with `kind: "question"`, `agent: "pi"`,
+  `tool_call_id`, `questions` (`question`, `header`, `multi_select`, `options` with `label` and
+  `description`; no preview) and `expires_at` 20 s ahead, renewed each 5 s. `rpiv:ask-user:blocked`
+  with `active: false`, `session_shutdown` and the exit of Pi mark it `closed`; a killed Pi leaves it
+  to expire. A failed check or write, and a failed prune after the first write, end the writes of
+  that record: the file stays and expires. A write whose second check fails leaves its temporary
+  file; the prune of a later record removes it after one hour. No record when a bound breaks
+  (1–4 questions, 1–4 options; 2,000, 128, 256, 1,000 characters; 16,384 bytes, also when closed; a
+  duplicate question or label; a control character other than new line and tab, or a lone surrogate,
+  also in a blank header or description) or when the file system has no hard link: the question
+  stays terminal-only. A new prompt with the call ID of an open record closes that record first (with
+  `not_found` for an unread answer file), also when the new questions get no record. It sends no key.
+  Each 250 ms it makes the spool checks, then looks for `<id>.receipt.json`, then `<id>.answer.json`
+  of each open record (the checks again before each read and write; a failed check ends the work of
+  that record and writes nothing; a receipt that exists before the read, with or without an answer
+  file, ends it too, with no event and no more renewal). It reads the file
+  only when it is no symlink, a regular file of the own user with no group or other bits, of 1 to
+  16,384 bytes; checks it as the helper does, with
+  `id`, `session` and `terminal` of the record; maps each label to its option index in its own list;
+  and emits `rpiv:ask-user:answer` with the `tool_call_id`. The verdict (`rpiv:ask-user:answer-result`,
+  inside the emit; with no verdict the record closes with no receipt) goes into `<id>.receipt.json`,
+  one time (exclusive, mode 0600):
+  `{"v":1,"id","session","terminal","decision":"accept","applied","code"}`, `code` `null` or the code
+  of the package (`not_found`, `invalid_payload`, `invalid_answer`, `unsupported_host`). A file that
+  fails its checks gets `applied: false` with `invalid_payload` (shape, target or text) or
+  `invalid_answer` (a label or count that the question does not allow), and no event. After
+  `applied: false` the record closes; the question stays in the terminal. An answer file that no
+  poll read when the record closes gets `applied: false`, `not_found`. It logs no answer, text or
+  question.
 - **Menu-launched Pi**: the menu selects a fresh `--session-id` and loads `pi-session.js` with `--extension`. This extension reports the current session ID and path in a child OSC 7501 record. It updates on session start and clears on shutdown, including session switches. The reader requires that ID on the bound terminal and in the open file's header. It never searches for another file. The first message is the launch task, so Pi writes the file at once.
 - **Manually attached Pi with the extension**: when the terminal reports the `desktop-chat`
   record of `pi-session.js`, the chat takes the session ID and path from it, and the reader

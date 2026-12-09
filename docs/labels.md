@@ -113,6 +113,26 @@ The label is read once, when the pane is placed. Any other value, or no
 label, places the pane as before. It does nothing for a terminal that gets a
 new tab.
 
+## `skill.coordinator=<address>`: the coordinator of a task pane
+
+Local to this fork; upstream Herdr does not read it.
+
+The herdr skill of tenant-pi writes it on a task pane (role `researcher`,
+`scout`, `worker` or `reviewer`) that a coordinator starts, and moves it to
+the new coordinator after a handoff. The value is the bare address of the
+coordinator terminal on the same core, for example `t2pw`: at most 15
+characters, `^t[1-9][0-9a-z]{0,13}$`.
+
+The chat bridge reads it into the field `coordinator` of its mode `list`
+(`docs/chat-stream.md`). With no label, a task pane falls back to the
+`parent` of the core's record. The link is for display only and gives no
+permission. Any program of the user can set it, so a reader checks it: a
+bad value, or one that names no live coordinator, gives no link. For a
+terminal of another machine, the reader adds that machine to the value.
+
+It has the `skill.` prefix, as `skill.role`, because the skill is its one
+writer.
+
 ## Adding more
 
 Labels suit small values that change at human speed. Use the `herdr.`
