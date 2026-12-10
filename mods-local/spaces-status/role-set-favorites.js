@@ -77,6 +77,8 @@ export function validateFavoriteEntry(raw) {
   if (!roleKeys) return null;
 
   const clean = {};
+  let mappedAgy = false;
+  const rawReviewerModels = new Set();
   for (const roleId of roleKeys) {
     const role = roleForKey(roleId);
     if (!role) return null;
@@ -89,11 +91,22 @@ export function validateFavoriteEntry(raw) {
       if (k !== "model" && k !== "thinking") return null;
     }
 
-    const model = entry.model;
+    let model = entry.model;
     if (typeof model !== "string" || model.length === 0 || model.length > MAX_MODEL_LEN) return null;
     if (model === "Any") {
       if (entry.thinking !== undefined && entry.thinking !== "Any") return null;
       continue;
+    }
+    let thinking = entry.thinking;
+    if (role.id === "reviewer") {
+      if (rawReviewerModels.has(model)) return null;
+      rawReviewerModels.add(model);
+    }
+    // Saved agy/neon entries map to google/neon on read; max becomes xhigh (google ends at xhigh).
+    if (model === "agy/neon") {
+      model = "google/neon";
+      if (thinking === "max") thinking = "xhigh";
+      mappedAgy = true;
     }
 
     const isFixed = role.models.includes(model);
@@ -101,28 +114,37 @@ export function validateFavoriteEntry(raw) {
     if (!isFixed && !isCopilot) return null;
 
     const item = { model };
-    if (entry.thinking !== undefined) {
-      if (typeof entry.thinking !== "string") return null;
-      if (entry.thinking !== "Any") {
+    if (thinking !== undefined) {
+      if (typeof thinking !== "string") return null;
+      if (thinking !== "Any") {
         const provider = providerOf(model);
         const levels = THINKING[provider] ?? ["Any"];
-        if (!levels.includes(entry.thinking)) return null;
-        item.thinking = entry.thinking;
+        if (!levels.includes(thinking)) return null;
+        item.thinking = thinking;
       }
     }
     clean[roleId] = item;
   }
 
-  const key = roleSetKey(clean);
-  if (!key) return null;
+  let sawEmptyReviewer = false;
+  for (const slot of REVIEWER_SLOTS) {
+    if (clean[slot]) {
+      if (sawEmptyReviewer) return null;
+    } else {
+      sawEmptyReviewer = true;
+    }
+  }
 
   const ordered = {};
   for (const roleKey of ROLE_KEYS) {
     if (clean[roleKey]) ordered[roleKey] = clean[roleKey];
   }
-  // sanitizeRoles packs the slots and drops a repeated model: any change means a damaged entry.
-  if (JSON.stringify(sanitizeRoles(ordered)) !== JSON.stringify(ordered)) return null;
-  return { roles: ordered, key };
+  const packed = sanitizeRoles(ordered);
+  // sanitizeRoles packs the slots and drops a repeated model: any change (without mapping) means a damaged entry.
+  if (!mappedAgy && JSON.stringify(packed) !== JSON.stringify(ordered)) return null;
+  const key = roleSetKey(packed);
+  if (!key) return null;
+  return { roles: packed, key };
 }
 
 /**
@@ -244,6 +266,7 @@ export function applyFavoriteToSpace(setSharedFn, spaceId, rawEntry, machineMode
 export function shortModelLabel(model) {
   if (typeof model !== "string" || !model || model === "Any") return "Any";
   if (model.startsWith(COPILOT_PREFIX)) return model;
+  if (model === "google/neon") return model;
   const slash = model.indexOf("/");
   return slash >= 0 ? model.slice(slash + 1) : model;
 }
@@ -254,8 +277,8 @@ function shortEntry(entry) {
 }
 
 /**
- * One-line short summary of all four roles (for example `C fable medium | R sonnet medium | W neon xhigh | Rv neon low`).
- * The reviewer slots follow slot 1 with " + " (for example `Rv neon low + sonnet + opus high`).
+ * One-line short summary of all four roles (for example `C fable medium | R sonnet medium | W google/neon xhigh | Rv opus low`).
+ * The reviewer slots follow slot 1 with " + " (for example `Rv google/neon low + sonnet + opus high`).
  */
 export function formatFavoriteSummary(roles) {
   const clean = sanitizeRoles(roles);

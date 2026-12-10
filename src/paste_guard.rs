@@ -27,7 +27,7 @@ mod tests {
 
     #[test]
     fn handoff_command_is_refused_in_a_task_pane() {
-        let cmd = "/tenantext:handoff_coordinator claude claude-opus-5-5 xhigh roles=worker:agy:gemini-4-neon-high:high ";
+        let cmd = "/tenantext:handoff_coordinator claude claude-opus-5-5 xhigh roles=worker:pi:google-ai-ultra/gemini-4-neon:high ";
         for role in ["worker", "reviewer", "researcher", "scout"] {
             assert!(refuses_handoff_paste(cmd, Some(role)), "{role}");
         }

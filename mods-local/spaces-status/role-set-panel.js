@@ -531,7 +531,7 @@ export function renderRoleSetPanel({
             .border_color(dividerColor)
             .child(legendItem("Claude"))
             .child(legendItem("Codex"))
-            .child(legendItem("agy"))
+            .child(legendItem("Google"))
             .when(showCopilotLegend, (row) => row.child(legendItem("Copilot")))
             .child(legendItem("Any")),
         ),
@@ -573,7 +573,7 @@ export function renderRoleSetPanel({
   const panelBorder = t?.input ?? PALETTE.panelBorder;
   const tileBg = t?.chrome ?? t?.background ?? PALETTE.providers.any.bg;
   const tileBorder = t?.input ?? PALETTE.providers.any.border;
-  const focusBorder = t?.accent ?? PALETTE.providers.agy.activeBorder;
+  const focusBorder = t?.accent ?? PALETTE.providers.google.activeBorder;
   const errorColor = t?.ansi1 ?? PALETTE.errorText;
   const titleColor = t?.foreground ?? PALETTE.panelTitle;
   const scopeColor = t?.accent ?? PALETTE.panelScope;
@@ -834,7 +834,7 @@ export function renderRoleSetPanel({
           .border_color(dividerColor)
           .child(legendItem("Claude", "claude"))
           .child(legendItem("Codex", "codex"))
-          .child(legendItem("agy", "agy"))
+          .child(legendItem("Google", "google"))
           .when(showCopilotLegend, (row) => row.child(legendItem("Copilot", "copilot")))
           .child(legendItem("Any", "any")),
       ),

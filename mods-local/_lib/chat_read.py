@@ -7,10 +7,9 @@ Standard library only. Prints one JSON object to stdout:
     "path": "/abs/path/to/session.jsonl" | null,
     "reason": null | "no_claude_session" | "ambiguous_claude_session"
               | "claude_fallback_unsupported_system"
-              | "no_pi_session" | "ambiguous_pi_session"
-              | "no_agy_session" | "no_agy_transcript" | "agy_unsupported_system",
+              | "no_pi_session" | "ambiguous_pi_session",
     "guessed": false | true,
-    "found_by": "open_files" | "log" | "claude_sessions" | "claude_open_files"   (optional),
+    "found_by": "claude_sessions" | "claude_open_files"   (optional),
     "file_id": "dev:ino" | null,
     "pi_missing_path": "/abs/path/to/session.jsonl"   (only when --pi-id/--pi-path is under Pi roots and missing),
     "reset": false,
@@ -38,12 +37,6 @@ registry (<config root>/sessions/<pid>.json verified against /proc/<pid>/stat st
 its open tasks directory fd (/proc/<pid>/fd -> .../claude-<uid>/<slug>/<id>/tasks), and reads
 that session file as guessed=true (read-only). On non-Linux systems without /proc it returns
 "claude_fallback_unsupported_system" and no session.
-
-An agy (Antigravity CLI) session is found from its process, on Linux only (find_agy_transcript):
---pid is the foreground process of the terminal and --shell-pid the process of the terminal. The
-reader reads only /proc of that process and of its parents, and ~/.gemini/antigravity-cli. It
-writes nothing.
-On another system it gives "agy_unsupported_system" and no session.
 """
 import argparse
 import datetime
@@ -64,15 +57,8 @@ CLOCK_SLACK = 2
 PI_HARNESSES = ("pi", "pi-bolt")
 SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9-]+\Z")
 SKIPPED_LONG_ENTRY = json.dumps({"type": "chat_pane_skipped", "reason": "long_entry"})
-# agy 1.5.20: the files of a conversation in the agy home, and the log line of the conversation that
-# the process shows (written at its start, after /fork and after /resume).
-AGY_HOME = ("~", ".gemini", "antigravity-cli")
-AGY_TRANSCRIPT = (".system_generated", "logs", "transcript_full.jsonl")
-# A log line: "I1129 05:15:40.059450    1512 conversation_manager.go:1282] Streaming conversation <id>".
-AGY_STREAMING_RE = re.compile(rb"[IWEF]\d{4} [0-9:.]+ +\d+ [^\]\s]+\] Streaming conversation ([A-Za-z0-9-]+)\s*\Z")
-AGY_LOG_MAX_BYTES = 16 * 1024 * 1024
 PROC_MAX_DEPTH = 64
-CLAUDE_PROC_NAMES = ("claude", "claude1", "claude2")
+CLAUDE_PROC_NAMES = ("claude", "claude1", "claude2", "claude3")
 CLAUDE_STARTED_AT_SLACK_S = 60.0
 # A process with more open files than this gets no answer from its open files (fail closed).
 CLAUDE_FD_SCAN_MAX = 4096
@@ -668,19 +654,6 @@ def find_pi_transcript(address, name, created_ms, cwds):
     return None, "no_pi_session", False
 
 
-def proc_is_agy(pid):
-    """True when /proc/<pid> runs agy: its comm, or the file name of its argv[0]."""
-    try:
-        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
-            if f.read().strip() == "agy":
-                return True
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
-            argv0 = f.read().split(b"\0", 1)[0].decode("utf-8", errors="replace")
-    except OSError:
-        return False
-    return os.path.basename(argv0) == "agy"
-
-
 def proc_parent(pid):
     try:
         with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
@@ -700,109 +673,6 @@ def proc_in_terminal(pid, shell_pid):
         if not cur:
             return False
     return False
-
-
-def agy_open_ids(pid, home):
-    """(lock IDs, database IDs): the presence/<id>.lock and conversations/<id>.db files that `pid`
-    holds open in the agy home, or (None, None) when its open files cannot be read."""
-    fd_dir = f"/proc/{pid}/fd"
-    try:
-        names = os.listdir(fd_dir)
-    except OSError:
-        return None, None
-    locks, dbs = set(), set()
-    kinds = ((os.path.join(home, "presence"), ".lock", locks), (os.path.join(home, "conversations"), ".db", dbs))
-    for name in names:
-        try:
-            target = os.readlink(os.path.join(fd_dir, name))
-        except OSError:
-            continue
-        folder, leaf = os.path.split(target)
-        for kind_folder, suffix, found in kinds:
-            # A deleted file reads as "<path> (deleted)" and matches no suffix.
-            if folder == kind_folder and leaf.endswith(suffix) and SESSION_ID_RE.fullmatch(leaf[: -len(suffix)]):
-                found.add(leaf[: -len(suffix)])
-    return locks, dbs
-
-
-def agy_log_id(pid, home):
-    """The ID of the last `Streaming conversation <id>` line of the process log, or None.
-
-    agy writes its log to the file of its stdout and stderr in <agy home>/log/.
-    """
-    log_dir = os.path.join(home, "log")
-    seen = set()
-    last = None
-    for fd in ("2", "1"):
-        try:
-            target = os.readlink(f"/proc/{pid}/fd/{fd}")
-        except OSError:
-            continue
-        if target in seen or os.path.dirname(target) != log_dir:
-            continue
-        seen.add(target)
-        try:
-            with open(target, "rb") as f:
-                st = os.fstat(f.fileno())
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                if st.st_size > AGY_LOG_MAX_BYTES:
-                    f.seek(st.st_size - AGY_LOG_MAX_BYTES)
-                    f.readline()
-                for line in f:
-                    m = AGY_STREAMING_RE.match(line)
-                    if m:
-                        last = m.group(1).decode("ascii")
-        except OSError:
-            continue
-        if last:
-            return last
-    return last
-
-
-def find_agy_transcript(pid, shell_pid):
-    """The transcript of the agy conversation of a terminal. Returns (path, reason, found_by).
-
-    Linux only. `pid` (the foreground process of the terminal) must run agy and be `shell_pid` (the
-    process of the terminal) or one of its descendants. Else there is no session: the reader never
-    looks for another conversation of the folder. The conversation is
-      1. the one presence lock that the process holds open ("open_files"); with no lock open, the
-         one conversation database, but only when the log names no conversation;
-      2. else the last `Streaming conversation <id>` line of the process log ("log"), when that
-         conversation is open or none is.
-    The transcript is <agy home>/brain/<id>/.system_generated/logs/transcript_full.jsonl.
-    """
-    if not sys.platform.startswith("linux") or not os.path.isdir("/proc/self/fd"):
-        return None, "agy_unsupported_system", None
-    if not (isinstance(pid, int) and pid > 0 and isinstance(shell_pid, int) and shell_pid > 0):
-        return None, "no_agy_session", None
-    if not proc_is_agy(pid) or not proc_in_terminal(pid, shell_pid):
-        return None, "no_agy_session", None
-    home = os.path.realpath(os.path.expanduser(os.path.join(*AGY_HOME)))
-    locks, dbs = agy_open_ids(pid, home)
-    if locks is None:
-        return None, "no_agy_session", None
-    conv, found_by = None, None
-    if len(locks) == 1:
-        conv, found_by = next(iter(locks)), "open_files"
-    else:
-        logged = agy_log_id(pid, home)
-        open_ids = locks or dbs
-        if logged and (not open_ids or logged in open_ids):
-            conv, found_by = logged, "log"
-        elif not logged and not locks and len(dbs) == 1:
-            conv, found_by = next(iter(dbs)), "open_files"
-    # The process can end during the search, and its ID go to another process.
-    if conv is None or not proc_is_agy(pid) or not proc_in_terminal(pid, shell_pid):
-        return None, "no_agy_session", None
-    path = os.path.join(home, "brain", conv, *AGY_TRANSCRIPT)
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None, "no_agy_transcript", None
-    if not stat.S_ISREG(st.st_mode) or os.path.realpath(path) != path:
-        return None, "no_agy_transcript", None
-    return path, None, found_by
 
 
 def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, verify_only=False, claude_id=None, head=None):
@@ -900,7 +770,7 @@ def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, veri
 
 def parse_args(argv):
     p = argparse.ArgumentParser(add_help=False)
-    p.add_argument("--agent", choices=("claude", "pi", "agy"), default=None)
+    p.add_argument("--agent", choices=("claude", "pi"), default=None)
     p.add_argument("--pi-id")
     p.add_argument("--pi-path")
     p.add_argument("--claude-id")
@@ -951,8 +821,6 @@ def main(argv=None):
                 )
                 if target_path:
                     guessed = True
-        elif args.agent == "agy":
-            target_path, missing_reason, found_by = find_agy_transcript(args.pid, args.shell_pid)
         elif args.pi_id is not None or args.pi_path is not None:
             raw_parts = _pi_path_segments(args.pi_path) if args.pi_path else []
             trailing_sep = ("/", "\\") if os.name == "nt" else "/"

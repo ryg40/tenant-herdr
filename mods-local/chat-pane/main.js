@@ -143,7 +143,6 @@ import {
 import { readQuotaFiles } from "../_lib/quota-read.js";
 import { DEFAULT_OPS_FOOTER_SETTINGS } from "../_lib/ops-footer.js";
 import {
-  readAgySessionMeta,
   readClaudeSessionMeta,
   readClaudeUsagePollSeconds,
   readGitInfo,
@@ -523,9 +522,9 @@ export default class ChatPane extends View {
     this.gitBusy = false;
     this.gitKey = "";
     this.lastGitReadAt = 0;
-    this.agySessionMeta = null;
-    this.agyMetaPath = null;
-    this.agyMetaBusy = false;
+    this.sessionMeta = null;
+    this.sessionMetaPath = null;
+    this.sessionMetaBusy = false;
     this.lastFooterTick = Math.floor(Date.now() / 30_000);
 
     // Bind on each start of a copy: a reload of keys.json drops the bindings of a mod
@@ -1410,7 +1409,6 @@ export default class ChatPane extends View {
       terminals: terminals(),
       panes: panes(),
       agents: agents(),
-      allowAgy: this.chatMode,
       expectedPaneId: this.chatMode ? this.termPaneId : null,
     });
   }
@@ -1479,8 +1477,8 @@ export default class ChatPane extends View {
     this.openQuestions?.clear();
     this.openNotes?.clear();
     this.openTurns?.clear();
-    this.agySessionMeta = null;
-    this.agyMetaPath = null;
+    this.sessionMeta = null;
+    this.sessionMetaPath = null;
     this.collapsedLatest = false;
     this.lastNewestTurnId = null;
     this.pinnedToBottom = true;
@@ -1718,8 +1716,8 @@ export default class ChatPane extends View {
           this.openQuestions?.clear();
           this.openNotes?.clear();
           this.openTurns?.clear();
-          this.agySessionMeta = null;
-          this.agyMetaPath = null;
+          this.sessionMeta = null;
+          this.sessionMetaPath = null;
           this.collapsedLatest = false;
           this.lastNewestTurnId = null;
           this.visibleBlocks = THREAD_BLOCK_PAGE;
@@ -1795,8 +1793,8 @@ export default class ChatPane extends View {
             if (this.isPickedChatTheme()) this.lastPickedLatestTurnId = latestId;
           }
           this.syncChatModeMeta(target);
-          if ((target.agent === "agy" || target.agent === "claude") && this.transcriptPath) {
-            this.refreshAgyMeta(target, cx);
+          if (target.agent === "claude" && this.transcriptPath) {
+            this.refreshSessionMeta(target, cx);
           }
         }
         if (this.pinnedToBottom) {
@@ -1974,7 +1972,7 @@ export default class ChatPane extends View {
   }
 
   // The image tray shows on Linux across all themes for running Claude/Pi chats (chat mode and
-  // Desktop Chat) and local Claude/Pi drafts; remote drafts, agy, and startup cards stay without it.
+  // Desktop Chat) and local Claude/Pi drafts; remote drafts and startup cards stay without it.
   imageTrayShown(live) {
     if (!this.imageInput) return false;
     if (this.draft) {
@@ -2288,7 +2286,6 @@ export default class ChatPane extends View {
     if (this.phase) return STARTUP_SEND_LINE[this.phase] ?? null;
     if (target?.kind === "file") return "Preview only — live send requires a bound agent terminal.";
     if (!isCurrentTarget || !target || target.kind !== "ready") return TERMINAL_CHANGED_LINE;
-    if (target.agent === "agy") return "Read-only for agy — use Terminal to send.";
     if (this.readError) return this.readError;
     if (!this.transcriptPath || this.verifiedInstanceKey !== target.instanceKey) {
       if (isCurrentTarget && this.isPiRecordNoFileYet(target)) {
@@ -3337,28 +3334,27 @@ export default class ChatPane extends View {
     });
   }
 
-  refreshAgyMeta(target, cx) {
+  refreshSessionMeta(target, cx) {
     if (!this.chatMode || this.isCheck || this.closed) return;
     const path = this.transcriptPath;
     if (!path) return;
     // A read of an earlier session that still runs must not hold back the read of this one.
-    if (this.agyMetaBusy && this.agyMetaPath === path) return;
+    if (this.sessionMetaBusy && this.sessionMetaPath === path) return;
     const machine = target?.machine ?? null;
-    this.agyMetaBusy = true;
-    this.agyMetaPath = path;
+    this.sessionMetaBusy = true;
+    this.sessionMetaPath = path;
     cx.spawn(async (spawnCx) => {
       try {
-        const readMeta = target?.agent === "claude" ? readClaudeSessionMeta : readAgySessionMeta;
-        const meta = await readMeta({ transcriptPath: path, machine });
+        const meta = await readClaudeSessionMeta({ transcriptPath: path, machine });
         if (this.closed || this.transcriptPath !== path) return;
-        const prev = JSON.stringify(this.agySessionMeta);
+        const prev = JSON.stringify(this.sessionMeta);
         const next = JSON.stringify(meta);
         if (prev !== next) {
-          this.agySessionMeta = meta;
+          this.sessionMeta = meta;
           spawnCx.notify();
         }
-      } catch { /* ignore unreadable agy session cache */ } finally {
-        if (this.agyMetaPath === path) this.agyMetaBusy = false;
+      } catch { /* ignore unreadable session cache */ } finally {
+        if (this.sessionMetaPath === path) this.sessionMetaBusy = false;
       }
     });
   }
@@ -4924,18 +4920,18 @@ export default class ChatPane extends View {
     this.lastHairline = fm.hairline;
 
     const colors = c.hasChat ? null : harnessColors(target?.agent, t);
-    const agyMeta = isCurrentTarget && (target?.agent === "agy" || target?.agent === "claude") ? this.agySessionMeta : null;
-    const model = isCurrentTarget ? (this.parser.model || agyMeta?.model || null) : null;
+    const sessionMeta = isCurrentTarget && target?.agent === "claude" ? this.sessionMeta : null;
+    const model = isCurrentTarget ? (this.parser.model || sessionMeta?.model || null) : null;
     const modelProvider = isCurrentTarget ? this.parser.modelProvider : null;
     const modelId = isCurrentTarget ? this.parser.modelId : null;
-    const thinkingLevel = isCurrentTarget ? (this.parser.thinkingLevel || agyMeta?.effort || null) : null;
+    const thinkingLevel = isCurrentTarget ? (this.parser.thinkingLevel || sessionMeta?.effort || null) : null;
     const rawUsage = isCurrentTarget ? this.parser.usageSummary() : null;
-    const usage = rawUsage && agyMeta
+    const usage = rawUsage && sessionMeta
       ? {
         ...rawUsage,
-        contextWindow: rawUsage.contextWindow ?? agyMeta.contextWindow ?? null,
-        costUsd: rawUsage.costUsd > 0 ? rawUsage.costUsd : (agyMeta.costUsd ?? 0),
-        hasUsage: rawUsage.hasUsage || (typeof agyMeta.costUsd === "number" && agyMeta.costUsd > 0),
+        contextWindow: rawUsage.contextWindow ?? sessionMeta.contextWindow ?? null,
+        costUsd: rawUsage.costUsd > 0 ? rawUsage.costUsd : (sessionMeta.costUsd ?? 0),
+        hasUsage: rawUsage.hasUsage || (typeof sessionMeta.costUsd === "number" && sessionMeta.costUsd > 0),
       }
       : rawUsage;
     const hasPaneHeader = !this.isCheck && layoutUsesPaneLocal(layout());

@@ -563,3 +563,36 @@ test("Claude Code terminal with a desktop-chat record wins over the process fall
   assert.equal(missingRec.path, null);
   assert.equal(missingRec.guessed, false);
 });
+
+test("Claude Code fallback recognizes claude3 slot process and rejects unknown claude4 process", async (t) => {
+  if (process.platform !== "linux") return;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "chat-claude3-proc-"));
+  const claudeRoot = path.join(tmp, ".claude");
+  const sid3 = "33333333-3333-4333-8333-333333333333";
+  const sid4 = "44444444-4444-4444-8444-444444444444";
+  const file3 = writeClaudeSession(claudeRoot, "-repo", sid3, "slot three");
+  writeClaudeSession(claudeRoot, "-repo", sid4, "slot four");
+
+  const proc3 = await spawnFakeProc("claude3");
+  const proc4 = await spawnFakeProc("claude4");
+  t.after(() => {
+    for (const p of [proc3, proc4]) {
+      try { p.kill(); } catch { /* ignore */ }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  writeClaudePidRecord(claudeRoot, proc3.pid, sid3, procStarttime(proc3.pid));
+  writeClaudePidRecord(claudeRoot, proc4.pid, sid4, procStarttime(proc4.pid));
+
+  const env = { HOME: tmp, CLAUDE_CONFIG_DIR: "" };
+  const shellPid = String(process.pid);
+
+  const r3 = runReader(["--agent", "claude", "--pid", String(proc3.pid), "--shell-pid", shellPid], env);
+  assert.equal(r3.ok, true);
+  assert.equal(r3.path, file3);
+  assert.equal(r3.guessed, true);
+
+  const r4 = runReader(["--agent", "claude", "--pid", String(proc4.pid), "--shell-pid", shellPid], env);
+  assert.equal(r4.ok, true);
+  assert.equal(r4.path, null);
+});

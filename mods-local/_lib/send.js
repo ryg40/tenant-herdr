@@ -5,7 +5,7 @@ export const DELIVERY_UNCONFIRMED_LINE =
   "Delivery is not confirmed. Look at the terminal before you send again.";
 export const AGENT_CHANGED_LINE = "The agent's state changed before the message went in. Message not sent.";
 export const HC_UPDATE_LINE =
-  "This hc cannot check the chat's send conditions. Update herdr-core, then send again. Message not sent.";
+  "Guarded send needs a current tenant-herdr-core. Otherwise send in the terminal. Message not sent.";
 export const CORE_UPDATE_LINE = "The core cannot check the chat's send conditions yet. Message not sent.";
 
 // The states that `hc send --if` takes. Each send also names the app and, when the agent reports

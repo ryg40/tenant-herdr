@@ -32,12 +32,14 @@ FILES = (
     ("usage", SHARED, "usage.json"),
     ("usage-1", SHARED, "usage-1.json"),
     ("usage-2", SHARED, "usage-2.json"),
+    ("usage-3", SHARED, "usage-3.json"),
     ("rate-limits", SHARED, "rate-limits.json"),
     ("rate-limits-1", SHARED, "rate-limits-1.json"),
     ("rate-limits-2", SHARED, "rate-limits-2.json"),
+    ("rate-limits-3", SHARED, "rate-limits-3.json"),
     ("codex", SHARED, "codex-usage.json"),
     ("copilot", SHARED, "copilot-usage.json"),
-    ("antigravity", SHARED, "antigravity-usage.json"),
+    ("google", SHARED, "antigravity-usage.json"),
     ("openrouter", SHARED, "openrouter-usage.json"),
 )
 # Plain names only: no separator and no "..", so no path leaves the two folders.
@@ -65,7 +67,7 @@ MAX_DURATION_MS = 2 * 60 * 60 * 1000
 ISO_TIME = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?(?:Z|[+-]([0-9]{2}):([0-9]{2}))")
 ACCOUNT_HASH = re.compile(r"[0-9a-f]{12}")
 # The fixed labels and ids of sources.js. Keep them the same there.
-SLOTS = {"1", "2"}
+SLOTS = {"1", "2", "3"}
 CLAUDE_KINDS = {"session", "weekly_all", "weekly_scoped"}
 CLAUDE_MODELS = {"opus", "sonnet", "fable"}
 CODEX_PROVIDER = re.compile(r"openai-codex(?:-([1-9][0-9]{0,2}))?")
@@ -75,7 +77,7 @@ CODEX_PLANS = {"free", "go", "plus", "pro", "pro_lite", "team", "business", "ent
 COPILOT_STATES = {"ok", "error", "absent"}
 COPILOT_WINDOWS = {"premium", "chat", "compl"}
 COPILOT_PLAN = re.compile(r"[a-z_]{1,40}")
-ANTIGRAVITY_WINDOWS = {"5h", "7d"}
+GOOGLE_WINDOWS = {"5h", "7d"}
 OPENROUTER_INTERVALS = {"daily", "weekly", "monthly"}
 # The whitespace that a model name may have around it: ASCII and the no-break space, as `ASCII_SPACE` of sources.js.
 # str.strip() with no argument and String.prototype.trim() remove different Unicode spaces, so neither runs.
@@ -269,14 +271,14 @@ def copilot_shape(v):
     )))
 
 
-def antigravity_shape(v):
+def google_shape(v):
     """antigravity-usage.json of ops-footer."""
     return fields(
         at=number(v.get("at"), EPOCH_MS),
         backoffAt=number(v.get("backoffAt"), EPOCH_MS),
         backoffUntil=number(v.get("backoffUntil"), EPOCH_MS),
         windows=items(v.get("windows"), 2, lambda w: fields(
-            name=label(w.get("name"), ANTIGRAVITY_WINDOWS),
+            name=label(w.get("name"), GOOGLE_WINDOWS),
             percent=number(w.get("percent"), PERCENT),
             resetsAt=number(w.get("resetsAt"), EPOCH_MS),
         )),
@@ -298,9 +300,9 @@ def openrouter_shape(v):
 
 SHAPES = {
     "store": store_shape,
-    "usage": usage_shape, "usage-1": usage_shape, "usage-2": usage_shape,
-    "rate-limits": session_shape, "rate-limits-1": session_shape, "rate-limits-2": session_shape,
-    "codex": codex_shape, "copilot": copilot_shape, "antigravity": antigravity_shape, "openrouter": openrouter_shape,
+    "usage": usage_shape, "usage-1": usage_shape, "usage-2": usage_shape, "usage-3": usage_shape,
+    "rate-limits": session_shape, "rate-limits-1": session_shape, "rate-limits-2": session_shape, "rate-limits-3": session_shape,
+    "codex": codex_shape, "copilot": copilot_shape, "google": google_shape, "openrouter": openrouter_shape,
 }
 assert list(SHAPES) == [key for key, _, _ in FILES]
 

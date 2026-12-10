@@ -22,7 +22,7 @@ const host = {
 };
 globalThis.__libChatReadHost = host;
 
-test("readTranscript runs chat_read.py as program text on another machine, passes agy pids, and refuses a missing reader", async (t) => {
+test("readTranscript runs chat_read.py as program text on another machine, passes claude pids, and refuses a missing reader", async (t) => {
   registerHooks({
     resolve(specifier, context, nextResolve) {
       if (specifier === "herdr" && context.parentURL && context.parentURL.includes("/_lib/chat-read.js")) {
@@ -91,24 +91,24 @@ test("readTranscript runs chat_read.py as program text on another machine, passe
   const remoteExec = host.calls.find((c) => c[0] === "exec");
   assert.equal(remoteExec[3]?.on, "otherbox");
 
-  // Remote agy read passes --pid and --shell-pid alongside { on: machine }.
+  // Remote claude read passes --pid and --shell-pid alongside { on: machine }.
   host.calls = [];
   host.execFn = () => ({
     code: 0,
-    stdout: JSON.stringify({ ok: true, path: null, reason: "no_agy_session", lines: [], eof: true }),
+    stdout: JSON.stringify({ ok: true, path: null, reason: "no_claude_session", lines: [], eof: true }),
     stderr: "",
   });
-  const agyRes = await readTranscript({
-    agent: "agy",
+  const claudePidRes = await readTranscript({
+    agent: "claude",
     pid: 4242,
     shellPid: 4200,
     address: "t9",
     machine: "otherbox",
   });
-  assert.equal(agyRes.ok, true);
-  const agyExec = host.calls.find((c) => c[0] === "exec");
-  assert.equal(agyExec[2][agyExec[2].indexOf("--pid") + 1], "4242");
-  assert.equal(agyExec[2][agyExec[2].indexOf("--shell-pid") + 1], "4200");
+  assert.equal(claudePidRes.ok, true);
+  const claudePidExec = host.calls.find((c) => c[0] === "exec");
+  assert.equal(claudePidExec[2][claudePidExec[2].indexOf("--pid") + 1], "4242");
+  assert.equal(claudePidExec[2][claudePidExec[2].indexOf("--shell-pid") + 1], "4200");
 
   // Missing local chat_read.py: both remote and local reads fail cleanly instead of crashing.
   host.home = path.join(tmp, "missing-home");

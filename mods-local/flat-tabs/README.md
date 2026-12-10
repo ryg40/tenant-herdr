@@ -97,7 +97,7 @@ The rule is the one of the coordinator tile of `spaces-status`
 (`mods-local/_lib/coordinator.js`, see `mods-local/spaces-status/README.md`):
 the label `skill.role=coordinator` plus a running agent (a report that names an
 app, or a foreground program that the app's program table names as an agent,
-such as `claude`, `pi` or `agy`), the newest of two. Its tab is the tab of a
+such as `claude` or `pi`), the newest of two. Its tab is the tab of a
 pane that shows the terminal, else the tab of its `herdr.tab` label. The bar
 reads `terminals()` in each render, so the mark follows `Set`, a handoff and the
 end of the terminal at the next change of the terminal list. With no set
@@ -155,7 +155,7 @@ terminal pane in and out of chat mode (`chat-pane` in "Folded history" view, pai
 - **Target rule**: when the active tab is zoomed on a registered chat-mode pane (or focused on an
   unzoomed chat-mode pane), `flat-tabs.toggle-chat` flips back to its terminal pane (closing only
   the chat pane and restoring the tab's pre-flip pane count and zoom state). Otherwise it enters
-  chat mode on the focused live agent pane (Claude Code, Pi, or agy), else the first live agent
+  chat mode on the focused live agent pane (Claude Code or Pi), else the first live agent
   pane in the active tab, else switches to and enters chat mode on the active space's set
   coordinator pane (`skill.role=coordinator`). Tabs zoomed on a Desktop Chat pane stay untouched.
 - **Tab zoom label**: tabs zoomed into a registered chat-mode pane hide the trailing `Z` suffix;

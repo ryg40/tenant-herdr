@@ -41,12 +41,12 @@ export function claudeLifetimeMs(pollSeconds = CLAUDE_POLL_SECONDS) {
 export const CODEX_FLOOR_MS = 2 * 300_000 + 33_000;
 /** An account hash of a slot reading: 12 hex digits of a SHA-256. It is only compared, never shown. */
 const ACCOUNT_HASH = /^[0-9a-f]{12}$/;
-/** The footer runs `agy` one time in 5 minutes and keeps a reading for three poll periods. */
-export const ANTIGRAVITY_LIFETIME_MS = Math.max(3 * 5 * MINUTE, FLOOR_MS) + REFRESH_MS;
+/** The footer polls Google usage one time in 5 minutes and keeps a reading for three poll periods. */
+export const GOOGLE_LIFETIME_MS = Math.max(3 * 5 * MINUTE, FLOOR_MS) + REFRESH_MS;
 /** The footer polls OpenRouter one time in 5 minutes and keeps a reading for three poll periods (15 minutes). */
 export const OPENROUTER_LIFETIME_MS = Math.max(3 * 5 * MINUTE, FLOOR_MS) + REFRESH_MS;
-/** The footer's back-off after a sign-in request of `agy`. A longer back-off in the file does not hold. */
-const ANTIGRAVITY_BACKOFF_MS = 6 * HOUR;
+/** The footer's back-off after a sign-in request. A longer back-off in the file does not hold. */
+const GOOGLE_BACKOFF_MS = 6 * HOUR;
 /** A provider check older than this makes a saved period end `stale`. */
 const PERIOD_STALE_MS = DAY;
 
@@ -82,8 +82,15 @@ const resetTime = (ms, now) => (ms !== undefined && Math.abs(ms - now) <= RESET_
 
 /** The reader of the files, in the folder of the mod. It takes no argument: its list of files is fixed. */
 export const READER = "quota_read.py";
+/** The Claude account slots of `claude-account`. */
+export const CLAUDE_SLOTS = Object.freeze(["1", "2", "3"]);
 /** The keys of the files of quota_read.py. Any other key of its output is left. */
-export const FILE_KEYS = ["store", "usage", "usage-1", "usage-2", "rate-limits", "rate-limits-1", "rate-limits-2", "codex", "copilot", "antigravity", "openrouter"];
+export const FILE_KEYS = [
+  "store",
+  "usage", ...CLAUDE_SLOTS.map((slot) => `usage-${slot}`),
+  "rate-limits", ...CLAUDE_SLOTS.map((slot) => `rate-limits-${slot}`),
+  "codex", "copilot", "google", "openrouter",
+];
 
 /**
  * The files from the answer of quota_read.py: for each key, the checked fields of its file. The reader parses the
@@ -216,35 +223,35 @@ export function claudeAccount(usage, session, now, names) {
 }
 
 /**
- * The Claude rows. With the account store of `claude-account` (its `state.json` names slot 1 or 2), one row
- * per slot, `Claude1` and `Claude2`; `active` marks the slot of the last switch. Without it, one `Claude` row.
+ * The Claude rows. With the account store of `claude-account` (its `state.json` names slot 1, 2 or 3), one row
+ * per slot, `Claude1`, `Claude2` and `Claude3`; `active` marks the slot of the last switch. Without it, one `Claude` row.
  */
 export function claudeRows(files, now, options = {}) {
   const lifetime = claudeLifetimeMs(options?.claudePollSeconds);
   const store = record(files.store);
-  const active = store?.active === "1" || store?.active === "2" ? store.active : undefined;
+  const active = CLAUDE_SLOTS.includes(store?.active) ? store.active : undefined;
   const account = (usageKey, sessionKey) =>
     claudeAccount(claudeUsage(files[usageKey], now), claudeSession(files[sessionKey], now), now, [`${usageKey}.json`, `${sessionKey}.json`]);
   if (!active) {
     const a = account("usage", "rate-limits");
     return a ? [{ id: "claude", provider: "claude", label: "Claude", order: 900, state: "ok", lifetime, ...a }] : [];
   }
-  return ["1", "2"].flatMap((slot) => {
+  return CLAUDE_SLOTS.flatMap((slot) => {
     const a = account(`usage-${slot}`, `rate-limits-${slot}`);
     return a ? [{ id: `claude${slot}`, provider: "claude", label: `Claude${slot}`, order: 900 + Number(slot), state: "ok", active: slot === active, lifetime, ...a }] : [];
   });
 }
 
-// --- Antigravity: the shared reading of the footer -------------------------------------------------------------
+// --- Google: the shared reading of the footer ------------------------------------------------------------------
 
 /** `antigravity-usage.json` of the footer: `windows` with the remaining `percent`, `resetsAt` in epoch ms. */
-export function antigravityRows(file, now) {
+export function googleRows(file, now) {
   const v = record(file);
   if (!v) return [];
   const backoffAt = finite(v.backoffAt);
   const backoffUntil = finite(v.backoffUntil);
   // A back-off of the footer gives no row, as in the footer.
-  if (backoffAt !== undefined && backoffUntil !== undefined && backoffAt <= now && now < backoffUntil && backoffUntil - backoffAt <= ANTIGRAVITY_BACKOFF_MS) return [];
+  if (backoffAt !== undefined && backoffUntil !== undefined && backoffAt <= now && now < backoffUntil && backoffUntil - backoffAt <= GOOGLE_BACKOFF_MS) return [];
   const at = readingTime(v.at, now);
   if (at === undefined || now - at > MAX_AGE_MS) return [];
   const windows = [];
@@ -257,7 +264,7 @@ export function antigravityRows(file, now) {
   windows.sort((a, b) => (a.label === "5h" ? 0 : 1) - (b.label === "5h" ? 0 : 1));
   // An API-key sign-in has an empty reading: no account quota, no row.
   if (!windows.length) return [];
-  return [{ id: "antigravity", provider: "antigravity", label: "Antigravity", order: 1100, state: "ok", windows, checkedAt: at, lifetime: ANTIGRAVITY_LIFETIME_MS, sources: ["antigravity-usage.json"] }];
+  return [{ id: "google", provider: "google", label: "Google", order: 1100, state: "ok", windows, checkedAt: at, lifetime: GOOGLE_LIFETIME_MS, sources: ["antigravity-usage.json"] }];
 }
 
 // --- Codex and Copilot: the shared readings of the Claude Code status line -------------------------------------
@@ -455,7 +462,7 @@ export function chipText(label, level, remaining) {
 }
 
 /**
- * Every row in identity order: Codex accounts, Claude accounts, Copilot, Antigravity. An account with no
+ * Every row in identity order: Codex accounts, Claude accounts, Copilot, Google. An account with no
  * window and no error takes no row. Severity, percent and reset time never change the order.
  */
 export function buildRows(files, now, options = {}) {
@@ -463,7 +470,7 @@ export function buildRows(files, now, options = {}) {
     ...codexRows(files.codex, now),
     ...claudeRows(files, now, options),
     ...copilotRows(files.copilot, now),
-    ...antigravityRows(files.antigravity, now),
+    ...googleRows(files.google, now),
     ...openrouterRows(files.openrouter, now),
   ].filter((r) => r.state === "error" || r.windows.length);
   rows.sort((a, b) => a.order - b.order);
@@ -554,7 +561,7 @@ export function sourceNotes(rows) {
     { name: "Codex", text: has(/^codex\d+$/) ? "codex-usage.json" : "no shared reading" },
     { name: "Claude", text: has(/^claude\d?$/) ? "usage and rate-limits files" : "no shared reading" },
     { name: "Copilot", text: has(/^copilot$/) ? "copilot-usage.json" : "no shared reading" },
-    { name: "Antigravity", text: has(/^antigravity$/) ? "antigravity-usage.json" : "no shared reading" },
+    { name: "Google", text: has(/^google$/) ? "antigravity-usage.json" : "no shared reading" },
     { name: "OpenRouter", text: has(/^openrouter$/) ? "openrouter-usage.json" : "no shared reading" },
   ];
 }

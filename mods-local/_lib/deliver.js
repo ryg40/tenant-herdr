@@ -18,7 +18,6 @@ const STATES = ["idle", "working", "done"];
  * another session): null. A record of another session than the chat's: null.
  */
 export function deliveryPlan(target) {
-  if (target?.agent === "agy") return null;
   if (target?.status === "blocked") return null;
   const state = target?.reportedState;
   const app = target?.reportedApp;

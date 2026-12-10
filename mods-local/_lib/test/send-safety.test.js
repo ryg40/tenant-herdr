@@ -145,7 +145,7 @@ test("done goes with --if done, the app and the session record, and exit 10 or e
     assert.deepEqual(args.slice(args.indexOf("--")), ["--", "t8", "-x more"]);
     assert.equal(delivery.result.ok, false, `exit ${code}`);
     assert.equal(delivery.result.unconfirmed, false, `exit ${code}`);
-    // A refusal that tells the owner why (exit 2: an hc to update), in any words.
+    // A refusal that tells the owner why (exit 2: an hc without these options), in any words.
     assert.equal(typeof delivery.result.error, "string", `exit ${code}`);
     assert.ok(delivery.result.error.trim(), `exit ${code}`);
   }

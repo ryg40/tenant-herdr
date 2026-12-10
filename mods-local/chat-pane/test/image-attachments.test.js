@@ -146,8 +146,9 @@ test("a refusal sends nothing: wrong type, over 5 MB, a fourth image, a blocked 
   await sendImageMessage({ text: "Look", images: [img("a.png", { bytes: MAX_IMAGE_BYTES })], target: ready, canSend, send: at.send });
   assert.equal(at.sent.length, 1);
 
-  // Blocked, and agy (read only in the chat view): the send rules of the chat refuse it.
-  for (const t of [target({ state: "blocked" }), target({ agent: "agy" })]) {
+  // Blocked agent: the send rules of the chat refuse it.
+  {
+    const t = target({ state: "blocked" });
     const s = spies();
     const out = await sendImageMessage({
       text: "Look", images: [img("a.png")], target: t, canSend: () => deliveryPlan(t) !== null, put: s.put, send: s.send,

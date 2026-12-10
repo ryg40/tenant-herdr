@@ -233,21 +233,7 @@ test("a refused send shows no queued message", async () => {
   assert.equal(hcCount, 0);
   assert.equal(queue.size, 0);
 
-  // 2. Read-only agy target refused before send.
-  const agyTarget = { kind: "ready", address: "t2", agent: "agy", status: "idle", reportedState: "idle", reportedApp: "antigravity" };
-  const agyOut = await runGuardedQueuedSend({
-    queue,
-    canSendNow: deliveryPlan(agyTarget) !== null,
-    target: agyTarget,
-    text: "read only",
-    turns: parser.turns,
-    now: () => baseTs + 2000,
-    deliver: async () => ({ sent: true, result: { ok: true } }),
-  });
-  assert.equal(agyOut.queued, false);
-  assert.equal(queue.size, 0);
-
-  // 3. Async guard refusal during verify (session file changed / guessed) leaves no queued message.
+  // 2. Async guard refusal during verify (session file changed / guessed) leaves no queued message.
   const ready = claudeTarget({ state: "working" });
   const verifyFailed = await runGuardedQueuedSend({
     queue,

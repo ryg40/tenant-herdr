@@ -1,4 +1,4 @@
-// Terminal text color tables per agent harness (pi, claude, agy) for chat mode.
+// Terminal text color tables per agent harness (pi, claude) for chat mode.
 // Chat mode uses these for conversation content (owner block, reply Markdown, tool chips/output,
 // thinking blocks, headings, inline code, links, accent) while keeping app theme() tokens for
 // frame chrome (borders, backgrounds, buttons) so hairline and pill looks stay intact.
@@ -32,19 +32,6 @@ export const HARNESS_COLORS = Object.freeze({
     mdLink: "#b1b9f9",
     accent: "#d77757",
   }),
-  // agy (Antigravity CLI) bundled Material Dark palette (jetski/cli/render/render.palettes in agy binary).
-  agy: Object.freeze({
-    userText: "#e8eaed",
-    userBg: "#282a2d",
-    assistantText: "#e8eaed",
-    toolTitle: "#e8eaed",
-    toolOutput: "#bdc1c6",
-    thinkingText: "#9aa0a6",
-    mdHeading: "#fdd663",
-    mdCode: "#d7aefb",
-    mdLink: "#8ab4f8",
-    accent: "#8ab4f8",
-  }),
 });
 
 export function normalizeHarness(agent) {
@@ -52,7 +39,6 @@ export function normalizeHarness(agent) {
   const key = agent.trim().toLowerCase();
   if (key === "pi") return "pi";
   if (key === "claude" || key === "claude-code") return "claude";
-  if (key === "agy" || key === "antigravity") return "agy";
   return null;
 }
 

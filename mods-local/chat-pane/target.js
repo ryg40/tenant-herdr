@@ -45,7 +45,6 @@ export const PI_RECORD_UNVERIFIED_LINE = "This Pi terminal reports a session tha
 export function agentDisplayName(kind) {
   if (kind === "claude") return "Claude Code";
   if (kind === "pi") return "Pi";
-  if (kind === "agy") return "agy";
   return "Agent";
 }
 
@@ -338,7 +337,6 @@ export function resolveBoundTarget(binding, {
   terminals = [],
   panes = [],
   agents = [],
-  allowAgy = false,
   expectedPaneId = null,
 } = {}) {
   if (!binding || binding.mode === "none") {
@@ -407,7 +405,7 @@ export function resolveBoundTarget(binding, {
   const meta = terminalSessionMeta(terminal, pane, agent);
   const { machine, bare, status } = meta;
   const name = terminalDisplayName(terminal, pane, agent, address);
-  const kind = liveTerminalKind(terminal, { allowAgy });
+  const kind = liveTerminalKind(terminal);
   const program = terminal.program ?? agent?.program ?? pane?.program ?? null;
 
   if (!kind || (menu && kind !== binding.ref.agent)) {

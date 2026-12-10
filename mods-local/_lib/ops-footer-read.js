@@ -1,15 +1,14 @@
 // Host bridge for ops-footer data in chat mode: reads ops-footer settings, Git repository facts,
-// and optional agy session metadata cache on the terminal's machine (using `{ on: machine }` for
+// and Claude Code session metadata cache on the terminal's machine (using `{ on: machine }` for
 // remote terminals). Never called while checking() is true, and never writes any file.
 import { exec, home, readTextFile } from "herdr";
 import {
   DEFAULT_OPS_FOOTER_SETTINGS,
-  agyConversationIdFromPath,
   claudeSessionIdFromPath,
   mergeAnthropicUsagePollSeconds,
   mergeOpsFooterSettings,
-  parseAgySessionMeta,
   parseGitPorcelainV2,
+  parseSessionMeta,
   parseWorktreeCount,
 } from "./ops-footer.js";
 
@@ -104,17 +103,6 @@ export async function readGitInfo({ cwd = null, machine = null } = {}) {
 }
 
 /**
- * Reads optional agy session metadata cache (`.cache/claude-pi-footer/agy-session-<id>.json`)
- * when an agy transcript path names a validated conversation ID. Never throws.
- */
-export async function readAgySessionMeta({ transcriptPath = null, machine = null } = {}) {
-  const id = agyConversationIdFromPath(transcriptPath);
-  if (!id) return null;
-  const raw = await readHomeFile(`.cache/claude-pi-footer/agy-session-${id}.json`, machine);
-  return parseAgySessionMeta(raw);
-}
-
-/**
  * Reads the session cache of the Claude Code status line of the kit
  * (`.cache/claude-pi-footer/session-<id>.json`) on the terminal's machine. Only the context window
  * size is used: Claude Code gives it to its status line and writes it to no other file. Never throws.
@@ -123,6 +111,6 @@ export async function readClaudeSessionMeta({ transcriptPath = null, machine = n
   const id = claudeSessionIdFromPath(transcriptPath);
   if (!id) return null;
   const raw = await readHomeFile(`.cache/claude-pi-footer/session-${id}.json`, machine);
-  const meta = parseAgySessionMeta(raw);
+  const meta = parseSessionMeta(raw);
   return meta && meta.contextWindow ? { contextWindow: meta.contextWindow } : null;
 }

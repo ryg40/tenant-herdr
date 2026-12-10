@@ -1,5 +1,4 @@
-// Pure transcript parser and display formatters for Claude Code and Pi JSONL session files, and
-// the transcript_full.jsonl log of an agy (Antigravity CLI) conversation.
+// Pure transcript parser and display formatters for Claude Code and Pi JSONL session files.
 // No import from "gpui-kit", "gpui-base", or "herdr", so Node tests run it directly.
 
 const HC_FROM_RE = /^<hc\s+from="([^"]+)"[^>]*>/;
@@ -23,18 +22,11 @@ const FILE_WRITE_TOOLS = new Set([
   "edit", "write", "multiedit", "notebookedit", "edit_file", "write_file",
   "replace_file_content", "multi_replace_file_content",
 ]);
-// agy 1.5.20 rows: one for each step of the conversation, in order, written once.
-const AGY_ROW_TYPES = new Set(["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"]);
-// Greedy: a typed prompt can hold the closing tag itself.
-const AGY_REQUEST_RE = /<USER_REQUEST>([\s\S]*)<\/USER_REQUEST>/;
-const AGY_RESULT_HEAD_RE = /^(?:(?:Created|Completed) At: [^\n]*\n)+/;
-const AGY_FAILED_RE = /ERROR|FAIL|CANCEL|ABORT/i;
 
 // Structured user-question tools across supported harnesses.
 const QUESTION_TOOLS = Object.freeze({
   AskUserQuestion: "claude",
   ask_user_question: "pi",
-  ask_question: "agy",
 });
 
 const QUESTION_CANCEL_RE = /^\s*(?:User declined to answer|The user doesn't want to proceed|User rejected|Cancelled|Canceled)\b/i;
@@ -286,7 +278,7 @@ function applyQuestionResult(question, { toolUseResult = null, details = null, i
     return;
   }
 
-  // Fallback: text envelope or plain result (e.g. agy or multi-result user entry).
+  // Fallback: text envelope or plain result (e.g. multi-result user entry).
   if (QUESTION_CANCEL_RE.test(text)) {
     question.state = "cancelled";
     question.answers = [];
@@ -978,7 +970,6 @@ export class TranscriptParser {
     this.toolTurnById = new Map();
     this.claudeMessages = new Map();
     this.piMessages = new Map();
-    this.agyOpenCalls = [];
     this.openNoIdAttempt = null;
     this.usageByKey = new Map();
     this.usageTotals = {
@@ -1555,11 +1546,6 @@ export class TranscriptParser {
       this.consumeClaudeAssistant(d);
       return;
     }
-    if (AGY_ROW_TYPES.has(type) && Number.isInteger(d.step_index)) {
-      this.format = "agy";
-      this.consumeAgyRow(d);
-      return;
-    }
     // Known metadata/system entry types in Claude Code or Pi: ignore without error.
   }
 
@@ -1765,89 +1751,6 @@ export class TranscriptParser {
       this.syncTurnBlockCount(turn);
     }
     this.noteNoIdRecord(turn, msgId, msg.stop_reason, firstItem, reply);
-  }
-
-  // A row of an agy transcript_full.jsonl. A USER_INPUT holds the typed text in <USER_REQUEST>. A
-  // PLANNER_RESPONSE holds the text of the model and its tool_calls, which have no IDs: the next
-  // GENERIC row holds the result of the oldest open call. A SYSTEM_MESSAGE (the text of a hook, the
-  // message of a subagent) is neither a prompt of the owner nor a reply.
-  consumeAgyRow(d) {
-    const ts = parseTimestamp(d.created_at);
-    this.noteSessionTime(ts);
-    const content = typeof d.content === "string" ? d.content : "";
-    const failed = typeof d.status === "string" && AGY_FAILED_RE.test(d.status);
-    if (d.type === "USER_INPUT") {
-      // A call with no result before the next prompt keeps no claim on a later result.
-      this.agyOpenCalls = [];
-      const request = AGY_REQUEST_RE.exec(content);
-      const text = (request ? request[1] : content).trim();
-      if (text) {
-        this.contextEstimates.prompt += estimateTextTokens(text);
-        this.startUserTurn(text, ts);
-      }
-      return;
-    }
-    if (d.type === "GENERIC") {
-      const call = this.agyOpenCalls.shift();
-      if (!call) return;
-      const turn = this.toolTurnById.get(call.id) || this.ensureTurn(ts);
-      const output = content.replace(AGY_RESULT_HEAD_RE, "");
-      const byteSize = contentByteSize(output);
-      this.contextEstimates.tools += estimateTextTokens(output);
-      this.pushStep(turn, { kind: "result", at: ts, tool: call.tool, size: byteSize, isError: failed });
-      this.applyToolResultItem(turn, { id: call.id, tool: call.tool, content: output, isError: failed, ts, size: byteSize });
-      return;
-    }
-    if (d.type !== "PLANNER_RESPONSE") return;
-
-    const msgId = `agy:${d.step_index}`;
-    const turn = this.ensureTurn(ts);
-    this.touchEnd(turn, ts);
-    if (typeof d.model === "string" && d.model) {
-      if (this.model !== null && d.model !== this.model) this.clearContextForModelChange(null);
-      this.model = d.model;
-    }
-    if ("input_tokens" in d || "cache_read_tokens" in d || "output_tokens" in d) {
-      const input = finiteNumber(d.input_tokens);
-      const cacheRead = finiteNumber(d.cache_read_tokens);
-      const output = finiteNumber(d.output_tokens);
-      this.recordUsage(msgId, {
-        input,
-        output,
-        cacheRead,
-        cacheWrite: 0,
-        costUsd: 0,
-        contextTokens: contextTokensOf({ input, cacheRead, cacheWrite: 0, output }),
-        contextWindow: null,
-      }, turn);
-    }
-    if (!failed && typeof d.thinking === "string" && d.thinking.trim()) {
-      this.contextEstimates.think += estimateTextTokens(d.thinking);
-      this.pushThinkingItem(turn, d.thinking, msgId, ts);
-    }
-    const calls = failed || !Array.isArray(d.tool_calls) ? [] : d.tool_calls;
-    calls.forEach((call, k) => {
-      if (!call || typeof call !== "object") return;
-      const name = typeof call.name === "string" && call.name ? call.name : "tool";
-      const input = call.args && typeof call.args === "object" ? call.args : null;
-      const id = `${msgId}:${k}`;
-      if (this.toolItemsById.has(id)) return;
-      this.toolNames.set(id, name);
-      const arg = summarizeToolArgs(input);
-      this.contextEstimates.assistant += estimateTextTokens(name) + estimateContentTokens(input);
-      this.pushStep(turn, { kind: "call", at: ts, tool: name, arg });
-      this.pushToolCallItem(turn, { id, tool: name, input, arg, ts });
-      this.agyOpenCalls.push({ id, tool: name });
-    });
-    const text = content.trim();
-    if (!text || failed) return;
-    this.contextEstimates.assistant += estimateTextTokens(text);
-    this.pushAssistantTextItem(turn, text, msgId);
-    if (calls.length === 0) {
-      turn.reply = text;
-      turn.replyMsgId = msgId;
-      this.syncTurnBlockCount(turn);
-    }
   }
 
   consumePiMessage(d) {

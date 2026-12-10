@@ -819,7 +819,7 @@ function piPendingLines({ questions, extraAfter = [] } = {}) {
 }
 
 function targetOf(agent, over = {}) {
-  const app = agent === "claude" ? "claude-code" : agent === "pi" ? "pi" : "antigravity";
+  const app = agent === "claude" ? "claude-code" : agent === "pi" ? "pi" : "unknown";
   return {
     kind: "ready",
     address: "t8",
@@ -913,17 +913,6 @@ test("question key guard sends option keys only when all conditions hold, refuse
     ],
   }));
 
-  const agySnap = parseTranscript([
-    JSON.stringify({ type: "USER_INPUT", step_index: 0, created_at: "2026-11-30T10:00:00Z", content: "<USER_REQUEST>Ask</USER_REQUEST>" }),
-    JSON.stringify({
-      type: "PLANNER_RESPONSE",
-      step_index: 1,
-      created_at: "2026-11-30T10:00:01Z",
-      content: "",
-      tool_calls: [{ name: "ask_question", args: { questions: [{ question: "Pick?", options: ["Yes", "No"], is_multi_select: false }] } }],
-    }),
-  ]);
-
   const refusals = [
     ["not blocked (idle)", { target: targetOf("claude", { status: "idle", reportedState: "idle" }) }],
     ["report kind permission", { target: targetOf("claude", { report: { state: "blocked", kind: "permission", app: "claude-code" } }) }],
@@ -939,7 +928,6 @@ test("question key guard sends option keys only when all conditions hold, refuse
     ["interrupted session", { turns: interruptedSnap.turns }],
     ["multi-question form", { turns: multiQuestionSnap.turns, cardItemKey: multiQuestionSnap.turns[0].items[0].itemKey, cardCallId: "tu_q1" }],
     ["multi-select form", { target: targetOf("pi"), turns: multiSelectSnap.turns, cardItemKey: multiSelectSnap.turns[0].items[0].itemKey, cardCallId: "tc_q1" }],
-    ["unproven harness (agy)", { target: targetOf("agy"), turns: agySnap.turns, cardItemKey: agySnap.turns[0].items[0].itemKey, cardCallId: agySnap.turns[0].items[0].id }],
     ["out-of-range option index", { optionIndex: 5 }],
     ["second click while in flight", { inFlight: true }],
   ];
@@ -1394,7 +1382,7 @@ test("proven key sequences for multi-question and multi-select forms on Claude C
     );
   }
 
-  // Unproven forms (>9 options, 0 options, empty multi-select pick, agy multi-question) send nothing and stay read-only.
+  // Unproven forms (>9 options, 0 options, empty multi-select pick) send nothing and stay read-only.
   const tenOptionsSnap = parseTranscript(claudePendingLines({
     questions: [{
       question: "Pick one?",

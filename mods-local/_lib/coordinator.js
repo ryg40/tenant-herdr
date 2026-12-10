@@ -34,8 +34,8 @@ export function terminalSpace(terminal) {
 
 // The agents of the app's program table (defaults/programs.json, the entries with `run`, which
 // knownAgents() lists). Before the first report of an agent, the app names the program of a
-// terminal from its foreground argv (src/programs.rs, `resolve`: `claude`, `node .../pi`, `agy`
-// is `antigravity`) and sets `program.key`; `program.agent` is true only after a report names an app.
+// terminal from its foreground argv (src/programs.rs, `resolve`: `claude`, `node .../pi`, etc.)
+// and sets `program.key`; `program.agent` is true only after a report names an app.
 const AGENT_PROGRAMS = new Set([
   "claude", "codex", "pi", "pig", "opencode", "cursor", "copilot", "amp", "grok", "dsh-tui",
   "goose", "antigravity", "kimi", "kiro", "hermes", "qoder", "crush", "gemini", "omp",

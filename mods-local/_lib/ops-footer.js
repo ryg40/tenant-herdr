@@ -32,11 +32,9 @@ export const CONTEXT_LABELS = Object.freeze([
   ["free", "fr", "F"],
 ]);
 
-const ANTIGRAVITY_MODES = new Set(["auto", "on", "off"]);
+const USAGE_MODES = new Set(["auto", "on", "off"]);
 const VALID_EFFORTS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-const AGY_MODEL_RE = /^[A-Za-z0-9._:/-]{1,120}$/;
-const AGY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
-const AGY_PATH_RE = /\/brain\/([A-Za-z0-9._-]+)\/\.system_generated\/logs\/transcript_full\.jsonl$/;
+const SESSION_MODEL_RE = /^[A-Za-z0-9._:/-]{1,120}$/;
 
 /**
  * Ops-footer color palette: maps semantic kinds to close app theme tokens with exact
@@ -113,7 +111,7 @@ export function parseOpsFooterSettings(raw) {
   }
   if (Object.hasOwn(obj, "antigravityUsage")) {
     const v = obj.antigravityUsage;
-    if (typeof v === "string" && ANTIGRAVITY_MODES.has(v)) {
+    if (typeof v === "string" && USAGE_MODES.has(v)) {
       out.antigravityUsage = v;
     }
   }
@@ -151,18 +149,6 @@ export function mergeAnthropicUsagePollSeconds(globalRaw, profileRaw) {
 }
 
 /**
- * Extracts a validated agy conversation ID from its `transcript_full.jsonl` path, or null.
- */
-export function agyConversationIdFromPath(transcriptPath) {
-  if (typeof transcriptPath !== "string" || !transcriptPath) return null;
-  const m = AGY_PATH_RE.exec(transcriptPath);
-  if (!m) return null;
-  const id = m[1];
-  if (!AGY_ID_RE.test(id) || id.includes("..")) return null;
-  return id;
-}
-
-/**
  * The session ID of a Claude Code transcript path (`.../<id>.jsonl`), or null. The ID becomes a
  * part of a file name, so only the characters of the status line cache name pass.
  */
@@ -173,10 +159,10 @@ export function claudeSessionIdFromPath(transcriptPath) {
 }
 
 /**
- * Validates an untrusted agy session metadata cache file (`agy-session-<id>.json`).
+ * Validates an untrusted session metadata cache file (`session-<id>.json`).
  * Returns null if damaged or empty; never throws.
  */
-export function parseAgySessionMeta(raw) {
+export function parseSessionMeta(raw) {
   const obj = asPlainObject(raw);
   if (!obj) return null;
   const meta = {};
@@ -195,7 +181,7 @@ export function parseAgySessionMeta(raw) {
   if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0 && cost <= 100_000) {
     meta.costUsd = cost;
   }
-  if (typeof obj.model === "string" && AGY_MODEL_RE.test(obj.model.trim())) {
+  if (typeof obj.model === "string" && SESSION_MODEL_RE.test(obj.model.trim())) {
     meta.model = obj.model.trim();
   }
   return Object.keys(meta).length > 0 ? meta : null;
@@ -211,7 +197,7 @@ function isQuotaAlertRow(row) {
 /**
  * Applies `antigravityUsage` and `maximumRows` budget to quota rows from `buildRows()`.
  * Follows `extensions/ops-footer/render.ts`:
- * - `antigravityUsage === "off"` omits the Antigravity row.
+ * - `antigravityUsage === "off"` omits the Google quota row.
  * - `maximumRows - 3` quota slots are available (3 fixed rows: model, location, context bar).
  * - Alerts stay first, then logged-in rows, then `no login` rows drop first.
  * - Kept rows preserve identity order; `overflow` counts dropped accounts for the dim `+N` tail.
@@ -220,7 +206,7 @@ export function selectFooterQuotaRows(rows, rawSettings = DEFAULT_OPS_FOOTER_SET
   const cfg = { ...DEFAULT_OPS_FOOTER_SETTINGS, ...(rawSettings || {}) };
   const list = Array.isArray(rows) ? rows.filter((r) => r && typeof r === "object") : [];
   const filtered = cfg.antigravityUsage === "off"
-    ? list.filter((r) => r.provider !== "antigravity")
+    ? list.filter((r) => r.provider !== "google")
     : list;
 
   const maxRows = typeof cfg.maximumRows === "number" && Number.isFinite(cfg.maximumRows)
@@ -272,7 +258,6 @@ export function parseModelIdentity({ model = null, modelProvider = null, modelId
     return { provider: raw.slice(0, slash), model: raw.slice(slash + 1) };
   }
   if (agent === "claude") return { provider: "anthropic", model: raw };
-  if (agent === "agy") return { provider: "antigravity", model: raw };
   return { provider: null, model: raw };
 }
 

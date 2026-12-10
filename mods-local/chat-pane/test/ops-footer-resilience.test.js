@@ -13,7 +13,7 @@ import {
   buildContextBarModel,
   mergeOpsFooterSettings,
   claudeSessionIdFromPath,
-  parseAgySessionMeta,
+  parseSessionMeta,
   selectFooterQuotaRows,
 } from "../../_lib/ops-footer.js";
 import { READER, buildRows, readerFiles } from "../../_lib/quota-sources.js";
@@ -48,7 +48,7 @@ test("damaged ops-footer settings and damaged cache files do not break the chat 
   const mergedWrongTypes = mergeOpsFooterSettings(null, readFileSync(profilePath, "utf8"));
   assert.deepEqual(mergedWrongTypes, DEFAULT_OPS_FOOTER_SETTINGS);
 
-  // Write damaged quota cache files beside one intact cache file, plus a damaged agy session cache.
+  // Write damaged quota cache files beside one intact cache file, plus a damaged session cache.
   const now = Date.UTC(2026, 10, 28, 12, 0, 0);
   writeFileSync(path.join(cacheDir, "codex-usage.json"), "{truncated json");
   writeFileSync(path.join(cacheDir, "copilot-usage.json"), '{"snapshot": "broken"}');
@@ -57,13 +57,13 @@ test("damaged ops-footer settings and damaged cache files do not break the chat 
     at: now - 60_000,
     limits: [{ kind: "session", percent: 25, resets_at: new Date(now + 3_600_000).toISOString() }],
   }));
-  const agyBadPath = path.join(cacheDir, "agy-session-conv1.json");
-  writeFileSync(agyBadPath, '{"context_window_size": NaN, "broken');
+  const sessionBadPath = path.join(cacheDir, "session-conv1.json");
+  writeFileSync(sessionBadPath, '{"context_window_size": NaN, "broken');
 
-  assert.equal(parseAgySessionMeta(readFileSync(agyBadPath, "utf8")), null);
+  assert.equal(parseSessionMeta(readFileSync(sessionBadPath, "utf8")), null);
   // The real cache files keep the status line input: the window size is under input.context_window.
-  assert.equal(parseAgySessionMeta({ version: 1, input: { context_window: { context_window_size: 200000 } } }).contextWindow, 200000);
-  assert.equal(parseAgySessionMeta({ version: 1, input: { context_window: { context_window_size: "200000" } } }), null);
+  assert.equal(parseSessionMeta({ version: 1, input: { context_window: { context_window_size: 200000 } } }).contextWindow, 200000);
+  assert.equal(parseSessionMeta({ version: 1, input: { context_window: { context_window_size: "200000" } } }), null);
   // The session ID becomes a file name on the machine of the terminal: no dot and no path part passes.
   assert.equal(claudeSessionIdFromPath("/c/projects/-p/abc-123_XYZ.jsonl"), "abc-123_XYZ");
   for (const bad of ["/c/projects/-p/..jsonl", "/c/projects/-p/a..b.jsonl", "/c/projects/-p/a.b.jsonl", "a b.jsonl", "/c/x.json"]) {
@@ -87,6 +87,61 @@ test("damaged ops-footer settings and damaged cache files do not break the chat 
   const bar = buildContextBarModel({ used: 12_500, window: null, estimates: null, widthPx: 500 });
   assert.equal(bar.knownWindow, false);
   assert.equal(bar.rightPercent, "");
+});
+
+test("chat footer reads Claude slot 3 with active 3 and survives damaged slot 3 files", (t) => {
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "chat-ops-footer-claude3-"));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+  const storeDir = path.join(scratch, ".local/state/claude-accounts");
+  const cacheDir = path.join(scratch, ".cache/claude-pi-footer");
+  mkdirSync(storeDir, { recursive: true });
+  mkdirSync(cacheDir, { recursive: true });
+
+  const now = Date.UTC(2026, 10, 28, 12, 0, 0);
+  const resetIso = new Date(now + 3_600_000).toISOString();
+  const resetSec = Math.floor((now + 3_600_000) / 1000);
+  writeFileSync(path.join(storeDir, "state.json"), JSON.stringify({ active: "3" }));
+  writeFileSync(path.join(cacheDir, "usage-1.json"), JSON.stringify({
+    at: now - 120_000,
+    limits: [{ kind: "session", percent: 10, resets_at: resetIso }],
+  }));
+  writeFileSync(path.join(cacheDir, "usage-2.json"), JSON.stringify({
+    at: now - 120_000,
+    limits: [{ kind: "session", percent: 20, resets_at: resetIso }],
+  }));
+  writeFileSync(path.join(cacheDir, "usage-3.json"), JSON.stringify({
+    at: now - 120_000,
+    limits: [{ kind: "session", percent: 30, resets_at: resetIso }],
+  }));
+  writeFileSync(path.join(cacheDir, "rate-limits-3.json"), JSON.stringify({
+    at: now - 30_000,
+    limits: { five_hour: { used_percentage: 35, resets_at: resetSec } },
+  }));
+
+  const stdout = execFileSync("python3", ["-I", READER_PATH], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: scratch },
+  });
+  const files = readerFiles(stdout);
+  assert.ok(files && typeof files === "object");
+  const rows = buildRows(files, now);
+  assert.deepEqual(rows.map((r) => [r.label, r.active]), [["Claude1", false], ["Claude2", false], ["Claude3", true]]);
+  assert.equal(rows[2].windows[0].remaining, 65);
+  const budgeted = selectFooterQuotaRows(rows, DEFAULT_OPS_FOOTER_SETTINGS);
+  assert.deepEqual(budgeted.rows.map((r) => r.label), ["Claude1", "Claude2", "Claude3"]);
+
+  // Damaged slot 3 cache files do not break Claude1 and Claude2.
+  writeFileSync(path.join(cacheDir, "usage-3.json"), "{truncated");
+  writeFileSync(path.join(cacheDir, "rate-limits-3.json"), "not json");
+  const damagedOut = execFileSync("python3", ["-I", READER_PATH], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: scratch },
+  });
+  const damagedFiles = readerFiles(damagedOut);
+  assert.ok(damagedFiles && typeof damagedFiles === "object");
+  const damagedRows = buildRows(damagedFiles, now);
+  assert.deepEqual(damagedRows.map((r) => r.label), ["Claude1", "Claude2"]);
 });
 
 test("contextStageForPercent switches stage word and mark states together at 60, 75, and 90 percent", () => {

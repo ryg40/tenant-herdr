@@ -55,7 +55,7 @@ export {
 //   * 1 single-select question: [digit]
 //   * 1 multi-select question: [...sortedDigits, "up", "enter"]
 //   * 2+ questions (single/multi mix): per question [digit] or [...sortedDigits, "tab"], then "enter"
-// Unproven harnesses (such as agy) and unproven forms (>9 options, 0 options, free text) stay read-only.
+// Unproven harnesses and unproven forms (>9 options, 0 options, free text) stay read-only.
 export const PROVEN_QUESTION_HARNESSES = Object.freeze(["pi", "claude"]);
 const PROVEN_SET = new Set(PROVEN_QUESTION_HARNESSES);
 

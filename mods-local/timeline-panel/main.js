@@ -1,4 +1,4 @@
-// Timeline panel: a right-rail timeline of prompts for the focused Claude Code, Pi, or agy session.
+// Timeline panel: a right-rail timeline of prompts for the focused Claude Code or Pi session.
 // Uses the shared reader bridge (../_lib/chat-read.js), transcript parser (../_lib/transcript.js),
 // Markdown helpers (../_lib/markdown.js), look.js (hairline vs pill), and fold.js (right-rail fold).
 import { View, div } from "gpui-kit";
@@ -48,9 +48,6 @@ const MISSING_REASON_TEXT = {
   claude_fallback_unsupported_system: "No Claude Code session record found, and process lookup is unavailable on this system. Install the desktop-chat hook.",
   no_pi_session: "No Pi session file found for this terminal.",
   ambiguous_pi_session: "More than one Pi session matches this folder.",
-  no_agy_session: "No agy session found for this terminal.",
-  no_agy_transcript: "No agy transcript yet for this conversation.",
-  agy_unsupported_system: "Reading agy sessions is supported on Linux only.",
 };
 
 function monoFont() {

@@ -268,64 +268,6 @@ test("after a change of the session file (/resume, fork, or new session in the t
   const targetB = makeRemoteClaude(sidB, fileB);
   await session.pollTarget(targetB, readTranscript);
   assert.deepEqual(session.rows().map((r) => promptPreview(r.turn).firstLine), ["New remote session B prompt"]);
-
-  // 3. agy session in one terminal: /fork (no transcript yet -> clears old rows), then fork writes,
-  //    then /resume switches the transcript file while target.key stays identical.
-  const writeAgy = (name, prompt, reply) => {
-    const file = path.join(tmp, `${name}.jsonl`);
-    fs.writeFileSync(file, [
-      JSON.stringify({ step_index: 1, type: "USER_INPUT", status: "DONE", created_at: "2026-11-29T12:10:00Z", content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>` }),
-      JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-29T12:10:02Z", model: "gemini-3.8-flash-low", output_tokens: 5, content: reply }),
-    ].join("\n") + "\n");
-    return file;
-  };
-  const agyParent = writeAgy("agy-parent", "Parent agy prompt", "Parent reply");
-  const agyFork = writeAgy("agy-fork", "Fork agy prompt", "Fork reply");
-  const agyResumed = writeAgy("agy-resumed", "Resumed agy prompt", "Resumed reply");
-
-  const agyTarget = resolveTimelineTarget({
-    focused: { terminal: "t2" },
-    terminals: [{
-      address: "t2",
-      state: "live",
-      pid: 2000,
-      created_ms: 1700000001000,
-      status: "idle",
-      foreground: { name: "agy", argv: ["agy"], pid: 2050 },
-    }],
-    lastAddress: session.lastAddress,
-  });
-
-  // Drive real chat_read.py against whichever file the agy process points to (same target.key!).
-  let activeAgyFile = agyParent;
-  const agyRead = async (req) => {
-    if (activeAgyFile === null) {
-      return { ok: true, path: null, reason: "no_agy_transcript", file_id: null, reset: false, offset: 0, size: 0, eof: true, lines: [] };
-    }
-    const args = ["-I", READER_FILE, "--file", activeAgyFile, "--offset", String(req.offset || 0)];
-    if (req.path) args.push("--path", req.path);
-    if (req.fileId) args.push("--file-id", req.fileId);
-    return JSON.parse(execFileSync("python3", args, { encoding: "utf-8" }).trim());
-  };
-
-  await session.pollTarget(agyTarget, agyRead);
-  assert.deepEqual(session.rows().map((r) => promptPreview(r.turn).firstLine), ["Parent agy prompt"]);
-
-  // Right after /fork, before a prompt: reader reports no_agy_transcript -> zero rows of parent remain.
-  activeAgyFile = null;
-  await session.pollTarget(agyTarget, agyRead);
-  assert.deepEqual(session.rows(), []);
-
-  // After the first prompt in the fork: shows only the fork's row.
-  activeAgyFile = agyFork;
-  await session.pollTarget(agyTarget, agyRead);
-  assert.deepEqual(session.rows().map((r) => promptPreview(r.turn).firstLine), ["Fork agy prompt"]);
-
-  // After /resume to another conversation in the same agy process: chat_read.py sees path change,
-  // resets to offset 0, and the panel shows zero rows from the fork or parent.
-  activeAgyFile = agyResumed;
-  await session.pollTarget(agyTarget, agyRead);
-  assert.deepEqual(session.rows().map((r) => promptPreview(r.turn).firstLine), ["Resumed agy prompt"]);
 });
 
 test("a read that started before two session switches adds no row and keeps the offset", async () => {

@@ -7,7 +7,7 @@ and its chat mode share one 30 px header bar and flip between each other in one 
 ## What it does
 
 - **Chat button (on a live agent terminal pane)**: appears on the right of the header for every
-  live Claude Code, Pi, or agy terminal pane. Clicking **Chat** splits `chat-pane`
+  live Claude Code or Pi terminal pane. Clicking **Chat** splits `chat-pane`
   (`chatMode: true`) off that terminal pane and zooms it (`pane.split` + `pane.zoom`) so chat mode
   fills the tab area in place.
 - **Terminal button (on a chat-mode pane)**: appears in the same right-hand slot when viewing a

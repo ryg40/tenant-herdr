@@ -648,6 +648,52 @@ mod tests {
     }
 
     #[test]
+    fn recorded_split_and_multi_line_frames_replay_every_status_message() {
+        use base64::Engine as _;
+
+        let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/eventlines-split-frames.json")).unwrap();
+        let target = fixture["target_address"].as_str().unwrap();
+        let expected: Vec<String> = fixture["expected_msgs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        let frames: Vec<Vec<u8>> = fixture["frames_base64"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| base64::engine::general_purpose::STANDARD.decode(v.as_str().unwrap()).unwrap())
+            .collect();
+
+        let split_frames = frames.iter().filter(|f| f.last().is_some_and(|&b| b != b'\n')).count();
+        let multi_line_frames = frames.iter().filter(|f| f.iter().filter(|&&b| b == b'\n').count() > 1).count();
+        assert!(split_frames >= 50, "fixture must contain at least 50 split frames, got {split_frames}");
+        assert!(multi_line_frames >= 1, "fixture must contain at least 1 multi-line frame, got {multi_line_frames}");
+
+        let mut lines = EventLines::new(&fixture["snapshot"]);
+        let mut seen: Vec<String> = Vec::new();
+        for payload in &frames {
+            lines.push(payload);
+            let live = lines.live();
+            let msg = live["terminals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t["address"].as_str() == Some(target))
+                .and_then(|t| t["status"]["msg"].as_str());
+            if let Some(msg) = msg
+                && seen.last().map(String::as_str) != Some(msg)
+            {
+                seen.push(msg.to_owned());
+            }
+        }
+
+        assert_eq!(seen, expected);
+        assert!(lines.pending.is_empty(), "expected no trailing pending bytes, got {}", lines.pending.len());
+    }
+
+    #[test]
     fn a_seen_write_stays_known_under_a_later_lower_one() {
         let labels = |seq: u64, seen: &str| {
             format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "labels", "terminal": "t1", "data": {"labels": {"herdr.seen": seen}}}}))

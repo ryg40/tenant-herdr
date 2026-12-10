@@ -51,7 +51,6 @@ test("chat mode refuses sending to a blocked or read-only agent and never target
       terminals: [blockedTerm, claudeTerminal("t2", { state: "idle" })],
       panes,
       agents: [],
-      allowAgy: true,
       expectedPaneId: plan.props.termPane,
     });
     assert.equal(blockedTarget.kind, "ready");
@@ -67,41 +66,12 @@ test("chat mode refuses sending to a blocked or read-only agent and never target
     assert.equal(calls.length, 0);
   }
 
-  // Read-only agy terminal in chat mode: resolves for reading, but sending is refused.
-  const agyTarget = resolveBoundTarget(bindTarget({ propTerminal: "t3" }), {
-    terminals: [{
-      address: "t3",
-      state: "live",
-      pid: 300,
-      created_ms: 3000,
-      status: { state: "idle", app: "antigravity" },
-      report: { state: "idle", app: "antigravity" },
-      foreground: { argv: ["agy"], pid: 301 },
-    }],
-    panes: [{ pane: "p3", tab: "tab3", terminal: "t3" }],
-    agents: [],
-    allowAgy: true,
-    expectedPaneId: "p3",
-  });
-  assert.equal(agyTarget.kind, "ready");
-  const agyOut = await deliverChecked({
-    target: agyTarget,
-    text: "read only",
-    expect: EXPECT,
-    verify: async () => FILE,
-    current: () => agyTarget,
-    send: (address, text, condition) => sendMessage({ address, text, condition, hcFn }),
-  });
-  assert.equal(agyOut.sent, false);
-  assert.equal(calls.length, 0);
-
   // Ready bound terminal while another terminal (t2) is focused: sends only to bound t1.
   const liveTerms = [claudeTerminal("t1", { state: "idle" }), claudeTerminal("t2", { state: "idle" })];
   const readyTarget = resolveBoundTarget(binding, {
     terminals: liveTerms,
     panes,
     agents: [],
-    allowAgy: true,
     expectedPaneId: plan.props.termPane,
   });
   assert.equal(readyTarget.kind, "ready");
@@ -125,7 +95,6 @@ test("chat mode refuses sending to a blocked or read-only agent and never target
     terminals: liveTerms,
     panes: [{ pane: "p9", tab: "tab9", terminal: "t1" }],
     agents: [],
-    allowAgy: true,
     expectedPaneId: plan.props.termPane,
   });
   assert.equal(movedTarget.kind, "none");

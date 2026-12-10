@@ -72,7 +72,7 @@ export const ROLES = [
   {
     id: "coordinator",
     label: "Coordinator",
-    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "agy/neon"],
+    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon"],
   },
   {
     id: "researcher",
@@ -82,19 +82,20 @@ export const ROLES = [
   {
     id: "worker",
     label: "Worker",
-    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "agy/neon"],
+    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon"],
   },
   {
     id: "reviewer",
     label: "Reviewer",
-    models: ["Any", "claude/sonnet", "claude/opus", "codex/sol", "codex/astra", "codex/terra", "codex/luna", "agy/neon"],
+    models: ["Any", "claude/sonnet", "claude/opus", "codex/sol", "codex/astra", "codex/terra", "codex/luna", "google/neon"],
   },
 ];
 
 export const THINKING = {
   claude: ["Any", "low", "medium", "high", "xhigh", "max"],
   codex: ["Any", "minimal", "low", "medium", "high", "xhigh", "max"],
-  agy: ["Any", "low", "medium", "high", "xhigh", "max"],
+  // Pi offers only these levels for google-ai-ultra/gemini-4-neon (the same list as the helper herdr-role-set).
+  google: ["Any", "low", "medium", "high", "xhigh"],
   copilot: ["Any", ...KNOWN_THINKING_LEVELS],
 };
 
@@ -157,15 +158,15 @@ export const PALETTE = {
       swatchBg: "#2f4a37",
       swatchBorder: "#5ca674",
     },
-    agy: {
-      bg: "#2c394c",
-      border: "#557cb3",
-      activeBorder: "#6b93cc",
-      name: "#e4ecf6",
-      val: "#9ec0f2",
-      dot: "#6a9be0",
-      swatchBg: "#2f425c",
-      swatchBorder: "#6591cf",
+    google: {
+      bg: "#263f3d",
+      border: "#4a9690",
+      activeBorder: "#5bb0a9",
+      name: "#e2f3f1",
+      val: "#8fd6d0",
+      dot: "#5fc0b8",
+      swatchBg: "#2a4a47",
+      swatchBorder: "#5bb0a9",
     },
     copilot: {
       bg: "#3b304a",
@@ -226,7 +227,7 @@ export function providerOf(model) {
   const slash = model.indexOf("/");
   if (slash <= 0) return "any";
   const prefix = model.slice(0, slash);
-  return prefix === "claude" || prefix === "codex" || prefix === "agy" || prefix === "copilot" ? prefix : "any";
+  return prefix === "claude" || prefix === "codex" || prefix === "google" || prefix === "copilot" ? prefix : "any";
 }
 
 export function displayModelName(model) {
@@ -375,16 +376,22 @@ export function sanitizeRoles(raw, machineModels = null) {
 
 function cleanRoleEntry(role, entry, machineModels) {
   if (!role || !entry || typeof entry !== "object") return null;
-  const model = entry.model;
+  let model = entry.model;
   if (typeof model !== "string" || model === "Any") return null;
+  let thinking = entry.thinking;
+  // Saved agy/neon entries map to google/neon on read; max becomes xhigh (google ends at xhigh).
+  if (model === "agy/neon") {
+    model = "google/neon";
+    if (thinking === "max") thinking = "xhigh";
+  }
   const isFixed = role.models.includes(model);
   const isCopilot = !isFixed && isValidCopilotModel(model);
   if (!isFixed && !isCopilot) return null;
   const item = { model };
   const unavailable = isCopilot && isModelUnavailable(model, machineModels);
   const levels = unavailable ? THINKING.copilot : thinkingLevelsFor(model, machineModels);
-  if (typeof entry.thinking === "string" && entry.thinking !== "Any" && levels.includes(entry.thinking)) {
-    item.thinking = entry.thinking;
+  if (typeof thinking === "string" && thinking !== "Any" && levels.includes(thinking)) {
+    item.thinking = thinking;
   }
   return item;
 }
@@ -654,9 +661,9 @@ function formatHandoffFailure(result) {
 export const MAX_HANDOFF_COMMAND_LEN = 1000;
 
 // The whole form that `handoff_command()` of the helper builds. A coordinator follows any text after
-// the arguments as a note of the owner, so nothing else may stand there. An agy target holds its level
-// in the model. The names of the harnesses and of the roles are the helper's: a new one must not stop
-// the copy, so only their shape is checked. The level is a known word, so no one-word note passes as it.
+// the arguments as a note of the owner, so nothing else may stand there. The names of the harnesses
+// and of the roles are the helper's: a new one must not stop the copy, so only their shape is checked.
+// The level is a known word, so no one-word note passes as it.
 const HANDOFF_COMMAND = (() => {
   const name = "[a-z][a-z0-9-]*";
   const model = "[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*";

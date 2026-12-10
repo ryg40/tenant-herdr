@@ -128,7 +128,7 @@ export function isChatModeZoomedTab(tabId, rawPairs, paneList = []) {
   return Boolean(modeEntryForChatPane(rawPairs, zoomed.pane, panes));
 }
 
-/** Check whether a terminal pane runs a live supported chat agent (Claude Code, Pi, or agy). */
+/** Check whether a terminal pane runs a live supported chat agent (Claude Code or Pi). */
 export function canEnterChatMode(pane, terminalList = []) {
   if (!pane || typeof pane.pane !== "string" || !pane.terminal) {
     return { ok: false, reason: "Pane is not a terminal." };
@@ -138,7 +138,7 @@ export function canEnterChatMode(pane, terminalList = []) {
   if (!terminal || !isLiveTerminal(terminal)) {
     return { ok: false, reason: "Terminal is not live." };
   }
-  const kind = liveTerminalKind(terminal, { allowAgy: true });
+  const kind = liveTerminalKind(terminal);
   if (!kind) {
     return { ok: false, reason: "Terminal is not running a supported chat agent." };
   }
@@ -368,7 +368,7 @@ export function toggleChatTarget({
     }
   }
 
-  return { action: "none", reason: "Focus a Claude Code, Pi, or agy terminal to toggle chat mode." };
+  return { action: "none", reason: "Focus a Claude Code or Pi terminal to toggle chat mode." };
 }
 
 /** True when the active tab block in `root` uses `pane-local` as its pane header mod. */

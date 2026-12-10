@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import {
   ROLES,
+  spaceKey,
   readSpaceRoles,
   writeSpaceRoles,
   setRoleModel,
@@ -254,8 +255,8 @@ test("selecting a favorite changes only the active space's role set and starts n
   let favoriteCombo = {};
   favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "coordinator", "claude/fable"), "coordinator", "medium");
   favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "researcher", "claude/sonnet"), "researcher", "medium");
-  favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "worker", "agy/neon"), "worker", "xhigh");
-  favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "reviewer", "agy/neon"), "reviewer", "low");
+  favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "worker", "google/neon"), "worker", "xhigh");
+  favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "reviewer", "google/neon"), "reviewer", "low");
 
   let activeBeforeSelect = {};
   activeBeforeSelect = setRoleThinking(setRoleModel(activeBeforeSelect, "worker", "codex/astra"), "worker", "high");
@@ -329,9 +330,9 @@ test("selecting a favorite changes only the active space's role set and starts n
 });
 
 test("a damaged or oversized favorites value does not break the panel and never writes a damaged entry as a space's set", async () => {
-  const validA = { roles: { coordinator: { model: "claude/fable", thinking: "medium" }, worker: { model: "agy/neon", thinking: "xhigh" } } };
+  const validA = { roles: { coordinator: { model: "claude/fable", thinking: "medium" }, worker: { model: "google/neon", thinking: "xhigh" } } };
   const validCopilotUnavailable = { roles: { worker: { model: "copilot/removed-model", thinking: "high" } } };
-  const protoPoison = JSON.parse('{"roles":{"__proto__":{"model":"agy/neon"},"worker":{"model":"agy/neon"}}}');
+  const protoPoison = JSON.parse('{"roles":{"__proto__":{"model":"google/neon"},"worker":{"model":"google/neon"}}}');
 
   const damagedEntries = [
     null,
@@ -344,13 +345,13 @@ test("a damaged or oversized favorites value does not break the panel and never 
     { roles: {} },
     { roles: { coordinator: { model: "Any" } } },
     { roles: { coordinator: { model: "Any", thinking: "high" } } },
-    { roles: { unknownRole: { model: "claude/opus" }, worker: { model: "agy/neon" } } },
-    { roles: { researcher: { model: "agy/neon" } } }, // agy/neon is not valid for researcher
+    { roles: { unknownRole: { model: "claude/opus" }, worker: { model: "google/neon" } } },
+    { roles: { researcher: { model: "google/neon" } } }, // google/neon is not valid for researcher
     { roles: { coordinator: { model: "claude/opus", thinking: "minimal" } } }, // minimal is not valid for claude
     { roles: { worker: { model: "evil/cmd;rm" } } },
-    { roles: { worker: { model: "agy/neon", thinking: "turbo" } } },
-    { roles: { worker: { model: "agy/neon", extra: "bad" } } },
-    { roles: { worker: { model: "agy/neon" } }, extraTop: 1 },
+    { roles: { worker: { model: "google/neon", thinking: "turbo" } } },
+    { roles: { worker: { model: "google/neon", extra: "bad" } } },
+    { roles: { worker: { model: "google/neon" } }, extraTop: 1 },
     { roles: { worker: { model: "copilot/bad model!" } } },
     { roles: { worker: { model: `copilot/${"a".repeat(80)}` } } },
     protoPoison,
@@ -359,10 +360,13 @@ test("a damaged or oversized favorites value does not break the panel and never 
   // Build an oversized list with >MAX_FAVORITES valid distinct entries interleaved with damaged ones.
   const allValidDistinct = [];
   const levels = ["low", "medium", "high", "xhigh", "max"];
-  for (const coord of ["claude/opus", "claude/fable", "codex/sol", "codex/astra", "agy/neon"]) {
+  for (const coord of ["claude/opus", "claude/fable", "codex/sol", "codex/astra"]) {
     for (const lvl of levels) {
       allValidDistinct.push({ roles: { coordinator: { model: coord, thinking: lvl } } });
     }
+  }
+  for (const lvl of ["low", "medium", "high", "xhigh"]) {
+    allValidDistinct.push({ roles: { coordinator: { model: "google/neon", thinking: lvl } } });
   }
   const oversizedFavorites = [
     ...damagedEntries,
@@ -433,5 +437,40 @@ test("a damaged or oversized favorites value does not break the panel and never 
     const applied = readSpaceRoles(shared, "sp-active", machineModels);
     assert.deepEqual(applied, { worker: { model: "copilot/removed-model", thinking: "high" } });
     assert.equal(isModelUnavailable(applied.worker.model, machineModels), true);
+  });
+});
+
+test("saved agy/neon space sets and favorites map to google/neon on read, clamp max to xhigh, and collapse duplicates", () => {
+  const store = new Map([
+    [spaceKey("s1"), {
+      version: 1,
+      roles: {
+        worker: { model: "agy/neon", thinking: "max" },
+        reviewer: { model: "agy/neon", thinking: "high" },
+        reviewer2: { model: "google/neon", thinking: "low" },
+        reviewer3: { model: "claude/opus" },
+      },
+    }],
+    [FAVORITES_KEY, {
+      version: 1,
+      favorites: [
+        { roles: { worker: { model: "agy/neon", thinking: "max" }, reviewer: { model: "agy/neon", thinking: "low" }, reviewer2: { model: "google/neon", thinking: "high" } } },
+        { roles: { worker: { model: "google/neon", thinking: "xhigh" }, reviewer: { model: "google/neon", thinking: "low" } } },
+      ],
+    }],
+  ]);
+  const shared = (key) => store.get(key);
+
+  assert.deepEqual(readSpaceRoles(shared, "s1"), {
+    worker: { model: "google/neon", thinking: "xhigh" },
+    reviewer: { model: "google/neon", thinking: "high" },
+    reviewer2: { model: "claude/opus" },
+  });
+
+  const favorites = readFavorites(shared);
+  assert.equal(favorites.length, 1);
+  assert.deepEqual(favorites[0].roles, {
+    worker: { model: "google/neon", thinking: "xhigh" },
+    reviewer: { model: "google/neon", thinking: "low" },
   });
 });

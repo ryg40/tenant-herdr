@@ -11,7 +11,7 @@ import { READER, REFRESH_MS, buildRows, details, fillOf, layoutColumns, readerFi
 /** The chip states as theme tokens. The mod writes no color of its own. */
 const INK = { normal: "working", low: "blocked", exhausted: "ansi1", unavailable: "dim" };
 /** Providers whose row label uses the shared provider color; other providers keep `t.muted`. */
-const COLORED_PROVIDERS = new Set(["codex", "claude", "antigravity"]);
+const COLORED_PROVIDERS = new Set(["codex", "claude", "google"]);
 /** The space between the text and the edge of a chip. */
 const CHIP_PAD = 4;
 /** The longest run of the reader. */

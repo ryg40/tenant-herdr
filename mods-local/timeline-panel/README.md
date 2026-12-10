@@ -1,6 +1,6 @@
 # timeline-panel
 
-A right-rail mod that lists one row for each prompt of the focused agent session (Claude Code, Pi, or agy). It reads the session incrementally through the shared modules in `mods-local/_lib/` and keeps no copy of a reader.
+A right-rail mod that lists one row for each prompt of the focused agent session (Claude Code or Pi). It reads the session incrementally through the shared modules in `mods-local/_lib/` and keeps no copy of a reader.
 
 ## Install and add to a layout
 
@@ -34,13 +34,12 @@ A right-rail mod that lists one row for each prompt of the focused agent session
 
 - **Claude Code**: uses the `desktop-chat` OSC 7501 record (`claude-session.py` hook, see `mods-local/chat-pane/README.md`) or `props.file`.
 - **Pi**: uses the `desktop-chat` record of `pi-session.js`, a validated saved pane record, or an unambiguous session file for the terminal's folder.
-- **agy (Antigravity CLI)**: runs `mods/_lib/chat_read.py --agent agy --pid <foreground pid> --shell-pid <terminal pid>` on Linux only. After `/fork` or `/resume`, the reader switches to the new `transcript_full.jsonl` from offset 0 and clears rows from the old session. Defaults: a fork shows only its own prompts, and a subagent row does not open the subagent's log.
 - **Remote terminals**: for a terminal on another machine (`<machine>/<bare>`), `../_lib/chat-read.js` sends `mods/_lib/chat_read.py` as program text (`python3 -I -c`) with `{ on: machine }`, so the other machine needs `python3` on `PATH` and its session files under the account's standard roots.
 
 ## Props
 
 - `file` (optional string): path to a local JSONL transcript file to preview directly instead of following the focused terminal.
-- `agent` (optional string): `"claude"`, `"pi"`, or `"agy"` when using `file` (defaults to `"claude"`).
+- `agent` (optional string): `"claude"` or `"pi"` when using `file` (defaults to `"claude"`).
 
 ## Shared modules
 

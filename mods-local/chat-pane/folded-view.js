@@ -2096,7 +2096,7 @@ export function renderChatModeComposer(t, mono, m, {
   const sendBtnBg = sendActive ? solidBg : (c.hasChat ? c.secondary : withAlpha(solidBg, 0.28));
   const sendBtnFg = sendActive ? solidFg : (c.hasChat ? c.mutedForeground : solidFg);
   // The narrow-pane gutter and the hidden hint only with image input (its picker button takes
-  // the room); macOS, Windows and agy chats keep the composer and the send hint of 6c55e1f.
+  // the room); macOS and Windows chats keep the composer and the send hint of 6c55e1f.
   const hideHint = imageInput && paneWidth > 0 && paneWidth < 520;
   const wrapPadX = imageInput && paneWidth > 0 && paneWidth < 460 ? 10 : m.threadPadX;
   const imagesTray = hasImages
