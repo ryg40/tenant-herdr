@@ -85,12 +85,24 @@ export function foregroundAgentKind(terminal) {
   return kinds.size === 1 ? [...kinds][0] : null;
 }
 
-export function sessionAgentKind(key) {
-  return chatAgentKind(key);
+export function sessionAgentKind(key, { allowAgy = false } = {}) {
+  const chatKind = chatAgentKind(key);
+  if (chatKind) return chatKind;
+  if (allowAgy) {
+    switch (String(key ?? "").toLowerCase()) {
+      case "agy":
+      case "antigravity":
+      case "antigravity-cli":
+        return "agy";
+      default:
+        return null;
+    }
+  }
+  return null;
 }
 
 // Core can retain the launch argv after the agent exits. Never classify from it.
-export function liveTerminalKind(terminal) {
+export function liveTerminalKind(terminal, { allowAgy = false } = {}) {
   if (!terminal) return null;
   const program = foregroundProgram(terminal);
   if (SHELLS.has(program)) {
@@ -98,7 +110,7 @@ export function liveTerminalKind(terminal) {
     const wrapper = terminal.foreground?.argv?.some((a) => WRAPPER_FLAG.test(a));
     if (!wrapper) return null;
   }
-  return sessionAgentKind(terminal.report?.app || program);
+  return sessionAgentKind(terminal.report?.app || program, { allowAgy });
 }
 
 /**

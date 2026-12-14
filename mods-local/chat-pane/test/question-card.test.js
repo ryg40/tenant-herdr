@@ -3,10 +3,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { TranscriptParser, newestUnansweredToolCall, parseTranscript } from "../../_lib/transcript.js";
 import { classifyQuestionCard, deliverQuestionAnswers } from "../../_lib/question-keys.js";
+import { nodes } from "../../_lib/a2ui/tree.js";
 import { foldedEntries } from "../folded-history.js";
 import { pendingQuestionsInActiveTurn } from "../thread-format.js";
 import {
+  buildQuestionCardSurface,
   classifyPickedQuestionCard,
+  picksAfterTyping,
   classifyQuestionKey,
   makePickedSentLock,
   makeQuestionBinding,
@@ -17,6 +20,51 @@ import {
   sentQuestionLockKey,
   submitQuestionAction,
 } from "../question-card.js";
+
+test("Pi uses keys for labels only, one answer for a single choice, and labels plus text for multiple choices", () => {
+  const options = [{ label: "A" }, { label: "B" }];
+  const item = { question: { harness: "pi", questions: [
+    { question: "One?", multiSelect: false, options }, { question: "Many?", multiSelect: true, options },
+  ] } };
+  const action = (draftPicks, draftTexts) => submitQuestionAction({ item, draftPicks, draftTexts });
+  const picks = [1, [0, 1]];
+  assert.equal(action(picks, ["", ""]).kind, "multi");
+  assert.equal(action(picks, ["C", ""]), null);
+  assert.equal(action([null, []], ["C", ""]), null);
+  assert.deepEqual(picksAfterTyping(item.question, picks, 1, "D"), picks);
+  const next = picksAfterTyping(item.question, picks, 0, "C");
+  assert.deepEqual(action(next, ["C", "D"]), { kind: "text", answers: [
+    { question_index: 0, selected: [], custom_text: "C" }, { question_index: 1, selected: ["A", "B"], custom_text: "D" },
+  ] });
+  assert.deepEqual(action([1, []], ["", "D"]).answers, [
+    { question_index: 0, selected: ["B"], custom_text: null }, { question_index: 1, selected: [], custom_text: "D" },
+  ]);
+});
+
+test("Pi text counts code points and shows an error without cutting or falling back to option keys", () => {
+  const item = { question: { harness: "pi", questions: [{ question: "Which?", multiSelect: true, options: [{ label: "A" }] }] } };
+  const valid = " \n\t" + "𐐀".repeat(1997);
+  const state = { item, draftPicks: [[0]], mode: "live_interactive", picked: true };
+  assert.equal(submitQuestionAction({ ...state, draftTexts: [valid] }).answers[0].custom_text, valid);
+  assert.equal(classifyQuestionKey({ key: "1" }, { ...state, fieldFocused: true }), null);
+  for (const text of [valid + "x", " \t\n", "a\0", "a\r", "a\x1b", "a\x7f", "a\x9f", "a\ud800"]) {
+    assert.equal(submitQuestionAction({ ...state, draftTexts: [text] }), null);
+    const card = buildQuestionCardSurface({ ...state, draftTexts: [text] });
+    assert.equal(card.canSubmit, false);
+    assert.ok([...nodes(card.tree)].find((node) => node.kind === "textField")?.message);
+  }
+});
+
+test("a rendered send cannot follow changed text or another Pi request", () => {
+  const item = { itemKey: "q", id: "call", question: { harness: "pi", questions: [{ options: [{ label: "A" }] }] } };
+  const state = { instanceKey: "t", transcriptPath: "/t", transcriptFileId: "f", draftRevision: 1,
+    draftPicks: null, draftTexts: ["text"], requestId: "a", activeItem: item };
+  const binding = makeQuestionBinding({ ...state, item });
+  assert.equal(preparePickedQuestionSend({ binding, current: state }).action.kind, "text");
+  for (const change of [{ requestId: "b" }, { draftTexts: ["changed"] }]) {
+    assert.equal(preparePickedQuestionSend({ binding, current: { ...state, ...change } }).ok, false);
+  }
+});
 
 const SID_A = "11111111-4780-4000-8000-111111111111";
 const SID_B = "22222222-4780-4000-8000-111111111111";

@@ -1,4 +1,5 @@
-// Pure transcript parser and display formatters for Claude Code and Pi JSONL session files.
+// Pure transcript parser and display formatters for Claude Code and Pi JSONL session files, and
+// the transcript_full.jsonl log of an agy (Antigravity CLI) conversation.
 // No import from "gpui-kit", "gpui-base", or "herdr", so Node tests run it directly.
 
 const HC_FROM_RE = /^<hc\s+from="([^"]+)"[^>]*>/;
@@ -22,11 +23,18 @@ const FILE_WRITE_TOOLS = new Set([
   "edit", "write", "multiedit", "notebookedit", "edit_file", "write_file",
   "replace_file_content", "multi_replace_file_content",
 ]);
+// agy 1.5.20 rows: one for each step of the conversation, in order, written once.
+const AGY_ROW_TYPES = new Set(["USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE"]);
+// Greedy: a typed prompt can hold the closing tag itself.
+const AGY_REQUEST_RE = /<USER_REQUEST>([\s\S]*)<\/USER_REQUEST>/;
+const AGY_RESULT_HEAD_RE = /^(?:(?:Created|Completed) At: [^\n]*\n)+/;
+const AGY_FAILED_RE = /ERROR|FAIL|CANCEL|ABORT/i;
 
 // Structured user-question tools across supported harnesses.
 const QUESTION_TOOLS = Object.freeze({
   AskUserQuestion: "claude",
   ask_user_question: "pi",
+  ask_question: "agy",
 });
 
 const QUESTION_CANCEL_RE = /^\s*(?:User declined to answer|The user doesn't want to proceed|User rejected|Cancelled|Canceled)\b/i;
@@ -54,6 +62,47 @@ const PI_RAW_QUESTIONS = new WeakMap();
 
 /** The raw `questions` input of the Pi question call parsed as `question` (`item.question`), or undefined. */
 export const piRawQuestions = (question) => PI_RAW_QUESTIONS.get(question);
+
+// The bridge needs the exact joined values and who answered, never a split or trimmed display value.
+const CLAUDE_RESULTS = new WeakMap();
+export const claudeQuestionResult = (question) => CLAUDE_RESULTS.get(question);
+
+// JSON.parse drops duplicate keys. Only for potential hook proof, check each
+// object separately so a repeated key cannot hide a marker or a call ID.
+function duplicateResultKey(line) {
+  const objects = [];
+  for (const [token] of line.matchAll(/"(?:[^"\\]|\\.)*"\s*:?|[{}]/g)) {
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else if (token.endsWith(":")) {
+      const seen = objects[objects.length - 1];
+      const key = JSON.parse(token.slice(0, -1));
+      if (seen.has(key)) return true;
+      seen.add(key);
+    }
+  }
+  return false;
+}
+
+// The public item follows tool_use_id. Only unambiguous main-session results
+// can also prove that the hook delivered an answer.
+function boundClaudeResult(row, block) {
+  const session = row.sessionId ?? row.session_id ?? row.session;
+  if (typeof session !== "string" || !session || typeof block.tool_use_id !== "string" || !block.tool_use_id) return false;
+  for (const part of [row, block]) {
+    if (part.agentId != null || part.agent_id != null) return false;
+    for (const key of ["isSidechain", "is_sidechain", "isMeta"]) {
+      if (part[key] !== undefined && part[key] !== false) return false;
+    }
+    for (const key of ["sessionId", "session_id", "session"]) {
+      if (part[key] !== undefined && part[key] !== session) return false;
+    }
+    for (const key of ["tool_use_id", "toolUseId", "toolUseID", "tool_call_id", "toolCallId", "call_id", "callId"]) {
+      if (part[key] !== undefined && part[key] !== block.tool_use_id) return false;
+    }
+  }
+  return true;
+}
 
 function parseQuestionCall(tool, input) {
   const harness = questionToolHarness(tool);
@@ -278,7 +327,7 @@ function applyQuestionResult(question, { toolUseResult = null, details = null, i
     return;
   }
 
-  // Fallback: text envelope or plain result (e.g. multi-result user entry).
+  // Fallback: text envelope or plain result (e.g. agy or multi-result user entry).
   if (QUESTION_CANCEL_RE.test(text)) {
     question.state = "cancelled";
     question.answers = [];
@@ -308,18 +357,23 @@ function applyQuestionResult(question, { toolUseResult = null, details = null, i
   question.cancelReason = "Cancelled";
 }
 
+// A Pi prompt without text adds no public turn. Only items after that prompt can be live
+// while the displayed turn still carries the earlier reply.
+const PI_HIDDEN_PROMPT_START = new WeakMap();
+
 /**
  * The active (last) turn of `turns` when it is still open for live tool calls and questions,
- * or null. A finished turn (with a final reply) or an interrupted notice turn ("Request interrupted")
- * is closed. Notice turns that the agent continued (such as "Background task ended", "Conversation
- * compacted", or "one long entry skipped") are open only for their own items; this never walks back
- * to an earlier turn.
+ * or null. A finished turn stays closed unless a hidden Pi prompt follows its reply. In that
+ * case only the items after the prompt are in the returned view. An interrupted notice is closed.
+ * Other notices are open only for their own items; this never walks back to an earlier turn.
  */
 export function activeOpenTurn(turns) {
   if (!Array.isArray(turns) || turns.length === 0) return null;
   const lastTurn = turns[turns.length - 1];
-  if (!lastTurn || lastTurn.reply || lastTurn.notice === INTERRUPTED_NOTICE) return null;
-  return lastTurn;
+  if (!lastTurn || lastTurn.notice === INTERRUPTED_NOTICE) return null;
+  if (!lastTurn.reply) return lastTurn;
+  const start = PI_HIDDEN_PROMPT_START.get(lastTurn);
+  return start === undefined ? null : { ...lastTurn, items: lastTurn.items.slice(start) };
 }
 
 /**
@@ -970,6 +1024,8 @@ export class TranscriptParser {
     this.toolTurnById = new Map();
     this.claudeMessages = new Map();
     this.piMessages = new Map();
+    this.piFinishedTurn = null;
+    this.agyOpenCalls = [];
     this.openNoIdAttempt = null;
     this.usageByKey = new Map();
     this.usageTotals = {
@@ -1326,19 +1382,21 @@ export class TranscriptParser {
     if (!text) return;
     const prev = turn.items.length > 0 ? turn.items[turn.items.length - 1] : null;
     if (prev && prev.kind === "text" && msgId && prev.msgId === msgId) {
-      if (prev.text === text) return;
+      if (prev.text === text) return prev.itemKey;
       prev.text = `${prev.text}\n\n${text}`;
       if (ts !== null && prev.ts === null) prev.ts = ts;
-      return;
+      return prev.itemKey;
     }
+    const itemKey = `text:${turn.id}:${this.nextItemSeq++}`;
     turn.items.push({
       kind: "text",
-      itemKey: `text:${turn.id}:${this.nextItemSeq++}`,
+      itemKey,
       msgId,
       text,
       ts,
     });
     this.syncTurnBlockCount(turn);
+    return itemKey;
   }
 
   dropAssistantTextItems(turn, msgId) {
@@ -1361,6 +1419,7 @@ export class TranscriptParser {
       if (turn.replyMsgId === msgId) {
         turn.reply = null;
         turn.replyMsgId = null;
+        turn.finalReplyItemKey = null;
         this.syncTurnBlockCount(turn);
       }
       return;
@@ -1473,11 +1532,11 @@ export class TranscriptParser {
         this.parseErrors += 1;
         continue;
       }
-      this.consumeEntry(d);
+      this.consumeEntry(d, trimmed);
     }
   }
 
-  consumeEntry(d) {
+  consumeEntry(d, line) {
     const type = d.type;
     if (type === "chat_pane_skipped") {
       this.pushNoticeTurn("one long entry skipped", null);
@@ -1538,12 +1597,17 @@ export class TranscriptParser {
     }
     if (type === "user") {
       this.format = "claude";
-      this.consumeClaudeUser(d);
+      this.consumeClaudeUser(d, line);
       return;
     }
     if (type === "assistant") {
       this.format = "claude";
       this.consumeClaudeAssistant(d);
+      return;
+    }
+    if (AGY_ROW_TYPES.has(type) && Number.isInteger(d.step_index)) {
+      this.format = "agy";
+      this.consumeAgyRow(d);
       return;
     }
     // Known metadata/system entry types in Claude Code or Pi: ignore without error.
@@ -1564,7 +1628,7 @@ export class TranscriptParser {
     turn.queued.push({ at: ts, text, pasted: claudePastedText(text) });
   }
 
-  consumeClaudeUser(d) {
+  consumeClaudeUser(d, line) {
     this.openNoIdAttempt = null;
     if (d.isSidechain || d.isMeta) return;
     const ts = parseTimestamp(d.timestamp);
@@ -1609,7 +1673,7 @@ export class TranscriptParser {
           size: byteSize,
           isError: Boolean(res.is_error),
         });
-        this.applyToolResultItem(turn, {
+        const item = this.applyToolResultItem(turn, {
           id: typeof res.tool_use_id === "string" ? res.tool_use_id : null,
           tool,
           content: res.content,
@@ -1619,6 +1683,13 @@ export class TranscriptParser {
           durationMs: toolResults.length === 1 ? explicitMs : null,
           size: byteSize,
         });
+        if (item.question?.harness === "claude") {
+          const source = d.permissionDecision?.source;
+          const answers = !res.is_error && toolResults.length === 1 ? tur?.answers : null;
+          const ambiguous = source === "hook" && answers && (!line || !boundClaudeResult(d, res) || duplicateResultKey(line));
+          CLAUDE_RESULTS.set(item.question, { source, sessionId: d.sessionId, session_id: d.session_id,
+            session: d.session, answers: ambiguous ? null : answers });
+        }
       }
       const trailing = extractText(content);
       if (trailing && isInterruptMessage(trailing)) {
@@ -1695,7 +1766,7 @@ export class TranscriptParser {
       if (text && !isFailedStop) {
         acc.texts.push(text);
         this.contextEstimates.assistant += estimateTextTokens(text);
-        this.pushAssistantTextItem(turn, text, msgId, ts);
+        acc.lastTextKey = this.pushAssistantTextItem(turn, text, msgId, ts);
       }
     } else if (Array.isArray(content)) {
       for (const block of content) {
@@ -1729,7 +1800,7 @@ export class TranscriptParser {
             const text = block.text.trim();
             acc.texts.push(text);
             this.contextEstimates.assistant += estimateTextTokens(text);
-            this.pushAssistantTextItem(turn, text, msgId, ts);
+            acc.lastTextKey = this.pushAssistantTextItem(turn, text, msgId, ts);
           }
         }
       }
@@ -1742,15 +1813,101 @@ export class TranscriptParser {
         // A later entry of the same message id added a tool call (or failed): not the final reply.
         turn.reply = null;
         turn.replyMsgId = null;
+        turn.finalReplyItemKey = null;
         this.syncTurnBlockCount(turn);
       }
     } else if (acc.texts.length > 0) {
       reply = acc.texts.join("\n\n");
       turn.reply = reply;
       turn.replyMsgId = msgId;
+      // Only an explicit stop proves a reply. Keep its position even when it spans several items.
+      turn.finalReplyItemKey = msg.stop_reason === "end_turn" ? acc.lastTextKey : null;
       this.syncTurnBlockCount(turn);
     }
     this.noteNoIdRecord(turn, msgId, msg.stop_reason, firstItem, reply);
+  }
+
+  // A row of an agy transcript_full.jsonl. A USER_INPUT holds the typed text in <USER_REQUEST>. A
+  // PLANNER_RESPONSE holds the text of the model and its tool_calls, which have no IDs: the next
+  // GENERIC row holds the result of the oldest open call. A SYSTEM_MESSAGE (the text of a hook, the
+  // message of a subagent) is neither a prompt of the owner nor a reply.
+  consumeAgyRow(d) {
+    const ts = parseTimestamp(d.created_at);
+    this.noteSessionTime(ts);
+    const content = typeof d.content === "string" ? d.content : "";
+    const failed = typeof d.status === "string" && AGY_FAILED_RE.test(d.status);
+    if (d.type === "USER_INPUT") {
+      // A call with no result before the next prompt keeps no claim on a later result.
+      this.agyOpenCalls = [];
+      const request = AGY_REQUEST_RE.exec(content);
+      const text = (request ? request[1] : content).trim();
+      if (text) {
+        this.contextEstimates.prompt += estimateTextTokens(text);
+        this.startUserTurn(text, ts);
+      }
+      return;
+    }
+    if (d.type === "GENERIC") {
+      const call = this.agyOpenCalls.shift();
+      if (!call) return;
+      const turn = this.toolTurnById.get(call.id) || this.ensureTurn(ts);
+      const output = content.replace(AGY_RESULT_HEAD_RE, "");
+      const byteSize = contentByteSize(output);
+      this.contextEstimates.tools += estimateTextTokens(output);
+      this.pushStep(turn, { kind: "result", at: ts, tool: call.tool, size: byteSize, isError: failed });
+      this.applyToolResultItem(turn, { id: call.id, tool: call.tool, content: output, isError: failed, ts, size: byteSize });
+      return;
+    }
+    if (d.type !== "PLANNER_RESPONSE") return;
+
+    const msgId = `agy:${d.step_index}`;
+    const turn = this.ensureTurn(ts);
+    this.touchEnd(turn, ts);
+    if (typeof d.model === "string" && d.model) {
+      if (this.model !== null && d.model !== this.model) this.clearContextForModelChange(null);
+      this.model = d.model;
+    }
+    if ("input_tokens" in d || "cache_read_tokens" in d || "output_tokens" in d) {
+      const input = finiteNumber(d.input_tokens);
+      const cacheRead = finiteNumber(d.cache_read_tokens);
+      const output = finiteNumber(d.output_tokens);
+      this.recordUsage(msgId, {
+        input,
+        output,
+        cacheRead,
+        cacheWrite: 0,
+        costUsd: 0,
+        contextTokens: contextTokensOf({ input, cacheRead, cacheWrite: 0, output }),
+        contextWindow: null,
+      }, turn);
+    }
+    if (!failed && typeof d.thinking === "string" && d.thinking.trim()) {
+      this.contextEstimates.think += estimateTextTokens(d.thinking);
+      this.pushThinkingItem(turn, d.thinking, msgId, ts);
+    }
+    const calls = failed || !Array.isArray(d.tool_calls) ? [] : d.tool_calls;
+    calls.forEach((call, k) => {
+      if (!call || typeof call !== "object") return;
+      const name = typeof call.name === "string" && call.name ? call.name : "tool";
+      const input = call.args && typeof call.args === "object" ? call.args : null;
+      const id = `${msgId}:${k}`;
+      if (this.toolItemsById.has(id)) return;
+      this.toolNames.set(id, name);
+      const arg = summarizeToolArgs(input);
+      this.contextEstimates.assistant += estimateTextTokens(name) + estimateContentTokens(input);
+      this.pushStep(turn, { kind: "call", at: ts, tool: name, arg });
+      this.pushToolCallItem(turn, { id, tool: name, input, arg, ts });
+      this.agyOpenCalls.push({ id, tool: name });
+    });
+    const text = content.trim();
+    if (!text || failed) return;
+    this.contextEstimates.assistant += estimateTextTokens(text);
+    this.pushAssistantTextItem(turn, text, msgId);
+    if (calls.length === 0) {
+      turn.reply = text;
+      turn.replyMsgId = msgId;
+      this.syncTurnBlockCount(turn);
+    }
   }
 
   consumePiMessage(d) {
@@ -1763,10 +1920,14 @@ export class TranscriptParser {
     const role = msg.role;
 
     if (role === "user") {
+      this.piFinishedTurn = null;
       const text = extractText(msg.content);
       if (text) {
         this.contextEstimates.prompt += estimateContentTokens(msg.content);
         this.startUserTurn(text, ts);
+      } else {
+        const turn = this.turns.at(-1);
+        if (turn?.reply) PI_HIDDEN_PROMPT_START.set(turn, turn.items.length);
       }
       return;
     }
@@ -1818,8 +1979,14 @@ export class TranscriptParser {
       let acc = msgId ? this.piMessages.get(msgId) : null;
       // A failed stop ended that attempt: a later record of the same ID is a retry in the current turn.
       if (acc && acc.failed) acc = null;
-      const turn = acc ? acc.turn : this.ensureTurn(ts);
+      const stopReason = msg.stopReason;
+      const isFailedStop = isFailedStopReason(stopReason);
+      let turn = acc ? acc.turn : this.ensureTurn(ts);
       if (!acc) {
+        // Pi can wake without a user row. Wait for new work, not a wake or a failed attempt.
+        if (!isFailedStop && turn.reply && turn === this.piFinishedTurn) {
+          turn = this.pushNoticeTurn("The agent continued", ts);
+        }
         acc = { turn, texts: [], hasToolCall: false, failed: false };
         if (msgId) this.piMessages.set(msgId, acc);
       }
@@ -1846,8 +2013,6 @@ export class TranscriptParser {
       this.touchEnd(turn, ts);
       const firstItem = turn.items.length;
 
-      const stopReason = msg.stopReason;
-      const isFailedStop = isFailedStopReason(stopReason);
       if (isFailedStop) this.failAttempt(turn, acc, msgId, openNoId);
 
       const content = msg.content;
@@ -1856,7 +2021,7 @@ export class TranscriptParser {
         if (text && !isFailedStop) {
           acc.texts.push(text);
           this.contextEstimates.assistant += estimateTextTokens(text);
-          this.pushAssistantTextItem(turn, text, msgId, ts);
+          acc.lastTextKey = this.pushAssistantTextItem(turn, text, msgId, ts);
         }
       } else if (Array.isArray(content)) {
         for (const block of content) {
@@ -1890,7 +2055,7 @@ export class TranscriptParser {
               const text = block.text.trim();
               acc.texts.push(text);
               this.contextEstimates.assistant += estimateTextTokens(text);
-              this.pushAssistantTextItem(turn, text, msgId, ts);
+              acc.lastTextKey = this.pushAssistantTextItem(turn, text, msgId, ts);
             }
           }
         }
@@ -1902,12 +2067,19 @@ export class TranscriptParser {
         if (msgId && turn.replyMsgId === msgId) {
           turn.reply = null;
           turn.replyMsgId = null;
+          turn.finalReplyItemKey = null;
           this.syncTurnBlockCount(turn);
         }
       } else if (acc.texts.length > 0) {
         reply = acc.texts.join("\n\n");
         turn.reply = reply;
         turn.replyMsgId = msgId;
+        turn.finalReplyItemKey = stopReason === "stop" ? acc.lastTextKey : null;
+        PI_HIDDEN_PROMPT_START.delete(turn);
+        // A length limit ends the reply too. Text without a stop reason can still be streaming.
+        if (turn === this.turns.at(-1)) {
+          this.piFinishedTurn = stopReason === "stop" || stopReason === "length" ? turn : null;
+        }
         this.syncTurnBlockCount(turn);
       }
       this.noteNoIdRecord(turn, msgId, stopReason, firstItem, reply);

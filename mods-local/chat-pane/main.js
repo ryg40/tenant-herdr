@@ -65,8 +65,10 @@ import {
   renderWorkingRow,
   selectVisibleThreadBlocks,
 } from "./render.js";
-import { appCommand, prepareSession, readPiProfile, readTranscript, runHc, sendToTerminal } from "./host.js";
+import { answerCard, appCommand, cardRequest, prepareSession, readPiProfile, readTranscript, runHc, sendToTerminal } from "./host.js";
+import { cardTarget } from "./pi-card.js";
 import { chatAgentKind } from "../_lib/chat-agent.js";
+import { SESSION_ID_RE } from "../_lib/chat-target.js";
 import { parsePiProfile } from "./draft-options.js";
 import { DELIVERY_UNCONFIRMED_LINE } from "../_lib/send.js";
 import { deliverChecked, deliveryPlan } from "../_lib/deliver.js";
@@ -143,6 +145,7 @@ import {
 import { readQuotaFiles } from "../_lib/quota-read.js";
 import { DEFAULT_OPS_FOOTER_SETTINGS } from "../_lib/ops-footer.js";
 import {
+  readAgySessionMeta,
   readClaudeSessionMeta,
   readClaudeUsagePollSeconds,
   readGitInfo,
@@ -202,6 +205,7 @@ import {
 } from "./composer-stop.js";
 import {
   PICKED_SENT_TIMEOUT_LINE,
+  beginClaudeAnswer,
   classifyPickedQuestionCard,
   classifyQuestionKey,
   draftPicksEqual,
@@ -209,7 +213,9 @@ import {
   makeQuestionBinding,
   matchPillJumpTarget,
   matchQuestionBinding,
+  picksAfterTyping,
   preparePickedQuestionSend,
+  questionFieldLabel,
   reconcilePickedSentLocks,
   sentQuestionLockKey,
   submitQuestionAction,
@@ -225,6 +231,8 @@ const QUESTION_STEP_DELAY_MS = 65;
 const COLUMN_MAX_W = 780;
 const TRANSCRIPT_CACHE_MAX = 8;
 const STOPPED_CARD_CACHE_MAX = 32;
+// A disconnected machine might never report its exits. Refuse new claims rather than evict an open call.
+const QUESTION_SLOT_MAX = 1024;
 const PRE_DISPATCH_REFUSAL_REASONS = new Set([
   "usage", "needs_update", "status_mismatch", "draft_held", "invalid_params",
   "no_address", "unsafe_keys", "no_condition", "no_sender",
@@ -240,8 +248,9 @@ const unsupportedKeyMachines = new Set();
 // Multi-step question cards whose key sequence stopped partway through (keyed by `${instanceKey}|${itemKey}`),
 // kept across chat-mode flips so a half-sent sequence can never be retried.
 const stoppedQuestionCards = new Map();
-// Picked question cards whose guarded key command started (keyed by `sentQuestionLockKey`),
-// kept across chat-mode remounts and pruned only by live terminals or reconciled on EOF/session change.
+const QUESTION_ALREADY_SENT = "Another answer is on its way or was already sent.";
+// All views and themes share one slot for keys and text (keyed by `sentQuestionLockKey`),
+// kept across chat-mode remounts until the call ends, the session changes or the terminal exits.
 const sentPickedQuestionCards = new Map();
 // Bounded LRU cache of chat-mode parsed transcripts across Terminal <-> Chat flips so repeat flips
 // render immediately (read-only until the fresh incremental poll proves the file and offset).
@@ -277,16 +286,49 @@ function setStoppedQuestionCard(key, error) {
   }
 }
 
-function setSentPickedQuestionCard(key, entry, terminalList = null) {
-  if (!key || !entry) return;
-  sentPickedQuestionCards.delete(key);
-  sentPickedQuestionCards.set(key, entry);
-  if (!Array.isArray(terminalList) || terminalList.length === 0) return;
-  const byAddr = Object.fromEntries([...sentPickedQuestionCards.values()].filter((e) => e?.address).map((e) => [e.address, true]));
-  const kept = pruneByLiveTerminals(byAddr, terminalList, entry.address ? [entry.address] : []);
-  for (const [k, item] of [...sentPickedQuestionCards.entries()]) {
-    if (item?.address && !kept[item.address]) sentPickedQuestionCards.delete(k);
+// A partial snapshot can omit an entire machine. Only unanimous exit reports end its slots.
+function exitedAddresses(terminalList) {
+  const exited = new Set();
+  if (!Array.isArray(terminalList)) return exited;
+  const ended = (t) => t?.state === "finished" || t?.state === "exited";
+  for (const t of terminalList) if (ended(t)) exited.add(t.address);
+  for (const t of terminalList) if (t && !ended(t)) exited.delete(t.address);
+  return exited;
+}
+
+function pruneExitedQuestionSlots(exited) {
+  if (!exited.size) return;
+  for (const [key, entry] of sentPickedQuestionCards) {
+    if (exited.has(entry.address)) sentPickedQuestionCards.delete(key);
   }
+}
+
+function piHeaderId(line) {
+  try {
+    const header = JSON.parse(line);
+    if (header?.type === "session" && typeof header.id === "string" && SESSION_ID_RE.test(header.id)) return header.id;
+  } catch { /* No verified identity in this line. */ }
+  return null;
+}
+
+function mayBeSameSession(entry, scope) {
+  return !entry.sessionId || !scope.sessionId || entry.sessionId === scope.sessionId;
+}
+
+// Walk back to a real user prompt or final reply, across any display-only notices.
+// The caller separately requires the exact call in this parser before using these keys.
+function openQuestionKeys(turns) {
+  const open = new Set();
+  for (let i = turns.length - 1; i >= 0; --i) {
+    const turn = turns[i];
+    for (let j = turn.items.length - 1; j >= 0; --j) {
+      const item = turn.items[j];
+      if (turn.finalReplyItemKey && item.itemKey === turn.finalReplyItemKey) return open;
+      if (item.question && item.status !== "ok" && item.status !== "error") open.add(item.itemKey);
+    }
+    if (turn.rawUser) break;
+  }
+  return open;
 }
 
 function pruneEndedPiFirstSendLocks(terminalList) {
@@ -522,9 +564,9 @@ export default class ChatPane extends View {
     this.gitBusy = false;
     this.gitKey = "";
     this.lastGitReadAt = 0;
-    this.sessionMeta = null;
-    this.sessionMetaPath = null;
-    this.sessionMetaBusy = false;
+    this.agySessionMeta = null;
+    this.agyMetaPath = null;
+    this.agyMetaBusy = false;
     this.lastFooterTick = Math.floor(Date.now() / 30_000);
 
     // Bind on each start of a copy: a reload of keys.json drops the bindings of a mod
@@ -600,6 +642,7 @@ export default class ChatPane extends View {
     this.questionAwaiting = new Map();
     this.questionErrors = new Map();
     this.questionDrafts = new Map();
+    this.textCard = null;
     this.questionDraftRev = 0;
     this.questionSurfaceCache = new Map();
     this.foldedEntriesCache = null;
@@ -703,6 +746,7 @@ export default class ChatPane extends View {
       const questionChanged = this.chatMode && isCurrentTarget
         ? this.reconcileQuestionState(target, nowMs)
         : false;
+      if (this.chatMode && isCurrentTarget) this.refreshTextCard(target, cx, nowMs);
       const startupNow = this.isPreLiveStarting(target, nowMs)
         || (target.kind === "ready" && !this.transcriptPath
           && !(isCurrentTarget && this.isPiRecordNoFileYet(target))
@@ -867,6 +911,7 @@ export default class ChatPane extends View {
     this.parser = cached.parser;
     this.transcriptPath = cached.path;
     this.transcriptFileId = cached.fileId;
+    this.piHeaderId = cached.piHeaderId;
     this.transcriptOffset = cached.offset;
     this.transcriptGuessed = Boolean(cached.guessed);
     this.lastNewestTurnId = cached.lastNewestTurnId ?? null;
@@ -886,6 +931,7 @@ export default class ChatPane extends View {
       parser: this.parser,
       path: this.transcriptPath,
       fileId: this.transcriptFileId,
+      piHeaderId: this.piHeaderId,
       offset: this.transcriptOffset,
       guessed: this.transcriptGuessed,
       lastNewestTurnId: this.lastNewestTurnId,
@@ -934,9 +980,12 @@ export default class ChatPane extends View {
 
   sentLockScope(target = null, { address, sessionId, transcriptPath } = {}) {
     const t = target ?? (this.closed ? this.displayedTarget : this.resolveCurrentTarget());
+    const verified = t?.instanceKey && t.instanceKey === this.verifiedInstanceKey && this.transcriptFileId
+      && !this.transcriptGuessed && !this.readError;
+    const id = t?.sessionId || (t?.agent === "pi" ? this.piHeaderId : null);
     return {
       address: address ?? ((this.binding?.mode === "terminal" && this.binding.address) || t?.address || this.displayedTarget?.address || null),
-      sessionId: sessionId !== undefined ? sessionId : (typeof t?.sessionId === "string" && t.sessionId ? t.sessionId : null),
+      sessionId: sessionId !== undefined ? sessionId : (verified && id ? id : null),
       transcriptPath: transcriptPath !== undefined ? transcriptPath : (this.transcriptPath ?? t?.claudePath ?? t?.piPath ?? null),
     };
   }
@@ -950,7 +999,7 @@ export default class ChatPane extends View {
     if (key && sentPickedQuestionCards.has(key)) return sentPickedQuestionCards.get(key);
     for (const entry of sentPickedQuestionCards.values()) {
       if (entry.address !== scope.address || entry.itemKey !== itemKey || (entry.callId ?? null) !== callId) continue;
-      if (entry.sessionId && scope.sessionId ? entry.sessionId === scope.sessionId : Boolean(entry.transcriptPath && entry.transcriptPath === scope.transcriptPath)) return entry;
+      if (mayBeSameSession(entry, scope)) return entry;
     }
     return null;
   }
@@ -959,10 +1008,9 @@ export default class ChatPane extends View {
     const map = new Map();
     if (sentPickedQuestionCards.size === 0) return map;
     const scope = this.sentLockScope(target);
-    if (!scope.address || (!scope.sessionId && !scope.transcriptPath)) return map;
+    if (!scope.address) return map;
     for (const entry of sentPickedQuestionCards.values()) {
-      if (entry.address !== scope.address) continue;
-      if (!(entry.sessionId && scope.sessionId ? entry.sessionId === scope.sessionId : Boolean(entry.transcriptPath && entry.transcriptPath === scope.transcriptPath))) continue;
+      if (entry.address !== scope.address || !mayBeSameSession(entry, scope)) continue;
       map.set(entry.itemKey, { locked: true, callId: entry.callId ?? null, waiting: !entry.timedOut && nowMs - entry.at < QUESTION_AWAIT_TIMEOUT_MS, error: entry.error ?? null });
     }
     return map;
@@ -975,8 +1023,75 @@ export default class ChatPane extends View {
     return false;
   }
 
+  // Hide an expired field without discarding its draft or letting labels take its place.
+  textCardFor(target) {
+    const card = this.textCard;
+    if (!card?.request || card.item.question.harness !== "claude") return card;
+    return card.request.lease > performance.now() && cardTarget(target, card.item)
+      && this.sentLockScope(target).sessionId && this.transcriptAtEof ? card : { ...card, request: null };
+  }
+
+  // One editor per question of the running call. Keep it across polls and lease renewals.
+  refreshTextCard(target, cx, nowMs) {
+    const item = newestUnansweredToolCall(this.parser.turns);
+    if (this.textCard && (this.textCard.item !== item || item.question?.state !== "pending")) {
+      this.textCard = null;
+      this.textCardNext = 0;
+    }
+    if (this.textCard?.request && !this.textCardFor(target).request) {
+      this.textCard.request = null;
+      this.textCardNext = 0;
+      cx.notify();
+    }
+    if (this.isCheck || !item?.question || item.question.state !== "pending"
+        || (target.agent === "claude" && (!this.sentLockScope(target).sessionId || !this.transcriptAtEof))
+        || !["pi", "claude"].includes(target.agent)
+        || target.report?.kind !== "question" || !this.isPickedChatTheme() || !this.isQuestionKeysSupported(target)
+        || this.sentPickedLockFor(item) || this.textCardReading || nowMs < (this.textCardNext ?? 0)) return;
+    this.textCardReading = true;
+    cx.spawn(async (ctx) => {
+      try {
+        const request = await cardRequest(target, item);
+        if (this.closed || target.instanceKey !== this.activeInstanceKey || item !== newestUnansweredToolCall(this.parser.turns)) return;
+        this.textCardNext = Date.now() + (request ? 5000 : 2000);
+        if (this.textCard?.item === item) {
+          const changed = this.textCard.request?.id !== request?.id;
+          if (request && request.id !== this.textCard.originalId && this.textCard.fields.some((f) => f.value())) {
+            this.textCard.request = null; // Never carry a typed draft over to a replacement request.
+          } else {
+            this.textCard.request = request;
+            if (request) this.textCard.originalId = request.id;
+          }
+          if (changed) ctx.notify();
+        } else if (request) {
+          const card = { item, request, originalId: request.id, focused: null, fields: [] };
+          this.textCard = card;
+          card.fields = item.question.questions.map((q, i) => {
+            const field = TextareaState.new({ rows: 1, value: "", placeholder: questionFieldLabel(q) });
+            field.set_auto_grow(1, 5);
+            field.set_soft_wrap(true);
+            field.on("focus", () => { card.focused = field; });
+            field.on("blur", () => { if (card.focused === field) card.focused = null; });
+            field.on("change", (_event, changeCx) => {
+              if (this.textCard !== card || this.closed) return;
+              const prev = this.questionDrafts.get(item.itemKey) ?? null;
+              const next = picksAfterTyping(item.question, prev, i, field.value());
+              if (next !== prev) this.questionDrafts.set(item.itemKey, next);
+              this.questionDraftRev += 1;
+              this.questionErrors.delete(item.itemKey);
+              changeCx.notify();
+            });
+            return field;
+          });
+          ctx.notify();
+        }
+      } finally { this.textCardReading = false; }
+    });
+  }
+
   currentQuestionBindingState(target = this.resolveCurrentTarget(), itemKey = null) {
     const activeItem = newestUnansweredToolCall(this.parser.turns);
+    const card = this.textCardFor(target);
     return {
       instanceKey: this.activeInstanceKey,
       targetInstanceKey: target?.kind === "ready" ? (target.instanceKey ?? null) : null,
@@ -985,6 +1100,10 @@ export default class ChatPane extends View {
       activeItem: activeItem?.question?.state === "pending" ? activeItem : null,
       draftRevision: this.questionDraftRev ?? 0,
       draftPicks: itemKey ? (this.questionDrafts.get(itemKey) ?? null) : null,
+      ...(card && card.item === activeItem && card.request ? {
+        draftTexts: card.fields.map((field) => field.value()),
+        requestId: card.request.id,
+      } : {}),
     };
   }
 
@@ -1020,6 +1139,7 @@ export default class ChatPane extends View {
       awaitingKeys: this.questionAwaiting,
       errorByKey: this.questionErrors,
       draftByKey: this.questionDrafts,
+      textCard: this.textCardFor(target),
       stoppedByKey,
       sentByKey,
       surfaceCache: this.questionSurfaceCache,
@@ -1180,25 +1300,29 @@ export default class ChatPane extends View {
   restoreChatModeState(target = null) {
     const key = this.chatModeStateKey(target?.address ?? null);
     if (!key) return;
-    const saved = asRecord(shared(CHAT_MODE_STATE))[key];
-    if (!saved || typeof saved !== "object") return;
-    if (Array.isArray(saved.sentQuestions)) {
-      const termList = typeof terminals === "function" ? terminals() : null;
-      for (const raw of saved.sentQuestions) {
+    const store = asRecord(shared(CHAT_MODE_STATE));
+    const exited = exitedAddresses(terminals());
+    pruneExitedQuestionSlots(exited);
+    // Count saved slots even for machines not yet listed. Never overwrite a live sender's nonce.
+    let changed = false;
+    for (const [address, state] of Object.entries(store)) {
+      if (!Array.isArray(state?.sentQuestions)) continue;
+      if (exited.has(address)) {
+        delete state.sentQuestions;
+        changed = true;
+        continue;
+      }
+      for (const raw of state.sentQuestions) {
         if (!raw || typeof raw !== "object") continue;
-        const lock = makePickedSentLock({ ...raw, address: raw.address || key });
-        if (!lock || lock.entry.address !== key) continue;
-        const prev = sentPickedQuestionCards.get(lock.key);
-        setSentPickedQuestionCard(lock.key, {
-          ...lock.entry,
-          at: prev ? Math.min(prev.at, lock.entry.at || prev.at) : lock.entry.at,
-          timedOut: Boolean(lock.entry.timedOut || prev?.timedOut),
-          multiStep: Boolean(lock.entry.multiStep || prev?.multiStep),
-          error: prev?.error || lock.entry.error,
-          ...(prev?.nonce ? { nonce: prev.nonce } : {}),
-        }, termList);
+        const lock = makePickedSentLock({ ...raw, address: raw.address || address });
+        if (lock && lock.entry.address === address && !sentPickedQuestionCards.has(lock.key)) {
+          sentPickedQuestionCards.set(lock.key, lock.entry);
+        }
       }
     }
+    if (changed) setShared(CHAT_MODE_STATE, store);
+    const saved = store[key];
+    if (!saved || typeof saved !== "object") return;
     if (
       typeof saved.instanceKey === "string"
       && saved.instanceKey
@@ -1256,7 +1380,16 @@ export default class ChatPane extends View {
     let draft = "";
     try { draft = this.composer?.value() ?? ""; } catch { draft = ""; }
     const termList = terminals();
-    const store = pruneByLiveTerminals(shared(CHAT_MODE_STATE), termList);
+    const exited = exitedAddresses(termList);
+    pruneExitedQuestionSlots(exited);
+    const saved = asRecord(shared(CHAT_MODE_STATE));
+    const store = pruneByLiveTerminals(saved, termList);
+    // Keep the usual draft and fold pruning, but absence does not end another address's calls.
+    for (const [address, state] of Object.entries(saved)) {
+      if (!store[address] && !exited.has(address) && state?.sentQuestions?.length) {
+        store[address] = { sentQuestions: state.sentQuestions };
+      }
+    }
     const sentQuestions = [...sentPickedQuestionCards.values()]
       .filter((e) => e.address === key)
       .map(({ nonce: _nonce, ...rest }) => rest);
@@ -1409,6 +1542,7 @@ export default class ChatPane extends View {
       terminals: terminals(),
       panes: panes(),
       agents: agents(),
+      allowAgy: this.chatMode,
       expectedPaneId: this.chatMode ? this.termPaneId : null,
     });
   }
@@ -1453,6 +1587,7 @@ export default class ChatPane extends View {
   }
 
   clearTranscriptState() {
+    this.piHeaderId = null;
     this.verifiedInstanceKey = null;
     this.everVerified = false;
     this.transcriptPath = null;
@@ -1477,8 +1612,8 @@ export default class ChatPane extends View {
     this.openQuestions?.clear();
     this.openNotes?.clear();
     this.openTurns?.clear();
-    this.sessionMeta = null;
-    this.sessionMetaPath = null;
+    this.agySessionMeta = null;
+    this.agyMetaPath = null;
     this.collapsedLatest = false;
     this.lastNewestTurnId = null;
     this.pinnedToBottom = true;
@@ -1489,6 +1624,7 @@ export default class ChatPane extends View {
     this.questionAwaiting?.clear();
     this.questionErrors?.clear();
     this.questionDrafts?.clear();
+    this.textCard = null;
     this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
     this.questionSurfaceCache?.clear();
     this.foldedEntriesCache = null;
@@ -1498,47 +1634,17 @@ export default class ChatPane extends View {
     this.parser.reset();
   }
 
-  reconcileQuestionState(target, nowMs = Date.now(), { pollCompleted = false } = {}) {
+  reconcileQuestionState(target, nowMs = Date.now(), locksAtRead = null) {
     if (!this.chatMode) return false;
     let changed = false;
     const activeDisplay = pendingQuestionsInActiveTurn(this.parser.turns);
     const activeKeys = new Set(activeDisplay.map((q) => q.itemKey));
-    const blockedQuestion = target?.kind === "ready"
-      && target.status === "blocked"
-      && target.reportedState === "blocked"
-      && target.report?.kind === "question";
 
-    for (const [itemKey, entry] of [...this.questionAwaiting.entries()]) {
-      if (!activeKeys.has(itemKey)) {
+    // A timeout ends the local wait, not the shared lock. reconcilePickedSentLocks
+    // below keeps the question read-only in every view until the transcript changes.
+    for (const [itemKey, entry] of this.questionAwaiting) {
+      if (!activeKeys.has(itemKey) || nowMs - entry.at >= QUESTION_AWAIT_TIMEOUT_MS) {
         this.questionAwaiting.delete(itemKey);
-        this.questionErrors.delete(itemKey);
-        if (this.questionDrafts.delete(itemKey)) {
-          this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
-        }
-        changed = true;
-      } else if (nowMs - entry.at >= QUESTION_AWAIT_TIMEOUT_MS) {
-        this.questionAwaiting.delete(itemKey);
-        if (entry.picked) {
-          const activeItem = activeDisplay.find((q) => q.itemKey === itemKey)?.item ?? null;
-          const lock = activeItem ? this.sentPickedLockFor(activeItem, { target }) : null;
-          if (lock && !lock.timedOut) {
-            lock.timedOut = true;
-            lock.error = PICKED_SENT_TIMEOUT_LINE;
-            try { this.saveChatModeState(lock.address); } catch { /* ignore */ }
-          }
-        } else if (blockedQuestion) {
-          if (entry.multiStep) {
-            setStoppedQuestionCard(
-              this.stoppedCardKey(itemKey),
-              "Answers were not recorded in the transcript yet. Finish in the terminal.",
-            );
-          } else {
-            this.questionErrors.set(
-              itemKey,
-              "Answer was not recorded in the transcript yet. Try again or answer in the terminal.",
-            );
-          }
-        }
         changed = true;
       }
     }
@@ -1567,10 +1673,21 @@ export default class ChatPane extends View {
         }
       }
     }
-    const lockScope = this.sentLockScope(target);
-    if (lockScope.address && (lockScope.sessionId || lockScope.transcriptPath)) {
-      const transcriptReady = Boolean((!this.reading || pollCompleted) && this.transcriptAtEof !== false && this.transcriptPath && this.verifiedInstanceKey === this.activeInstanceKey && !this.readError);
-      if (reconcilePickedSentLocks(sentPickedQuestionCards, { ...lockScope, activeKeys, transcriptReady, nowMs, timeoutMs: QUESTION_AWAIT_TIMEOUT_MS })) {
+    // A timer can expire the local wait, but only a verified poll can change a shared slot.
+    if (locksAtRead?.size) {
+      const lockScope = this.sentLockScope(target);
+      const covers = (entry, sessionChanged) => {
+        if (!locksAtRead.has(entry)) return false;
+        if (sessionChanged) return true;
+        const matches = (item) => item?.question && item.itemKey === entry.itemKey && item.id === entry.callId;
+        if (entry.callId) return matches(this.parser.toolItemsById.get(entry.callId));
+        return this.parser.turns.some((turn) => turn.items.some(matches));
+      };
+      // Supply only verified IDs. Paths are storage hints, never proof of a session change.
+      if (reconcilePickedSentLocks(sentPickedQuestionCards, {
+        address: lockScope.address, sessionId: lockScope.sessionId, activeKeys: openQuestionKeys(this.parser.turns),
+        covers, nowMs, timeoutMs: QUESTION_AWAIT_TIMEOUT_MS,
+      })) {
         changed = true;
         try { this.saveChatModeState(lockScope.address); } catch { /* ignore */ }
       }
@@ -1657,8 +1774,12 @@ export default class ChatPane extends View {
     const bindKey = target?.instanceKey ?? null;
     if (!bindKey || bindKey !== this.activeInstanceKey) return;
     this.reading = true;
+    // Capture entry identities before the first await. Even a re-claim of the same key is a new slot.
+    const locksAtRead = this.chatMode && target.kind === "ready"
+      ? new Set([...sentPickedQuestionCards.values()].filter((entry) => entry.address === target.address)) : null;
     try {
       let anyUpdate = false;
+      let verifiedEof = false;
       for (let chunk = 0; chunk < 20; chunk += 1) {
         const res = await readTranscript({ ...target, address: target.bare,
           path: this.transcriptPath, fileId: this.transcriptFileId, offset: this.transcriptOffset });
@@ -1706,6 +1827,7 @@ export default class ChatPane extends View {
           || (this.transcriptPath !== null && res.path !== this.transcriptPath)
           || (this.transcriptFileId !== null && typeof res.file_id === "string" && res.file_id !== this.transcriptFileId);
         if (switched) {
+          this.piHeaderId = null;
           this.parser.reset();
           this.pendingQueue?.reset();
           this.expandedTools.clear();
@@ -1716,8 +1838,8 @@ export default class ChatPane extends View {
           this.openQuestions?.clear();
           this.openNotes?.clear();
           this.openTurns?.clear();
-          this.sessionMeta = null;
-          this.sessionMetaPath = null;
+          this.agySessionMeta = null;
+          this.agyMetaPath = null;
           this.collapsedLatest = false;
           this.lastNewestTurnId = null;
           this.visibleBlocks = THREAD_BLOCK_PAGE;
@@ -1731,6 +1853,7 @@ export default class ChatPane extends View {
           this.questionAwaiting?.clear();
           this.questionErrors?.clear();
           this.questionDrafts?.clear();
+          this.textCard = null;
           this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
           this.transcriptAtEof = false;
           this.questionSurfaceCache?.clear();
@@ -1747,6 +1870,7 @@ export default class ChatPane extends View {
         this.everVerified = true;
         if (res.guessed === false && typeof res.file_id === "string" && res.file_id) {
           clearPiFirstSendLock(bindKey);
+          verifiedEof = res.eof === true;
         }
         this.ensureTranscriptWatch(live, cx);
         // A reader without the field counts as a guess: Send stays off (fail closed).
@@ -1759,6 +1883,8 @@ export default class ChatPane extends View {
         if (typeof res.file_id === "string") this.transcriptFileId = res.file_id;
         const gotLines = Array.isArray(res.lines) && res.lines.length > 0;
         if (gotLines) {
+          // The saved-record reader can verify a Pi file without a live desktop record.
+          if (live.agent === "pi" && !this.parser.linesSeen) this.piHeaderId = piHeaderId(res.lines[0]);
           this.parser.pushLines(res.lines);
           anyUpdate = true;
         }
@@ -1771,7 +1897,7 @@ export default class ChatPane extends View {
           if (this.reconcilePending(liveNow, Date.now(), { pollCompleted: true })) {
             anyUpdate = true;
           }
-          if (this.reconcileQuestionState(liveNow, Date.now(), { pollCompleted: true })) {
+          if (this.reconcileQuestionState(liveNow, Date.now(), verifiedEof ? locksAtRead : null)) {
             anyUpdate = true;
           }
         }
@@ -1793,8 +1919,8 @@ export default class ChatPane extends View {
             if (this.isPickedChatTheme()) this.lastPickedLatestTurnId = latestId;
           }
           this.syncChatModeMeta(target);
-          if (target.agent === "claude" && this.transcriptPath) {
-            this.refreshSessionMeta(target, cx);
+          if ((target.agent === "agy" || target.agent === "claude") && this.transcriptPath) {
+            this.refreshAgyMeta(target, cx);
           }
         }
         if (this.pinnedToBottom) {
@@ -1972,7 +2098,7 @@ export default class ChatPane extends View {
   }
 
   // The image tray shows on Linux across all themes for running Claude/Pi chats (chat mode and
-  // Desktop Chat) and local Claude/Pi drafts; remote drafts and startup cards stay without it.
+  // Desktop Chat) and local Claude/Pi drafts; remote drafts, agy, and startup cards stay without it.
   imageTrayShown(live) {
     if (!this.imageInput) return false;
     if (this.draft) {
@@ -2286,6 +2412,7 @@ export default class ChatPane extends View {
     if (this.phase) return STARTUP_SEND_LINE[this.phase] ?? null;
     if (target?.kind === "file") return "Preview only — live send requires a bound agent terminal.";
     if (!isCurrentTarget || !target || target.kind !== "ready") return TERMINAL_CHANGED_LINE;
+    if (target.agent === "agy") return "Read-only for agy — use Terminal to send.";
     if (this.readError) return this.readError;
     if (!this.transcriptPath || this.verifiedInstanceKey !== target.instanceKey) {
       if (isCurrentTarget && this.isPiRecordNoFileYet(target)) {
@@ -2916,6 +3043,8 @@ export default class ChatPane extends View {
     }
     const prev = this.questionDrafts.get(cardItemKey) ?? null;
     const next = setDraftSinglePick(item.question, prev, questionIndex, optionIndex);
+    const field = this.textCard?.item === item ? this.textCard.fields[questionIndex] : null;
+    if (field?.value() && next[questionIndex] === optionIndex) field.set_value("");
     const draftChanged = !draftPicksEqual(prev, next);
     this.questionDrafts.set(cardItemKey, next);
     if (draftChanged) this.questionDraftRev = (this.questionDraftRev ?? 0) + 1;
@@ -2952,7 +3081,7 @@ export default class ChatPane extends View {
   }
 
   handleAnswerQuestion(item, optionIndex, cx) {
-    this.submitQuestionKeys(item, { optionIndex, picked: false, binding: null }, cx);
+    this.submitQuestion(item, { optionIndex, picked: false, binding: null }, cx);
   }
 
   handleSubmitQuestion(item, cx, binding = null) {
@@ -2961,32 +3090,16 @@ export default class ChatPane extends View {
     if (!cardItemKey || !item?.question) return;
     const picked = this.isPickedChatTheme();
     if (picked || binding !== null) {
-      const target = this.resolveCurrentTarget();
-      const prepared = preparePickedQuestionSend({
-        binding,
-        current: this.currentQuestionBindingState(target, cardItemKey),
-        inFlight: this.questionSendInFlight !== null,
-        awaiting: this.questionAwaiting.has(cardItemKey),
-        stopped: Boolean(this.stoppedErrorFor(cardItemKey)),
-        sentLock: this.sentPickedLockFor(item),
-        keysSupported: this.isQuestionKeysSupported(target),
-      });
-      if (!prepared.ok) return;
-      if (prepared.action.kind === "single") {
-        this.submitQuestionKeys(item, { optionIndex: prepared.action.optionIndex, picked: true, binding }, cx);
-      } else {
-        this.submitQuestionKeys(item, { picks: prepared.action.picks, picked: true, binding }, cx);
-      }
+      this.submitQuestion(item, { picked: true, binding }, cx);
       return;
     }
-    if (this.sentPickedLockFor(item)) return;
     const picks = this.questionDrafts.get(cardItemKey) ?? null;
     const action = submitQuestionAction({ item, draftPicks: picks });
     if (!action) return;
     if (action.kind === "single") {
-      this.submitQuestionKeys(item, { optionIndex: action.optionIndex, picked: false, binding: null }, cx);
+      this.submitQuestion(item, { optionIndex: action.optionIndex, picked: false, binding: null }, cx);
     } else {
-      this.submitQuestionKeys(item, { picks: action.picks, picked: false, binding: null }, cx);
+      this.submitQuestion(item, { picks: action.picks, picked: false, binding: null }, cx);
     }
   }
 
@@ -3027,6 +3140,7 @@ export default class ChatPane extends View {
     const sending = Boolean(this.questionSendInFlight && this.questionSendInFlight.itemKey === activeItem.itemKey);
     const action = classifyQuestionKey(event, {
       composerFocused: this.composerFocused,
+      fieldFocused: Boolean(this.textCard?.focused),
       item: activeItem,
       mode,
       sending,
@@ -3044,11 +3158,27 @@ export default class ChatPane extends View {
     }
   }
 
-  submitQuestionKeys(item, { optionIndex = null, picks = null, picked = false, binding = null }, cx) {
+  submitQuestion(item, { optionIndex = null, picks = null, picked = false, binding = null }, cx) {
     if (this.isCheck || this.closed || !this.chatMode) return;
     const cardItemKey = item?.itemKey ?? null;
     if (!cardItemKey) return;
+    // Losing the request (or switching to a legacy theme) must not silently send only the labels.
     const initialTarget = this.resolveCurrentTarget();
+    const card = this.textCardFor(initialTarget);
+    if (card?.item === item && card.fields.some((f) => f.value())
+        && (!picked || !this.isPickedChatTheme() || !card.request)) {
+      if (item.question.harness === "claude") {
+        this.questionErrors.set(cardItemKey, "Refused: the text request is no longer available. Answer in the terminal.");
+        cx.notify();
+      }
+      return;
+    }
+    if (this.sentPickedLockFor(item, { target: initialTarget })) {
+      this.questionErrors.set(cardItemKey, QUESTION_ALREADY_SENT);
+      cx.notify();
+      return;
+    }
+    let textAnswers = null;
     let expectedInstanceKey = this.activeInstanceKey;
     let expectedSession = { path: this.transcriptPath, fileId: this.transcriptFileId };
     if (picked) {
@@ -3058,10 +3188,12 @@ export default class ChatPane extends View {
         inFlight: this.questionSendInFlight !== null,
         awaiting: this.questionAwaiting.has(cardItemKey),
         stopped: Boolean(this.stoppedErrorFor(cardItemKey)),
-        sentLock: this.sentPickedLockFor(item),
         keysSupported: this.isQuestionKeysSupported(initialTarget),
       });
       if (!prepared.ok) return;
+      if (prepared.action.kind === "text") textAnswers = prepared.action.answers;
+      else if (prepared.action.kind === "single") optionIndex = prepared.action.optionIndex;
+      else picks = prepared.action.picks;
       expectedInstanceKey = prepared.expectedInstanceKey;
       expectedSession = prepared.expectedSession;
     } else {
@@ -3070,7 +3202,6 @@ export default class ChatPane extends View {
         this.questionSendInFlight !== null
         || this.questionAwaiting.has(cardItemKey)
         || this.stoppedErrorFor(cardItemKey)
-        || this.sentPickedLockFor(item)
       ) {
         return;
       }
@@ -3083,27 +3214,78 @@ export default class ChatPane extends View {
     const cardCallId = item?.id ?? null;
     const multiStep = picks !== null || !isSingleClickQuestion(item?.question);
     const lockScope = this.sentLockScope(initialTarget, { address: boundAddress, transcriptPath: expectedSession.path });
-    const preLock = picked
-      ? makePickedSentLock({ ...lockScope, itemKey: cardItemKey, callId: cardCallId, multiStep, nonce: String(++sentLockSeq) })
-      : null;
+    const preLock = makePickedSentLock({ ...lockScope, itemKey: cardItemKey, callId: cardCallId, multiStep, nonce: String(++sentLockSeq) });
     let lockWritten = false;
-    const keepLock = (timedOut, at = null) => {
-      if (!lockWritten || !preLock) return false;
-      const entry = sentPickedQuestionCards.get(preLock.key) ?? preLock.entry;
+    const keepLock = (timedOut, at = null, error = PICKED_SENT_TIMEOUT_LINE) => {
+      if (!lockWritten) return false;
+      const entry = sentPickedQuestionCards.get(preLock.key);
+      if (entry?.nonce !== preLock.entry.nonce) return false;
       if (at !== null) entry.at = at;
-      if (timedOut) { entry.timedOut = true; entry.error = PICKED_SENT_TIMEOUT_LINE; }
-      setSentPickedQuestionCard(preLock.key, entry, typeof terminals === "function" ? terminals() : null);
+      if (timedOut) { entry.timedOut = true; entry.error = error; }
       try { this.saveChatModeState(boundAddress); } catch { /* ignore */ }
       return true;
     };
 
-    this.questionSendInFlight = { itemKey: cardItemKey, optionIndex, picks, startedAt: Date.now() };
+    // A different view can send during the transcript or screen read. Check and take the
+    // slot synchronously at the first key or helper call, never at a read-only hc call.
+    const claimDispatch = () => {
+      if (!preLock) return "Cannot identify this question. Answer in the terminal.";
+      if (this.sentPickedLockFor(item, lockScope)) return QUESTION_ALREADY_SENT;
+      const exited = exitedAddresses(terminals());
+      if (exited.has(boundAddress)) return "The terminal exited.";
+      pruneExitedQuestionSlots(exited);
+      if (sentPickedQuestionCards.size >= QUESTION_SLOT_MAX) return "Too many unconfirmed questions" + (textAnswers ? "" : ". Answer in the terminal.");
+      preLock.entry.at = Date.now();
+      sentPickedQuestionCards.set(preLock.key, preLock.entry);
+      lockWritten = true;
+      try { this.saveChatModeState(boundAddress); } catch { /* ignore */ }
+      return null;
+    };
+
+    const flight = { itemKey: cardItemKey, optionIndex, picks, startedAt: Date.now() };
+    this.questionSendInFlight = flight;
     this.questionErrors.delete(cardItemKey);
     cx.notify();
 
     cx.spawn(async (spawnCx) => {
       try {
-        const outcome = await deliverQuestionAnswers({
+        const sendText = async () => {
+          let finish;
+          let reply = await answerCard({
+            target: initialTarget, item, requestId: binding.requestId, answers: textAnswers,
+            file: expectedSession, readOffset: () => this.transcriptOffset,
+            verifyFile: (t) => readTranscript({ ...t, address: t.bare, verifyOnly: true }),
+            checkLive: () => {
+              if (this.closed || !this.chatMode || !this.isPickedChatTheme()
+                  || this.readError || !this.transcriptAtEof) return "the chat changed";
+              const current = this.currentQuestionBindingState(this.resolveCurrentTarget(), cardItemKey);
+              return matchQuestionBinding(binding, current, { requireDraft: true }).ok ? null : "the question or draft changed";
+            },
+            onDispatch: () => {
+              const reason = claimDispatch();
+              if (!reason && initialTarget.agent === "claude") {
+                finish = beginClaudeAnswer(item.question, { session: initialTarget.recordTitle, answers: textAnswers });
+              }
+              return reason;
+            },
+          });
+          if (finish) {
+            const stillBound = () => !this.closed && this.chatMode && this.questionSendInFlight === flight
+              && this.resolveCurrentTarget().instanceKey === expectedInstanceKey
+              && this.verifiedInstanceKey === expectedInstanceKey && !this.readError && !this.transcriptGuessed
+              && this.transcriptPath === expectedSession.path && this.transcriptFileId === expectedSession.fileId
+              && this.parser.toolItemsById.get(cardCallId) === item;
+            // A layout reload can interrupt the usual poll loop. Check promptly after a receipt.
+            if (reply.result === "received" && stillBound() && item.question.state === "pending") {
+              await this.pollOnce(this.resolveCurrentTarget(), spawnCx);
+            }
+            this.wakePoll();
+            reply = await finish(reply, stillBound, (ms) => spawnCx.sleep(ms));
+          }
+          return reply.result === "accepted" ? { sent: true }
+            : { sent: false, error: `${reply.result === "refused" ? "Refused" : "Unconfirmed"}: ${reply.reason}. Answer in the terminal.` };
+        };
+        const outcome = textAnswers ? await sendText() : await deliverQuestionAnswers({
           boundAddress,
           expectedInstanceKey,
           expectedSession,
@@ -3180,9 +3362,9 @@ export default class ChatPane extends View {
           sleepFn: (ms) => spawnCx.sleep(ms),
           stepDelayMs: QUESTION_STEP_DELAY_MS,
           hcFn: (args) => {
-            if (preLock && !lockWritten && Array.isArray(args) && args[0] === "keys") {
-              lockWritten = true;
-              keepLock(false, Date.now());
+            if (!lockWritten && args[0] === "keys") {
+              const refusal = claimDispatch();
+              if (refusal) throw new Error(refusal);
             }
             return runHc(args);
           },
@@ -3210,7 +3392,7 @@ export default class ChatPane extends View {
           && PRE_DISPATCH_REFUSAL_REASONS.has(outcome.reason),
         );
         let keptUnknownLock = false;
-        if (lockWritten && preLock) {
+        if (lockWritten) {
           if (outcome.sent) {
             keepLock(false, sentAt);
           } else if (refusedBeforeDispatch) {
@@ -3219,14 +3401,19 @@ export default class ChatPane extends View {
               try { this.saveChatModeState(boundAddress); } catch { /* ignore */ }
             }
           } else {
-            keptUnknownLock = keepLock(true);
+            keptUnknownLock = keepLock(true, null, textAnswers ? outcome.error : undefined);
           }
         }
-        if (this.closed) return;
+        if (this.closed || this.questionSendInFlight !== flight) return;
         this.questionSendInFlight = null;
         if (outcome.sent) {
           this.questionErrors.delete(cardItemKey);
-          this.questionAwaiting.set(cardItemKey, { at: sentAt, optionIndex, multiStep, picked: Boolean(picked) });
+          if (textAnswers && initialTarget.agent === "claude") {
+            // The result is already in this transcript. Do not start a second wait.
+            spawnCx.notify();
+            return;
+          }
+          this.questionAwaiting.set(cardItemKey, { at: sentAt });
           this.wakePoll();
           spawnCx.notify();
           // Promptly check the transcript for the recorded answer.
@@ -3255,7 +3442,7 @@ export default class ChatPane extends View {
         spawnCx.notify();
       } catch (err) {
         const locked = keepLock(true);
-        if (this.closed) return;
+        if (this.closed || this.questionSendInFlight !== flight) return;
         this.questionSendInFlight = null;
         if (locked) {
           this.questionErrors.delete(cardItemKey);
@@ -3334,27 +3521,28 @@ export default class ChatPane extends View {
     });
   }
 
-  refreshSessionMeta(target, cx) {
+  refreshAgyMeta(target, cx) {
     if (!this.chatMode || this.isCheck || this.closed) return;
     const path = this.transcriptPath;
     if (!path) return;
     // A read of an earlier session that still runs must not hold back the read of this one.
-    if (this.sessionMetaBusy && this.sessionMetaPath === path) return;
+    if (this.agyMetaBusy && this.agyMetaPath === path) return;
     const machine = target?.machine ?? null;
-    this.sessionMetaBusy = true;
-    this.sessionMetaPath = path;
+    this.agyMetaBusy = true;
+    this.agyMetaPath = path;
     cx.spawn(async (spawnCx) => {
       try {
-        const meta = await readClaudeSessionMeta({ transcriptPath: path, machine });
+        const readMeta = target?.agent === "claude" ? readClaudeSessionMeta : readAgySessionMeta;
+        const meta = await readMeta({ transcriptPath: path, machine });
         if (this.closed || this.transcriptPath !== path) return;
-        const prev = JSON.stringify(this.sessionMeta);
+        const prev = JSON.stringify(this.agySessionMeta);
         const next = JSON.stringify(meta);
         if (prev !== next) {
-          this.sessionMeta = meta;
+          this.agySessionMeta = meta;
           spawnCx.notify();
         }
-      } catch { /* ignore unreadable session cache */ } finally {
-        if (this.sessionMetaPath === path) this.sessionMetaBusy = false;
+      } catch { /* ignore unreadable agy session cache */ } finally {
+        if (this.agyMetaPath === path) this.agyMetaBusy = false;
       }
     });
   }
@@ -4920,18 +5108,18 @@ export default class ChatPane extends View {
     this.lastHairline = fm.hairline;
 
     const colors = c.hasChat ? null : harnessColors(target?.agent, t);
-    const sessionMeta = isCurrentTarget && target?.agent === "claude" ? this.sessionMeta : null;
-    const model = isCurrentTarget ? (this.parser.model || sessionMeta?.model || null) : null;
+    const agyMeta = isCurrentTarget && (target?.agent === "agy" || target?.agent === "claude") ? this.agySessionMeta : null;
+    const model = isCurrentTarget ? (this.parser.model || agyMeta?.model || null) : null;
     const modelProvider = isCurrentTarget ? this.parser.modelProvider : null;
     const modelId = isCurrentTarget ? this.parser.modelId : null;
-    const thinkingLevel = isCurrentTarget ? (this.parser.thinkingLevel || sessionMeta?.effort || null) : null;
+    const thinkingLevel = isCurrentTarget ? (this.parser.thinkingLevel || agyMeta?.effort || null) : null;
     const rawUsage = isCurrentTarget ? this.parser.usageSummary() : null;
-    const usage = rawUsage && sessionMeta
+    const usage = rawUsage && agyMeta
       ? {
         ...rawUsage,
-        contextWindow: rawUsage.contextWindow ?? sessionMeta.contextWindow ?? null,
-        costUsd: rawUsage.costUsd > 0 ? rawUsage.costUsd : (sessionMeta.costUsd ?? 0),
-        hasUsage: rawUsage.hasUsage || (typeof sessionMeta.costUsd === "number" && sessionMeta.costUsd > 0),
+        contextWindow: rawUsage.contextWindow ?? agyMeta.contextWindow ?? null,
+        costUsd: rawUsage.costUsd > 0 ? rawUsage.costUsd : (agyMeta.costUsd ?? 0),
+        hasUsage: rawUsage.hasUsage || (typeof agyMeta.costUsd === "number" && agyMeta.costUsd > 0),
       }
       : rawUsage;
     const hasPaneHeader = !this.isCheck && layoutUsesPaneLocal(layout());
@@ -5020,7 +5208,7 @@ export default class ChatPane extends View {
           stopped: questionCtx.stoppedByKey.has(newestPending.itemKey),
         }))
       : null;
-    const hasLiveInteractiveQuestion = newestPendingMode === "live_interactive";
+    const hasLiveInteractiveQuestion = newestPendingMode === "live_interactive" && (!newestSentMatches || newestWaiting);
     const hasStoppedQuestion = newestPendingMode === "live_stopped"
       || (c.hasChat && liveQuestions.some((q) => questionCtx.stoppedByKey.has(q.itemKey)));
     const disabledReason = canSend

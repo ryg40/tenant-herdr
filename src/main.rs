@@ -16,6 +16,7 @@ mod layout_sync;
 mod links;
 mod model;
 mod mirror;
+#[cfg(test)] mod mirror_fixtures;
 mod mirror_sync;
 mod place;
 mod persist;

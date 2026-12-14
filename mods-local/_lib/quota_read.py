@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The one file reader of the quota-meters mod. Standard library only; it writes nothing.
 
-It opens only the files of FILES, in the two folders below the home folder, and takes no argument. Each step below
+It opens only the readings in FILES and the six slot preferences in METERS, and takes no argument. Each step below
 home opens with O_NOFOLLOW, so a symbolic link refuses its folder or its file at the time it opens. A file that is not
 a regular file, a file with a second hard link, a file of another user, a file over LIMIT bytes and a text that is
 not UTF-8 are refused too. A missing file is no reading, not a refusal.
@@ -24,9 +24,13 @@ import stat
 import sys
 
 LIMIT = 64 * 1024
+PREFERENCE_LIMIT = 1024
 SHARED = (".cache", "claude-pi-footer")
 STORE = (".local", "state", "claude-accounts")
-# The key, the folder below home and the name of every file that the mod reads. No other file opens.
+SLOTS = ("1", "2", "3")
+PREFERENCES = (".local", "state", "tenant-pi", "quota-meters")
+METERS = {(provider, slot): f"{provider}-{slot}.json" for provider in ("codex", "claude") for slot in SLOTS}
+# The key, the folder below home and the name of every reading that the mod accepts.
 FILES = (
     ("store", STORE, "state.json"),
     ("usage", SHARED, "usage.json"),
@@ -39,12 +43,13 @@ FILES = (
     ("rate-limits-3", SHARED, "rate-limits-3.json"),
     ("codex", SHARED, "codex-usage.json"),
     ("copilot", SHARED, "copilot-usage.json"),
-    ("google", SHARED, "antigravity-usage.json"),
+    ("antigravity", SHARED, "antigravity-usage.json"),
     ("openrouter", SHARED, "openrouter-usage.json"),
 )
-# Plain names only: no separator and no "..", so no path leaves the two folders.
-assert all(re.fullmatch(r"[a-z0-9-]+\.json", name) for _, _, name in FILES)
-assert all(re.fullmatch(r"\.?[a-z0-9-]+", part) for _, folder, _ in FILES for part in folder)
+# Plain names only: no separator and no "..".
+for _, folder, name in FILES + tuple((key, PREFERENCES, name) for key, name in METERS.items()):
+    assert re.fullmatch(r"[a-z0-9-]+\.json", name)
+    assert all(re.fullmatch(r"\.?[a-z0-9-]+", part) for part in folder)
 
 NOFOLLOW = getattr(os, "O_NOFOLLOW", None)
 FLAGS = os.O_RDONLY | (NOFOLLOW or 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0)
@@ -67,7 +72,6 @@ MAX_DURATION_MS = 2 * 60 * 60 * 1000
 ISO_TIME = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{1,9})?(?:Z|[+-]([0-9]{2}):([0-9]{2}))")
 ACCOUNT_HASH = re.compile(r"[0-9a-f]{12}")
 # The fixed labels and ids of sources.js. Keep them the same there.
-SLOTS = {"1", "2", "3"}
 CLAUDE_KINDS = {"session", "weekly_all", "weekly_scoped"}
 CLAUDE_MODELS = {"opus", "sonnet", "fable"}
 CODEX_PROVIDER = re.compile(r"openai-codex(?:-([1-9][0-9]{0,2}))?")
@@ -77,7 +81,7 @@ CODEX_PLANS = {"free", "go", "plus", "pro", "pro_lite", "team", "business", "ent
 COPILOT_STATES = {"ok", "error", "absent"}
 COPILOT_WINDOWS = {"premium", "chat", "compl"}
 COPILOT_PLAN = re.compile(r"[a-z_]{1,40}")
-GOOGLE_WINDOWS = {"5h", "7d"}
+ANTIGRAVITY_WINDOWS = {"5h", "7d"}
 OPENROUTER_INTERVALS = {"daily", "weekly", "monthly"}
 # The whitespace that a model name may have around it: ASCII and the no-break space, as `ASCII_SPACE` of sources.js.
 # str.strip() with no argument and String.prototype.trim() remove different Unicode spaces, so neither runs.
@@ -271,14 +275,14 @@ def copilot_shape(v):
     )))
 
 
-def google_shape(v):
+def antigravity_shape(v):
     """antigravity-usage.json of ops-footer."""
     return fields(
         at=number(v.get("at"), EPOCH_MS),
         backoffAt=number(v.get("backoffAt"), EPOCH_MS),
         backoffUntil=number(v.get("backoffUntil"), EPOCH_MS),
         windows=items(v.get("windows"), 2, lambda w: fields(
-            name=label(w.get("name"), GOOGLE_WINDOWS),
+            name=label(w.get("name"), ANTIGRAVITY_WINDOWS),
             percent=number(w.get("percent"), PERCENT),
             resetsAt=number(w.get("resetsAt"), EPOCH_MS),
         )),
@@ -302,7 +306,7 @@ SHAPES = {
     "store": store_shape,
     "usage": usage_shape, "usage-1": usage_shape, "usage-2": usage_shape, "usage-3": usage_shape,
     "rate-limits": session_shape, "rate-limits-1": session_shape, "rate-limits-2": session_shape, "rate-limits-3": session_shape,
-    "codex": codex_shape, "copilot": copilot_shape, "google": google_shape, "openrouter": openrouter_shape,
+    "codex": codex_shape, "copilot": copilot_shape, "antigravity": antigravity_shape, "openrouter": openrouter_shape,
 }
 assert list(SHAPES) == [key for key, _, _ in FILES]
 
@@ -316,7 +320,12 @@ def emit(value):
     sys.stdout.write("\n")
 
 
-def open_below(dir_fd, name, want_dir):
+def check_preference_dir(info):
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise Refused("unsafe-folder")
+
+
+def open_below(dir_fd, name, want_dir, *, private=False):
     """Opens one name in a folder with O_NOFOLLOW. None: it does not exist."""
     try:
         fd = os.open(name, FLAGS, dir_fd=dir_fd)
@@ -326,16 +335,21 @@ def open_below(dir_fd, name, want_dir):
         raise Refused("link" if e.errno in LINK_ERRORS else "error") from None
     try:
         info = os.fstat(fd)
-        if want_dir and not stat.S_ISDIR(info.st_mode):
-            raise Refused("not-folder")
-        if not want_dir:
+        if want_dir:
+            if not stat.S_ISDIR(info.st_mode):
+                raise Refused("not-folder")
+            if private:
+                check_preference_dir(info)
+        else:
             if not stat.S_ISREG(info.st_mode):
                 raise Refused("not-file")
             if info.st_nlink != 1:
                 raise Refused("hard-link")
             if info.st_uid != os.geteuid():
                 raise Refused("owner")
-            if info.st_size > LIMIT:
+            if private and info.st_mode & 0o7177:
+                raise Refused("permissions")
+            if info.st_size > (PREFERENCE_LIMIT if private else LIMIT):
                 raise Refused("large")
     except BaseException:
         os.close(fd)
@@ -343,12 +357,12 @@ def open_below(dir_fd, name, want_dir):
     return fd
 
 
-def open_folder(home_fd, parts):
+def open_folder(home_fd, parts, *, private=False):
     """The folder below home, one step at a time. None: a step does not exist."""
     fd = os.dup(home_fd)
     try:
         for part in parts:
-            step = open_below(fd, part, True)
+            step = open_below(fd, part, True, private=private)
             os.close(fd)
             fd = step
             if fd is None:
@@ -360,18 +374,19 @@ def open_folder(home_fd, parts):
         raise
 
 
-def read_text(dir_fd, name):
-    fd = open_below(dir_fd, name, False)
+def read_text(dir_fd, name, *, private=False):
+    fd = open_below(dir_fd, name, False, private=private)
     if fd is None:
         return None
     try:
+        limit = PREFERENCE_LIMIT if private else LIMIT
         chunks, size = [], 0
         while True:
-            chunk = os.read(fd, 16384)
+            chunk = os.read(fd, limit + 1 - size if private else 16384)
             if not chunk:
                 break
             size += len(chunk)
-            if size > LIMIT:
+            if size > limit:
                 raise Refused("large")
             chunks.append(chunk)
     except OSError:
@@ -406,6 +421,58 @@ def reading(dir_fd, name, key):
         raise Refused("shape") from None
 
 
+def meter_enabled(dir_fd, name):
+    """Absent preserves the old behavior. Only a single boolean true can enable a present preference."""
+    try:
+        text = read_text(dir_fd, name, private=True)
+        if text is None:
+            return True
+        # Keep the pairs to reject duplicate keys. A JSON array is a list, not a tuple.
+        pairs = json.loads(text, object_pairs_hook=tuple, parse_constant=refuse_constant)
+        return isinstance(pairs, tuple) and len(pairs) == 1 and pairs[0][0] == "enabled" and pairs[0][1] is True
+    except (Refused, OSError, ValueError, RecursionError):
+        return False
+
+
+def apply_preferences(home_fd, files):
+    """Filter a complete answer for both the rail and chat. Never change the store or the unnumbered fallback."""
+    try:
+        # Match the kit's HOME checks for preferences only. Quota readings may follow links to home.
+        home = os.environ.get("HOME", "")
+        if not os.path.isabs(home) or ".." in home.split("/"):
+            raise Refused("unsafe-home")
+        # Like Node's path.resolve, collapse even a double leading slash.
+        if os.path.realpath(home) != os.path.normpath("/" + home.lstrip("/")):
+            raise Refused("unsafe-home")
+        check_preference_dir(os.fstat(home_fd))
+        folder = open_folder(home_fd, PREFERENCES, private=True)
+    except (Refused, OSError):
+        disabled = METERS  # No preference below an unsafe path can be trusted.
+    else:
+        if folder is None:
+            return
+        try:
+            disabled = [key for key, name in METERS.items() if not meter_enabled(folder, name)]
+        finally:
+            os.close(folder)
+
+    hidden = set()
+    for provider, slot in disabled:
+        if provider == "claude":
+            files[f"usage-{slot}"] = files[f"rate-limits-{slot}"] = None
+        else:
+            hidden.add(f"openai-codex-{slot}")
+            if slot == "1":
+                hidden.add("openai-codex")
+    codex = files["codex"]
+    if codex and hidden:
+        snapshot = codex.get("snapshot", {})
+        if "accounts" in snapshot:
+            snapshot["accounts"] = [a for a in snapshot["accounts"] if a.get("provider") not in hidden]
+        for provider in hidden:
+            codex.get("goodAt", {}).pop(provider, None)
+
+
 def main():
     if len(sys.argv) > 1:
         return emit({"ok": False, "error": "no argument is taken"})
@@ -438,6 +505,7 @@ def main():
                 files[key] = reading(place, name, key)
             except Refused as r:
                 refused[key] = str(r)
+        apply_preferences(home_fd, files)
     finally:
         for place in folders.values():
             if isinstance(place, int):

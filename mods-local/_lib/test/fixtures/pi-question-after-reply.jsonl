@@ -1,0 +1,5 @@
+{"type":"session","version":3,"id":"019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b","timestamp":"2026-12-07T09:00:00.000Z","cwd":"/work"}
+{"type":"message","id":"start","message":{"role":"user","content":"Run the check."}}
+{"type":"message","id":"reply","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"The check started."}]}}
+{"type":"custom_message","id":"wake","customType":"herdr-watch","content":"The check ended.","display":true}
+{"type":"message","id":"ask","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","id":"call_abc123|fc_def456","name":"ask_user_question","arguments":{"questions":[{"question":"Which option?","header":"Choice","multiSelect":false,"options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}]}]}}]}}

@@ -1,0 +1,89 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.339",
+  "columns": 70,
+  "origin": "The dialog part of a real Claude Code 2.1.339 screen (hc read --json --lines 0), 70 columns, 2026-12-07. A call of 3 questions with a multi-select question in the middle, for the picks Blue, Small + Large, Round.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color for the test card?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red",
+            "description": "A warm color."
+          },
+          {
+            "label": "Blue",
+            "description": "A cool color."
+          }
+        ]
+      },
+      {
+        "question": "Pick the sizes that fit?",
+        "header": "Sizes",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Small",
+            "description": "The small size."
+          },
+          {
+            "label": "Medium",
+            "description": "The medium size."
+          },
+          {
+            "label": "Large",
+            "description": "The large size."
+          }
+        ]
+      },
+      {
+        "question": "Pick a shape for the card?",
+        "header": "Shape",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Round",
+            "description": "Soft corners."
+          },
+          {
+            "label": "Square",
+            "description": "Sharp corners."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    [
+      0,
+      2
+    ],
+    0
+  ],
+  "keys": [
+    "2",
+    "1",
+    "3",
+    "tab",
+    "1",
+    "enter"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": null,
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────────────────────────────\n  Ask  Color   Sizes   Shape   Submit\n\n  Pick a color for the test card?\n  ❯ 1. Red\n       A warm color.\n    2. Blue\n       A cool color.\n    3. Type something else\n\n  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel"
+  }
+}

@@ -1,0 +1,85 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.333",
+  "columns": null,
+  "origin": "A short copy of the dialog part of a real Claude Code 2.1.333 screen of the sandbox qguard (2026-11-30), with a rule of 60 cells; the width of the terminal is not recorded. The options have no descriptions; a call of 3 questions with a single-select question in the middle.",
+  "question": {
+    "questions": [
+      {
+        "question": "Enable features?",
+        "header": "Features",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Cache"
+          },
+          {
+            "label": "Audit"
+          },
+          {
+            "label": "Tracing"
+          }
+        ]
+      },
+      {
+        "question": "Pick a color?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red"
+          },
+          {
+            "label": "Blue"
+          }
+        ]
+      },
+      {
+        "question": "Target platforms?",
+        "header": "Targets",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Linux"
+          },
+          {
+            "label": "macOS"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    [
+      0,
+      2
+    ],
+    1,
+    [
+      1
+    ]
+  ],
+  "keys": [
+    "1",
+    "3",
+    "tab",
+    "2",
+    "2",
+    "tab",
+    "enter"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": null,
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────\n←  ☐ Features  ☐ Color  ☐ Targets  ✔ Submit  →\nEnable features?\n❯ 1. [ ] Cache\n  2. [ ] Audit\n  3. [ ] Tracing\n  4. [ ] Type something\n     Next\n────────────────────────────────────────────────────────────\n  5. Chat about this\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel"
+  }
+}

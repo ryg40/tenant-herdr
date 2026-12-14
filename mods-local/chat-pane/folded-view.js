@@ -92,6 +92,8 @@ import {
   PICKED_SENT_TIMEOUT_LINE,
   SUBMIT_ANSWERS_BUTTON_ID,
   buildQuestionCardSurface,
+  cardOutcomeLabel,
+  cardQuestion,
   classifyPickedQuestionCard,
   makeQuestionBinding,
   questionHeadMeta,
@@ -1034,6 +1036,7 @@ function renderPickedQuestionCard(c, mono, item, built, {
   sending = false,
   waiting = false,
   draftPicks = null,
+  draftTexts = null,
   questionCtx = null,
 } = {}) {
   const nodeById = new Map();
@@ -1065,10 +1068,11 @@ function renderPickedQuestionCard(c, mono, item, built, {
       transcriptFileId: cardBinding.transcriptFileId,
       item,
       draftRevision: questionCtx?.draftRevision ?? null,
-      draftPicks,
+      draftPicks, draftTexts, requestId: questionCtx?.textCard?.request?.id,
     })
     : null;
   const headMeta = questionHeadMeta(mode, { questions, sending, waiting });
+  headMeta.label = cardOutcomeLabel(item.question) ?? headMeta.label;
   const hm = formatHm(item?.startedAt);
   const safeKey = String(item?.itemKey ?? "q").replace(/[^A-Za-z0-9_.:-]/g, "_").slice(0, 48);
   const showKeys = isInteractive && singleQuestion
@@ -1180,6 +1184,16 @@ function renderPickedQuestionCard(c, mono, item, built, {
         }
       }
 
+      const field = nodeById.get(`q${qi}-text`);
+      if (field?.kind === "textField" && isInteractive && cardBinding) {
+        sectionEls.push(
+          v_flex().id(`fh-q-${safeKey}-text-${qi}`).min_w(0).mx(10).my(5).px(12).py(8)
+            .bg(c.muted).rounded(10).border_1().border_color(field.message ? c.destructive : c.borderStrong)
+            .on_mouse_down("left", (_event, cx) => cx.stop_propagation())
+            .child(Textarea.new(questionCtx.textCard.fields[qi]).w_full().text_size(14).text_color(c.foreground)),
+        );
+      }
+
       for (const extraId of [`q${qi}-custom`, `q${qi}-unans`, `q${qi}-note`]) {
         const extraNode = nodeById.get(extraId);
         if (extraNode?.text) {
@@ -1213,7 +1227,7 @@ function renderPickedQuestionCard(c, mono, item, built, {
     const submitLabel = submitBtn?.child?.text || "Send answer";
     const jumpLabel = jumpBtn?.child?.text || (mode === "live_stopped" ? "Finish in the terminal" : "Answer in the terminal");
     const footHint = mode === "live_interactive" && !canSendAnswer
-      ? "Select an option to send."
+      ? (draftTexts ? "Answer each question." : "Select an option to send.")
       : "";
     footEl = h_flex().id(`fh-q-foot-${safeKey}`).w_full().min_w(0)
       .flex_wrap().items_center().gap(8).px(18).pt(12).pb(16)
@@ -1223,7 +1237,7 @@ function renderPickedQuestionCard(c, mono, item, built, {
           .bg(canSendAnswer ? c.primary : c.secondary)
           .text_size(13).font_semibold()
           .text_color(canSendAnswer ? c.primaryForeground : c.mutedForeground)
-          .when(!canSendAnswer, (btn) => btn.tooltip("Select an option first"))
+          .when(!canSendAnswer, (btn) => btn.tooltip(footHint))
           .when(canSendAnswer, (btn) => btn.cursor_pointer()
             .hover((s) => s.bg(c.primaryHover))
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -1288,14 +1302,19 @@ function renderPickedQuestionCard(c, mono, item, built, {
 export function renderQuestionCard(t, m, item, { generation = 0, questionCtx = null, mono = null } = {}) {
   const c = chatTokens(t);
   const picked = c.hasChat;
+  const question = cardQuestion(item.question);
+  if (question !== item.question) item = { ...item, question };
   const stoppedError = questionCtx?.stoppedByKey?.get(item.itemKey) ?? null;
   const stopped = Boolean(stoppedError);
-  const rawSent = picked ? (questionCtx?.sentByKey?.get(item.itemKey) ?? null) : null;
+  const rawSent = questionCtx?.sentByKey?.get(item.itemKey) ?? null;
   const sentEntry = rawSent && (rawSent.callId ?? null) === (item?.id ?? null) ? rawSent : null;
   const sending = Boolean(questionCtx?.inFlightKey && questionCtx.inFlightKey === item.itemKey);
   const waiting = Boolean(questionCtx?.awaitingKeys?.has(item.itemKey) || sentEntry?.waiting);
   const sentLocked = Boolean(sentEntry?.locked);
-  const mode = picked
+  const card = questionCtx?.textCard?.item === item ? questionCtx.textCard : null;
+  const draftTexts = picked && card?.request ? card.fields.map((field) => field.value()) : null;
+  const unavailable = !draftTexts && card?.fields.some((field) => field.value());
+  const baseMode = picked
     ? classifyPickedQuestionCard({
       item,
       target: questionCtx?.target ?? null,
@@ -1319,19 +1338,20 @@ export function renderQuestionCard(t, m, item, { generation = 0, questionCtx = n
       stopped,
     });
   const draftPicks = questionCtx?.draftByKey?.get(item.itemKey) ?? null;
+  const mode = (unavailable || sentLocked) && baseMode === "live_interactive" && !waiting && !sending ? "live_terminal" : baseMode;
   const errorText = stopped
     ? stoppedError
-    : (picked && sentLocked && !waiting
+    : (sentLocked && !waiting && !sending
       ? (sentEntry.error || PICKED_SENT_TIMEOUT_LINE)
       : (picked && mode === "live_terminal"
-        ? null
+        ? (unavailable ? "The text request is no longer available. Answer in the terminal." : null)
         : (questionCtx?.errorByKey?.get(item.itemKey) ?? null)));
 
   let built = null;
   const cache = questionCtx?.surfaceCache ?? null;
   const q = item?.question ?? null;
   const cacheSig = cache && q
-    ? `${picked ? 1 : 0}|${mode}|${sending ? 1 : 0}|${waiting ? 1 : 0}|${errorText ?? ""}|${JSON.stringify(draftPicks)}|${q.state ?? ""}|${Array.isArray(q.answers) ? q.answers.length : 0}|${q.globalNote ?? ""}`
+    ? `${picked ? 1 : 0}|${draftTexts ? questionCtx.draftRevision : "-"}|${mode}|${sending ? 1 : 0}|${waiting ? 1 : 0}|${errorText ?? ""}|${JSON.stringify(draftPicks)}|${q.state ?? ""}|${Array.isArray(q.answers) ? q.answers.length : 0}|${q.globalNote ?? ""}`
     : null;
   if (cache && cacheSig) {
     const hit = cache.get(item.itemKey);
@@ -1340,7 +1360,7 @@ export function renderQuestionCard(t, m, item, { generation = 0, questionCtx = n
     }
   }
   if (!built) {
-    built = buildQuestionCardSurface({ item, mode, draftPicks, sending, waiting, errorText, picked });
+    built = buildQuestionCardSurface({ item, mode, draftPicks, draftTexts, sending, waiting, errorText, picked });
     if (cache && cacheSig && built) {
       if (cache.size > 64) cache.clear();
       cache.set(item.itemKey, { questionRef: q, sig: cacheSig, built });
@@ -1349,7 +1369,7 @@ export function renderQuestionCard(t, m, item, { generation = 0, questionCtx = n
   if (!built?.tree?.root) return null;
 
   if (picked) {
-    return renderPickedQuestionCard(c, mono, item, built, { mode, sending, waiting, draftPicks, questionCtx });
+    return renderPickedQuestionCard(c, mono, item, built, { mode, sending, waiting, draftPicks, draftTexts, questionCtx });
   }
 
   const isInteractive = mode === "live_interactive" && !sending && !waiting;
@@ -2096,7 +2116,7 @@ export function renderChatModeComposer(t, mono, m, {
   const sendBtnBg = sendActive ? solidBg : (c.hasChat ? c.secondary : withAlpha(solidBg, 0.28));
   const sendBtnFg = sendActive ? solidFg : (c.hasChat ? c.mutedForeground : solidFg);
   // The narrow-pane gutter and the hidden hint only with image input (its picker button takes
-  // the room); macOS and Windows chats keep the composer and the send hint of 6c55e1f.
+  // the room); macOS, Windows and agy chats keep the composer and the send hint of 6c55e1f.
   const hideHint = imageInput && paneWidth > 0 && paneWidth < 520;
   const wrapPadX = imageInput && paneWidth > 0 && paneWidth < 460 ? 10 : m.threadPadX;
   const imagesTray = hasImages

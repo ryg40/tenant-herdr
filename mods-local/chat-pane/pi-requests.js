@@ -8,11 +8,12 @@ import {
   unlinkSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { callIdFits, cleanQuestions, okText, piQuestions } from "../_lib/question-record.js";
+
+export { cleanQuestions, piQuestions };
 
 const TERM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SESS_RE = /^[A-Za-z0-9-]{1,128}$/;
-// Each C0 character but tab and new line, DEL and C1: they can drive the terminal.
-const BAD_TEXT_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
 const SPOOL_PARTS = [".local", "state", "herdr-app", "chat-requests"];
 const RECORD_RE = /^req_[0-9a-f]{32}\.json$/;
 const AUX_RE = /^req_[0-9a-f]{32}\.(?:answer|receipt)\.json$/;
@@ -31,51 +32,7 @@ const ANSWER_KEYS = "answers,decision,id,session,terminal,v";
 const ENTRY_KEYS = "custom_text,question_index,selected";
 
 const iso = (ms) => new Date(ms).toISOString();
-// The length first: a long text is refused before it is read.
-const okRaw = (v, max) => typeof v === "string" && v.length <= 2 * max && v.isWellFormed() && !BAD_TEXT_RE.test(v) && [...v].length <= max;
-const okText = (v, max, nullable = false) => (v == null ? nullable : okRaw(v, max) && v.trim() !== "");
-// An optional text of a call: null when absent or blank, undefined when the raw text breaks a rule.
-const optText = (v, max) => (v == null ? null : !okRaw(v, max) ? undefined : v.trim() === "" ? null : v);
-
-/** The tool call ID of a record: 1 to 1,024 bytes, no control character. */
-export const validCallId = (v) => typeof v === "string" && v.length > 0 && v.isWellFormed()
-  && !/[\x00-\x1f\x7f-\x9f]/.test(v) && Buffer.byteLength(v, "utf8") <= 1_024;
-
-/** The question list of a record, checked against the bounds of the contract, or null. */
-export function cleanQuestions(list) {
-  if (!Array.isArray(list) || list.length < 1 || list.length > 4) return null;
-  const out = [];
-  const seenQ = new Set();
-  for (const q of list) {
-    if (!q || typeof q !== "object" || !okText(q.question, 2_000) || seenQ.has(q.question) || !okText(q.header, 128, true)
-      || typeof q.multi_select !== "boolean" || !Array.isArray(q.options) || q.options.length < 1 || q.options.length > 4) return null;
-    seenQ.add(q.question);
-    const labels = new Set();
-    const options = [];
-    for (const o of q.options) {
-      if (!o || typeof o !== "object" || !okText(o.label, 256) || labels.has(o.label) || !okText(o.description, 1_000, true)) return null;
-      labels.add(o.label);
-      options.push({ label: o.label, description: o.description ?? null });
-    }
-    out.push({ question: q.question, header: q.header ?? null, multi_select: q.multi_select, options });
-  }
-  return out;
-}
-
-/** The questions of a Pi `ask_user_question` call (the prompt event, or the call of the transcript) in
- *  record form, or null when one breaks a bound. A long list is refused before its elements are read. */
-export function piQuestions(list) {
-  if (!Array.isArray(list) || list.length < 1 || list.length > 4) return null;
-  const shaped = [];
-  for (const q of list) {
-    if (!q || typeof q !== "object" || !Array.isArray(q.options) || q.options.length < 1 || q.options.length > 4) return null;
-    const header = optText(q.header, 128);
-    const options = q.options.map((o) => ({ label: o?.label, description: optText(o?.description, 1_000) }));
-    if (header === undefined || options.some((o) => o.description === undefined)) return null;
-    shaped.push({ question: q.question, header, multi_select: q.multiSelect === true, options });
-  }
-  return cleanQuestions(shaped);
-}
+export const validCallId = (v) => callIdFits(v, Buffer.byteLength);
 
 /** The record `id` of the question call `callId` with checked `questions`, or null when it passes 16,384 bytes
  *  with its line feed, also when closed. The bridge sizes a Pi call with no record through it too. */
@@ -270,10 +227,21 @@ export default function publishPiRequests(pi, { env = process.env, platform = pr
       writeRecord(env, entry.dir, entry.name, { ...entry.rec, status: "closed", closed_at: iso(now()) }, false);
     } catch { /* expires */ }
   };
+  // The lease of `entry` ended at `nowMs` (`expires_at` passed, for example in a stopped process): the record closes,
+  // with `not_found` for an unread answer file, and is never renewed or answered.
+  const expired = (callId, entry, nowMs = now()) => {
+    if (nowMs < Date.parse(entry.rec.expires_at)) return false;
+    close(callId);
+    return true;
+  };
   // Reads the answer file of `entry` one time, checks it against the record and gives it to the package; the verdict
   // goes into the receipt. The spool checks come first at each poll; a failed check writes nothing. Then the
   // receipt: one before the read (not of this publisher), with or without an answer file, gives no event and
-  // ends the writes, also of the heartbeat, since no one can answer the record. Never logs an answer.
+  // ends the writes, also of the heartbeat, since no one can answer the record. Then the lease, before the read
+  // and again after the read and the check, directly before the event: an answer file after it ended gives no
+  // event, and the close gives it `not_found` (the answer counts as read only after the second check).
+  // Limit: the last check and the event are not atomic; a stop of the process between them can still deliver a
+  // late answer. Never logs an answer.
   const take = (callId, entry) => {
     const { rec } = entry;
     const file = join(entry.dir, `${rec.id}.answer.json`);
@@ -285,12 +253,14 @@ export default function publishPiRequests(pi, { env = process.env, platform = pr
       if (!stop && !lstatSync(file, { throwIfNoEntry: false })) return;
     } catch { stop = true; }
     if (stop) { drop(callId, entry); return; }
-    entry.read = true;
+    if (expired(callId, entry)) return;
     clearInterval(entry.poll);
     const obj = readAnswer(file);
     const mapped = obj && typeof obj === "object" && Object.keys(obj).sort().join() === ANSWER_KEYS && obj.v === 1
       && obj.id === rec.id && obj.session === rec.session && obj.terminal === rec.terminal && obj.decision === "accept"
       ? mapAnswers(obj.answers, rec.questions) : { code: "invalid_payload" };
+    if (expired(callId, entry)) return;
+    entry.read = true;
     let code = mapped.code ?? null;
     if (!code) {
       let verdict = null;
@@ -338,7 +308,10 @@ export default function publishPiRequests(pi, { env = process.env, platform = pr
       open.set(rec.tool_call_id, entry);
       entry.timer = setInterval(() => {
         if (open.get(rec.tool_call_id) !== entry) return;
-        entry.rec = { ...entry.rec, expires_at: iso(now() + LIFE_MS) };
+        // One clock sample for the decision and the new lease: a renewal starts while the old lease holds.
+        const nowMs = now();
+        if (expired(rec.tool_call_id, entry, nowMs)) return;
+        entry.rec = { ...entry.rec, expires_at: iso(nowMs + LIFE_MS) };
         // A failed check or write ends the writes of this record.
         try { writeRecord(env, dir, name, entry.rec, false); } catch { drop(rec.tool_call_id, entry); }
       }, HEARTBEAT_MS);

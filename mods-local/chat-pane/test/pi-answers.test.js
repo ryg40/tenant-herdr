@@ -1,15 +1,18 @@
 // node --test mods-local/chat-pane/test/pi-answers.test.js
 // The answer of a Pi question as data: the helper (request-answer.py) claims the answer file, the publisher
 // (pi-requests.js) gives it to the question package and writes the receipt. Wrong answer, wrong target, lost
-// answer, double answer, terminal escape, write scope.
+// answer, late answer and expired lease, double answer, terminal escape, write scope.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import publishPiRequests from "../pi-requests.js";
+import { appTerminal, chatTarget } from "../target.js";
+import { readPiCardRequest, sendPiCardAnswer } from "../pi-card.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HELPER = path.join(HERE, "../request-answer.py");
@@ -34,13 +37,13 @@ const file = (spool, rec, kind) => path.join(spool, `${rec.id}.${kind}.json`);
 const readJson = (p) => JSON.parse(fs.readFileSync(p, "utf8"));
 
 // A Pi in terminal t1 with the publisher and a stand-in of the question package, which takes each answer
-// event (kept in `events`) and accepts it inside the emit.
-function piWith(t, spool) {
+// event (kept in `events`) and accepts it inside the emit. `now`: the clock of the publisher (default Date.now).
+function piWith(t, spool, now) {
   const hooks = new Map();
   const bus = new Map();
   const events = [];
   const pi = { on: (name, fn) => hooks.set(name, fn), events: { on: (name, fn) => bus.set(name, fn), emit: (name, data) => bus.get(name)?.(data) } };
-  publishPiRequests(pi, { env: { HC_TERMINAL_ID: "t1", HERDR_CHAT_REQUESTS_DIR: spool }, platform: "linux" });
+  publishPiRequests(pi, { env: { HC_TERMINAL_ID: "t1", HERDR_CHAT_REQUESTS_DIR: spool }, platform: "linux", now });
   bus.set("rpiv:ask-user:answer", (data) => {
     events.push(data);
     pi.events.emit("rpiv:ask-user:answer-result", { ok: true, requestId: data.requestId, toolCallId: data.toolCallId });
@@ -92,6 +95,66 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // The package finds an answer by `questionIndex` and takes `optionIndexes` as a set: an answer event in one order.
 const inOrder = (e) => ({ ...e, answers: [...e.answers].sort((a, b) => a.questionIndex - b.questionIndex)
   .map((a) => ({ ...a, optionIndexes: [...a.optionIndexes].sort((x, y) => x - y) })) });
+
+test("the Pi card rechecks the request and terminal and sends text through one private file, never keys", async (t) => {
+  const spool = scratch(t);
+  const pi = piWith(t, spool);
+  const rec = pi.ask(QUESTIONS, "card");
+  const item = { id: "card", question: { state: "pending", harness: "pi", questions: QUESTIONS } };
+  const raw = { address: "t1", state: "live", id: 400, pid: 400, created_ms: 1700000000000,
+    status: { state: "blocked", kind: "question", app: "pi" }, foreground: { pid: 401, name: "pi", argv: ["pi"] },
+    records: { "desktop-chat": { app: "pi", title: SID, msg: "/session.jsonl", state: "idle" } } };
+  const target = chatTarget(appTerminal(raw));
+  const calls = [], staged = [];
+  let fresh = raw, dispatches = 0;
+  const host = {
+    appHome: () => spool,
+    readTextFile: (p) => fs.readFileSync(p, "utf8"),
+    hc: async (args) => {
+      calls.push(args);
+      return { code: 0, stdout: JSON.stringify(fresh) };
+    },
+    writeTextFile: async (p, text, expected) => {
+      assert.equal(fs.statSync(path.dirname(p)).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(p).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(p, "utf8"), expected);
+      staged.push(p);
+      fs.writeFileSync(p, text);
+    },
+    exec: (cmd, args) => new Promise((resolve) => {
+      assert.ok(!args.some((arg) => arg.includes("custom words")));
+      const child = spawn(cmd, args, { env: { PATH: process.env.PATH, TMPDIR: spool, HERDR_CHAT_REQUESTS_DIR: spool } });
+      let stdout = "";
+      child.stdout.on("data", (part) => { stdout += part; });
+      child.on("close", (code) => resolve({ code, stdout }));
+    }),
+  };
+  fs.symlinkSync(path.resolve(HERE, "../.."), path.join(spool, "mods"), "dir");
+  assert.equal((await readPiCardRequest(host, target, item)).id, rec.id);
+  assert.equal(await readPiCardRequest({ ...host, readTextFile: () => null }, target, item), null);
+  assert.equal(await readPiCardRequest(host, target, { ...item, id: "other" }), null);
+  const options = { target, item, requestId: rec.id, readOffset: () => 123, file: { path: target.piPath, fileId: "f" },
+    verifyFile: async () => ({ ok: true, size: 123, guessed: false, path: target.piPath, file_id: "f" }),
+    checkLive: () => null, onDispatch: () => { dispatches++; },
+    answers: [{ question_index: 0, selected: [], custom_text: "custom words" },
+      { question_index: 1, selected: ["X"], custom_text: "more\n\twords" }] };
+  for (const change of [{ status: { ...raw.status, kind: "permission" } }, { pid: 402 },
+    { foreground: { ...raw.foreground, pid: 999 } },
+    { records: { "desktop-chat": { ...raw.records["desktop-chat"], title: "other" } } }]) {
+    fresh = { ...raw, ...change };
+    assert.equal((await sendPiCardAnswer(host, options)).result, "refused");
+  }
+  assert.equal(dispatches, 0);
+  fresh = raw;
+  assert.equal((await sendPiCardAnswer(host, options)).result, "accepted");
+  assert.equal(dispatches, 1);
+  assert.ok(calls.length && calls.every((args) => args[0] === "get"));
+  assert.ok(staged.every((p) => !fs.existsSync(path.dirname(p))));
+  assert.deepEqual(pi.events[0].answers, [{ questionIndex: 0, optionIndexes: [], text: "custom words" },
+    { questionIndex: 1, optionIndexes: [0], text: "more\n\twords" }]);
+  pi.end(item.id);
+  assert.equal(await readPiCardRequest(host, target, item), null);
+});
 
 test("a label maps to its option index, and a label that the record does not hold is refused by the helper and the publisher", async (t) => {
   const spool = scratch(t);
@@ -205,4 +268,89 @@ test("the publisher refuses an answer file that is a symlink or has mode 0644", 
   writeAnswer(spool, open, {}, 0o644);
   assert.deepEqual(await receiptOf(spool, open), refused(open, "invalid_payload"));
   assert.deepEqual(pi.events, []);
+});
+
+// The publisher with a clock that the test moves (`clock.ms`); its poll and heartbeat run only at a tick.
+// `clock.next`: the time of the clock after its next sample, for two samples of one step that differ.
+function clocked(t, spool) {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const clock = { ms: Date.now(), next: null };
+  const now = () => {
+    const ms = clock.ms;
+    if (clock.next !== null) [clock.ms, clock.next] = [clock.next, null];
+    return ms;
+  };
+  return { clock, pi: piWith(t, spool, now) };
+}
+const recordOf = (spool, rec) => readJson(path.join(spool, `${rec.id}.json`));
+
+// Runs `during` at each `fs.readSync` (the read of an answer file) until the returned function ends the wrap; the
+// named import of pi-requests.js follows through syncBuiltinESMExports.
+function duringRead(t, during) {
+  const orig = fs.readSync;
+  const restore = () => { fs.readSync = orig; syncBuiltinESMExports(); };
+  t.after(restore);
+  fs.readSync = (...args) => { during(); return orig(...args); };
+  syncBuiltinESMExports();
+  return restore;
+}
+
+test("an answer file taken at or after the lease of its record ended gives no event and a receipt that is not applied", (t) => {
+  const spool = scratch(t);
+  const { clock, pi } = clocked(t, spool);
+  const rec = pi.ask(ONE, "call_1");
+  // A stopped process: the answer file comes while the lease holds; the first poll runs when it has ended.
+  writeAnswer(spool, rec);
+  clock.ms = Date.parse(rec.expires_at);
+  t.mock.timers.tick(250);
+  assert.deepEqual(pi.events, []);
+  assert.deepEqual(readJson(file(spool, rec, "receipt")), refused(rec, "not_found"));
+  // A poll that starts 1 ms before the end of the lease and reads the answer file after it.
+  const late = pi.ask(ONE, "call_2");
+  writeAnswer(spool, late);
+  clock.ms = Date.parse(late.expires_at) - 1;
+  const restore = duringRead(t, () => { clock.ms = Date.parse(late.expires_at) + 10; });
+  t.mock.timers.tick(250);
+  restore();
+  assert.deepEqual(pi.events, []);
+  assert.deepEqual(readJson(file(spool, late, "receipt")), refused(late, "not_found"));
+});
+
+test("a heartbeat after the lease of its record ended closes the record and keeps its expires_at", (t) => {
+  const spool = scratch(t);
+  const { clock, pi } = clocked(t, spool);
+  const rec = pi.ask(ONE, "call_1");
+  clock.ms = Date.parse(rec.expires_at);
+  t.mock.timers.tick(5_000);
+  const after = recordOf(spool, rec);
+  assert.equal(after.status, "closed");
+  assert.equal(after.expires_at, rec.expires_at);
+  // A heartbeat whose clock passes the end of the lease between two samples: the new lease counts from the
+  // sample of the decision, which the old lease still held.
+  const late = pi.ask(ONE, "call_2");
+  clock.ms = Date.parse(late.expires_at) - 1;
+  clock.next = Date.parse(late.expires_at) + 10;
+  t.mock.timers.tick(5_000);
+  const renewed = recordOf(spool, late);
+  assert.equal(renewed.status, "pending");
+  assert.equal(renewed.expires_at, new Date(Date.parse(late.expires_at) - 1 + 20_000).toISOString());
+});
+
+test("an answer in time gives applied: true, also after the first lease of a question that the heartbeat kept open", (t) => {
+  const spool = scratch(t);
+  const { clock, pi } = clocked(t, spool);
+  const rec = pi.ask(ONE, "call_1");
+  // A running process: each heartbeat moves the lease, past the first expires_at.
+  for (let i = 0; i < 5; i++) {
+    clock.ms += 5_000;
+    t.mock.timers.tick(5_000);
+  }
+  const renewed = recordOf(spool, rec);
+  assert.equal(renewed.status, "pending");
+  assert.ok(Date.parse(renewed.expires_at) > Date.parse(rec.expires_at));
+  writeAnswer(spool, rec);
+  clock.ms = Date.parse(renewed.expires_at) - 1;
+  t.mock.timers.tick(250);
+  assert.equal(pi.events.length, 1);
+  assert.deepEqual(readJson(file(spool, rec, "receipt")), { ...RECEIPT, id: rec.id, session: SID, terminal: "t1" });
 });

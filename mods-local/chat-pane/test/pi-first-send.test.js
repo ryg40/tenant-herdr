@@ -21,6 +21,9 @@ import {
   terminalKeyFromInstanceKey,
 } from "../target.js";
 import { PendingMessageQueue } from "../queued-messages.js";
+import { CHAT_MODE_STATE } from "../../_lib/chat-mode.js";
+import { TranscriptParser, newestUnansweredToolCall } from "../../_lib/transcript.js";
+import { makeQuestionBinding } from "../question-card.js";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const READER = path.resolve(TEST_DIR, "..", "..", "_lib", "chat_read.py");
@@ -35,6 +38,7 @@ const viewHost = {
   exec: async () => ({ code: 1, stdout: "", stderr: "" }),
   hc: async () => ({ code: 1, stdout: "", stderr: "" }),
   readTextFile: async () => fs.readFileSync(READER, "utf-8"),
+  writeTextFile: async () => {},
 };
 globalThis.__piFirstSendViewHost = viewHost;
 
@@ -42,7 +46,7 @@ const STUB_EXPORTS = {
   herdr: [
     "agents", "appHome", "checking", "closeOverlay", "focused", "home", "layout", "openOverlay",
     "panes", "props", "run", "settings", "setShared", "shared", "spaces", "terminals", "theme",
-    "watchFolder", "window", "exec", "hc", "readTextFile", "runResult",
+    "watchFolder", "window", "exec", "hc", "readTextFile", "writeTextFile", "runResult",
   ],
   "gpui-kit": ["View", "div", "image", "svg"],
   "gpui-base": [
@@ -77,6 +81,8 @@ function loadChatPane() {
           .map((name) => (
             name === "View"
               ? "export class View {}"
+              : name === "TextareaState"
+              ? "export const TextareaState = { new: () => { let text = ''; return { value: () => text, set_value: v => { text = v; }, set_auto_grow() {}, set_soft_wrap() {}, on() {} }; } };"
               : `export const ${name} = (...args) => globalThis.__piFirstSendViewHost.${name}?.(...args);`
           ))
           .join("\n");
@@ -1169,3 +1175,440 @@ test("closing a pane frees its first-send lock before dispatch and keeps it unco
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+// Use the same module graph as ChatPane: the raw Claude proof lives in a private WeakMap.
+async function claudeCards(t, address, multi = false) {
+  const ChatPane = await loadChatPane();
+  const { TranscriptParser } = await import(`../../_lib/transcript.js${GRAPH_TAG}`);
+  const { cardQuestion, cardOutcomeLabel } = await import(`../question-card.js${GRAPH_TAG}`);
+  const raw = rawPiTerminal({ address, piPath: "/claude/main.jsonl", state: "blocked", app: "claude-code" });
+  raw.status.kind = "question";
+  raw.records["desktop-chat"].app = "claude-code";
+  raw.foreground = { pid: 401, name: "claude", argv: ["claude"] };
+  const q = { question: "Which?", header: "Choose", multiSelect: multi,
+    options: [{ label: "A", description: "First" }, { label: "B", description: "Second" }] };
+  const record = { id: "req_" + "a".repeat(32), terminal: address, session: SID_A, tool_call_id: "ask",
+    kind: "question", agent: "claude", status: "pending", created_at: new Date(0).toISOString(),
+    expires_at: new Date(60000).toISOString(), questions: [{ ...structuredClone(q), multi_select: multi }] };
+  const io = { records: [record], fresh: raw, latency: 0, confirmed: true, dispatches: [], reads: [], now: 100 };
+  t.mock.method(performance, "now", () => io.now);
+  const saved = { ...viewHost };
+  t.after(() => Object.assign(viewHost, saved));
+  const ok = (data) => ({ code: 0, stdout: JSON.stringify(data) });
+  const staged = new Map();
+  Object.assign(viewHost, {
+    terminals: () => [raw],
+    readTextFile: () => fs.readFileSync(path.resolve(TEST_DIR, "../request-answer.py"), "utf8"),
+    writeTextFile: async (file, text) => staged.set(file, JSON.parse(text)),
+    hc: async (args) => {
+      if (args[0] === "get") return ok(io.fresh);
+      io.dispatches.push(args);
+      return ok({});
+    },
+    exec: async (_cmd, args) => {
+      if (args[1].endsWith("requests_read.py")) {
+        io.reads.push(args.at(-1));
+        io.now += io.latency;
+        return ok({ ok: true, now_ms: 0, records: io.records });
+      }
+      if (args[1].endsWith("chat_read.py")) return ok({ ok: true, guessed: false, eof: true,
+        path: "/claude/main.jsonl", file_id: "f", size: 123, offset: 123, lines: [] });
+      if (args[1].endsWith("request-answer.py")) {
+        io.dispatches.push(args[2] === "--file" && staged.get(args[3]));
+        await io.onHelper?.();
+        return ok(io.refusal ?? { ok: true, result: "accepted", confirmed: io.confirmed });
+      }
+      return ok("/private/herdr-answer-test/answer");
+    },
+  });
+  function card() {
+    const { view, target } = makeView(ChatPane, raw, { chatMode: true });
+    const parser = new TranscriptParser();
+    parser.pushLines([{ type: "user", message: { role: "user", content: "Ask" } },
+      { type: "assistant", message: { role: "assistant", content: [
+        { type: "tool_use", id: "ask", name: "AskUserQuestion", input: { questions: [q] } },
+      ] } }].map((r) => JSON.stringify(r)));
+    const item = newestUnansweredToolCall(parser.turns);
+    Object.assign(view, { parser, transcriptPath: target.claudePath, transcriptFileId: "f", transcriptMissing: false,
+      transcriptAtEof: true, transcriptOffset: 123, verifiedInstanceKey: target.instanceKey, questionDraftRev: 0,
+      questionSendInFlight: null, questionErrors: new Map(), questionAwaiting: new Map(), questionDrafts: new Map(),
+      isPickedChatTheme: () => true, isQuestionKeysSupported: () => true });
+    const ctx = () => view.buildQuestionCtx({ target });
+    function result(value, extra = {}) {
+      parser.pushLines([JSON.stringify({ type: "user", sessionId: SID_A,
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "ask", content: "answered" }] },
+        permissionDecision: { source: "hook" }, toolUseResult: { answers: { "Which?": value } }, ...extra })]);
+    }
+    return { view, result, shown: () => cardQuestion(item.question), label: () => cardOutcomeLabel(cardQuestion(item.question)), error: () =>
+      ctx().sentByKey.get(item.itemKey)?.error ?? ctx().errorByKey.get(item.itemKey),
+      async refresh() {
+        const cx = makeCx();
+        view.refreshTextCard(target, cx, Number.MAX_SAFE_INTEGER);
+        await cx.drain();
+        return Boolean(ctx().textCard?.request);
+      },
+      send(text = "") {
+        view.textCard?.fields[0].set_value(text);
+        view.questionDrafts.set(item.itemKey, multi ? [[0]] : text ? null : [0]);
+        const binding = makeQuestionBinding({ ...view.currentQuestionBindingState(target, item.itemKey), item });
+        const cx = makeCx();
+        cx.sleep = async (ms) => { io.now += ms; io.onWait?.(); };
+        view.handleSubmitQuestion(item, cx, binding);
+        return cx.drain();
+      },
+    };
+  }
+  return { card, io, record };
+}
+
+test("Claude card offers text only for the bound, live question record and a fresh blocked question", async (t) => {
+  const { card, io, record } = await claudeCards(t, "t91");
+  const current = card();
+  for (const change of [{ terminal: "t99" }, { session: SID_B }, { tool_call_id: "other" }, { agent: "pi" },
+    { kind: "permission" }, { status: "closed" }, { expires_at: new Date(0).toISOString() },
+    { questions: [{ ...record.questions[0], header: "Another" }] }]) {
+    io.records = [{ ...record, ...change }];
+    assert.equal(await current.refresh(), false, JSON.stringify(change));
+  }
+  io.records = [];
+  assert.equal(await current.refresh(), false);
+  io.records = [record];
+  io.latency = 60001;
+  assert.equal(await current.refresh(), false, "lease lost in transit");
+  io.latency = 0;
+  const fresh = io.fresh;
+  io.fresh = { ...fresh, status: { ...fresh.status, kind: "permission" } };
+  assert.equal(await current.refresh(), false);
+  io.fresh = fresh;
+  current.view.transcriptGuessed = true;
+  assert.equal(await current.refresh(), false);
+  current.view.transcriptGuessed = false;
+  assert.ok(await current.refresh());
+  assert.ok(io.reads.every((selector) => selector === "claude-question"));
+  record.status = "closed";
+  assert.equal(await current.refresh(), false);
+  await current.send("custom");
+  assert.deepEqual(io.dispatches, []);
+});
+
+test("Claude card sends one structured multi answer; two clicks and other text and key views cannot send again", async (t) => {
+  const { card, io, record } = await claudeCards(t, "t92", true);
+  const first = card(), second = card();
+  await first.refresh();
+  await second.refresh();
+  const gate = Promise.withResolvers();
+  io.onHelper = () => gate.promise;
+  const sending = first.send("tea, B");
+  await new Promise((resolve) => setImmediate(resolve));
+  await first.send("tea, B");
+  await second.send("other");
+  await second.send();
+  first.result("A, tea, B");
+  gate.resolve();
+  await sending;
+  assert.deepEqual(io.dispatches, [{ v: 1, id: record.id, terminal: "t92", session: SID_A, decision: "accept",
+    agent: "claude", tool_call_id: "ask", answers: [{ question_index: 0, selected: ["A"], custom_text: "tea, B" }] }]);
+  assert.equal(first.shown().cardOutcome, "accepted");
+  assert.deepEqual(first.shown().answers[0].selected, ["A"]);
+  assert.equal(first.shown().answers[0].customText, "tea, B");
+});
+
+test("Claude labels use only guarded keys and take the slot before another card can send text", async (t) => {
+  const { card, io } = await claudeCards(t, "t93");
+  const keys = card(), text = card();
+  await keys.refresh();
+  await text.refresh();
+  await keys.send();
+  await text.send("other");
+  assert.deepEqual(io.dispatches, [["keys", "--json", "--if-blocked", "question", "--if-app", "claude-code",
+    "--if-record", `desktop-chat=${SID_A}`, "--", "t93", "1"]]);
+});
+
+test("Claude card requires a receipt and exact hook proof from the bound session; a terminal answer wins", async (t) => {
+  let next = 100;
+  for (const mode of ["hook", "no receipt", "no proof", "wrong answer", "sessionId", "session_id", "session", "terminal", "closed"]) {
+    const { card, io } = await claudeCards(t, "t" + next++);
+    const current = card();
+    assert.ok(await current.refresh());
+    const extra = mode.startsWith("session") ? { sessionId: undefined, [mode]: SID_B }
+      : mode === "terminal" ? { permissionDecision: { source: "user_temporary" } } : {};
+    const result = () => current.result(mode === "terminal" ? "B" : mode === "wrong answer" ? "tea " : "tea", extra);
+    if (mode === "no receipt") { io.confirmed = false; io.onHelper = result; }
+    else if (mode === "closed") io.refusal = { ok: false, result: "stale" };
+    else if (mode !== "no proof") io.onWait = result;
+    await current.send("tea");
+    assert.deepEqual(io.dispatches.map((d) => d.answers), [[{ question_index: 0, selected: [], custom_text: "tea" }]], mode);
+    if (mode === "no proof" || mode === "closed") {
+      assert.ok(current.error(), mode);
+      assert.ok(current.label(), mode);
+      if (mode === "closed") continue;
+      current.result("tea"); // Even the right proof is too late.
+    }
+    assert.equal(current.shown().cardOutcome, mode === "hook" ? "accepted" : mode === "terminal" ? "terminal" : "unconfirmed", mode);
+    if (mode === "terminal") assert.deepEqual(current.shown().answers[0].selected, ["B"]);
+  }
+});
+
+// Independent ChatPane views of one terminal. Only the host I/O is simulated.
+async function questionViews(t, address) {
+  const ChatPane = await loadChatPane();
+  let piPath = "/pi/session.jsonl";
+  const raw = rawPiTerminal({ address, piPath, state: "blocked" });
+  raw.status.kind = "question";
+  const question = { question: "Which?", header: "Choice", multiSelect: false,
+    options: [{ label: "A", description: "First" }, { label: "B", description: "Second" }] };
+  const request = { id: "req_" + "a".repeat(32), terminal: address, session: SID_A, tool_call_id: "ask",
+    kind: "question", agent: "pi", status: "pending", expires_at: new Date(Date.now() + 60000).toISOString(),
+    questions: [{ ...question, multi_select: false }] };
+  const read = Promise.withResolvers(), receipt = Promise.withResolvers();
+  const reads = [read.promise];
+  let size = 123;
+  const dispatches = [];
+  const ok = (data) => ({ code: 0, stdout: JSON.stringify(data) });
+  const store = new Map();
+  const savedCalls = (key = address) => (store.get(CHAT_MODE_STATE)?.[key]?.sentQuestions ?? []).map((s) => s.callId);
+  const saved = { ...viewHost };
+  t.after(() => {
+    delete viewHost.shared;
+    delete viewHost.setShared;
+    Object.assign(viewHost, saved);
+  });
+  Object.assign(viewHost, {
+    terminals: () => [raw],
+    shared: (key) => structuredClone(store.get(key)),
+    setShared: (key, value) => store.set(key, structuredClone(value)),
+    readTextFile: () => fs.readFileSync(path.resolve(TEST_DIR, "../request-answer.py"), "utf8"),
+    hc: async (args) => {
+      if (args[0] === "get") return ok(raw);
+      dispatches.push(args);
+      return ok({});
+    },
+    exec: async (_cmd, args) => {
+      if (args[1].endsWith("chat_read.py")) {
+        const lines = args.includes("--verify-only") ? [] : (await reads.shift() ?? []);
+        for (const line of lines) size += Buffer.byteLength(line) + 1;
+        return ok({ ok: true, guessed: false, eof: true, path: piPath, file_id: "f", size, offset: size, lines });
+      }
+      if (args[1].endsWith("requests_read.py")) return ok({ ok: true, now_ms: Date.now(), records: [request] });
+      if (args.includes("--file")) {
+        dispatches.push("helper");
+        await receipt.promise;
+        return ok({ ok: true, result: "accepted", confirmed: false });
+      }
+      return ok("/mock/herdr-answer-test/answer");
+    },
+  });
+  const call = (id) => JSON.stringify({ type: "message", id: `m-${id}`, message: {
+    role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id, name: "ask_user_question", arguments: { questions: [question] } },
+    ],
+  } });
+  const history = (lines) => [
+    JSON.stringify({ type: "session", version: 3, id: raw.records?.["desktop-chat"]?.title ?? SID_A }),
+    JSON.stringify({ type: "message", id: "m1", message: { role: "user", content: "Ask" } }),
+    ...lines,
+  ];
+  function observer(lines = []) {
+    const { view, target } = makeView(ChatPane, raw, { chatMode: true });
+    delete view.saveChatModeState;
+    const parser = new TranscriptParser();
+    if (lines) parser.pushLines(history(lines));
+    Object.assign(view, {
+      parser, transcriptPath: piPath, transcriptFileId: "f", transcriptMissing: false,
+      transcriptAtEof: true, transcriptOffset: !lines ? 0 : lines.length ? 123 : 85, verifiedInstanceKey: target.instanceKey,
+      questionSendInFlight: null, questionErrors: new Map(), questionAwaiting: new Map(), questionDrafts: new Map(),
+      openTurns: new Set(), openGroups: new Set(), openCalls: new Set(), openThinking: new Set(),
+      openQuestions: new Set(), expandedTools: new Set(), lastNewestTurnId: null,
+      isPickedChatTheme: () => true, isQuestionKeysSupported: () => true,
+    });
+    view.restoreChatModeState(target);
+    return { view, target, tick: () => view.reconcileQuestionState(target),
+      poll: () => ChatPane.prototype.pollOnce.call(view, target, makeCx()) };
+  }
+  function card(text = "", field = true, { view, target } = observer([call("ask")])) {
+    const item = newestUnansweredToolCall(view.parser.turns);
+    const piCard = { item, request, fields: [{ value: () => text }] };
+    view.textCard = field ? piCard : null;
+    view.questionDrafts.set(item.itemKey, text ? null : [0]);
+    const binding = makeQuestionBinding({ ...view.currentQuestionBindingState(target, item.itemKey), item });
+    return {
+      setField: (present) => { view.textCard = present ? piCard : null; },
+      send() {
+        const cx = makeCx();
+        view.handleSubmitQuestion(item, cx, binding);
+        return cx.drain();
+      },
+      error: () => view.buildQuestionCtx({ target }).errorByKey.get(item.itemKey),
+    };
+  }
+  function moveSession(sid, file) {
+    piPath = file;
+    raw.records = sid ? { "desktop-chat": { app: "pi", title: sid, msg: file, state: "idle" } } : undefined;
+  }
+  return { card, dispatches, read, reads, receipt, observer, call, savedCalls, raw, history, moveSession };
+}
+
+test("Pi send slot survives a provisional reply and its later failure", async (t) => {
+  const { card, dispatches, read, reads, receipt, observer, call, savedCalls } = await questionViews(t, "t86");
+  receipt.resolve();
+  await card("custom").send();
+  const next = observer([call("ask")]);
+  read.resolve([JSON.stringify({ type: "message", id: "part", message: {
+    role: "assistant", content: [{ type: "text", text: "Working" }],
+  } })]);
+  await next.poll();
+  const during = savedCalls();
+  reads.push([JSON.stringify({ type: "message", id: "part", message: {
+    role: "assistant", stopReason: "error", content: [],
+  } })]);
+  await next.poll();
+  await card("", false, next).send();
+  assert.deepEqual(dispatches, ["helper"]);
+  assert.deepEqual(during, ["ask"]);
+  assert.deepEqual(savedCalls(), ["ask"]);
+});
+
+test("Pi send slot clears on a final reply with two blocks and no message ID", async (t) => {
+  const { card, read, receipt, observer, call, savedCalls } = await questionViews(t, "t87");
+  receipt.resolve();
+  await card("custom").send();
+  assert.deepEqual(savedCalls(), ["ask"]);
+  read.resolve([JSON.stringify({ type: "message", message: {
+    role: "assistant", stopReason: "stop", content: [{ type: "text", text: "One" }, { type: "text", text: "Two" }],
+  } })]);
+  await observer([call("ask")]).poll();
+  assert.deepEqual(savedCalls(), []);
+});
+
+test("Pi send slot survives a partial terminal list while another terminal sends", async (t) => {
+  const { card, dispatches, read, receipt, raw, savedCalls } = await questionViews(t, "t81");
+  const returning = card();
+  receipt.resolve();
+  await card("custom").send();
+  read.resolve([]);
+  raw.address = "t82";
+  await card().send();
+  const during = savedCalls();
+  raw.address = "t81";
+  await returning.send();
+  assert.deepEqual(dispatches.map((d) => Array.isArray(d) ? d.at(-2) : d), ["helper", "t82"]);
+  assert.deepEqual(during, ["ask"]);
+  assert.deepEqual(savedCalls(), ["ask"]);
+  assert.deepEqual(savedCalls("t82"), ["ask"]);
+});
+
+for (const [address, kind, notice] of [
+  ["t83", "skipped line", { type: "chat_pane_skipped", reason: "long_entry" }],
+  ["t84", "task notification", { type: "message", message: { role: "user", content: "<task-notification>done</task-notification>" } }],
+]) {
+  test(`Pi send slot survives a ${kind} after the call`, async (t) => {
+    const { card, dispatches, read, receipt, observer, call, savedCalls } = await questionViews(t, address);
+    const other = card();
+    receipt.resolve();
+    await card("custom").send();
+    read.resolve([JSON.stringify(notice)]);
+    await observer([call("ask")]).poll();
+    await other.send();
+    assert.deepEqual(dispatches, ["helper"]);
+    assert.deepEqual(savedCalls(), ["ask"]);
+  });
+}
+
+test("Pi send slot survives a path change until a different verified session replaces it", async (t) => {
+  const { card, dispatches, read, observer, call, savedCalls, history, moveSession } = await questionViews(t, "t85");
+  moveSession(null, "/pi/first.jsonl");
+  read.resolve(history([call("ask")]));
+  const first = observer(null);
+  await first.poll();
+  await card("", false, first).send();
+  assert.equal(dispatches.length, 1);
+  moveSession(SID_A, "/pi/moved.jsonl");
+  const moved = observer([call("ask")]);
+  await moved.poll();
+  await card("", false, moved).send();
+  assert.equal(dispatches.length, 1);
+  assert.deepEqual(savedCalls(), ["ask"]);
+  moveSession(SID_B, "/pi/next.jsonl");
+  const next = observer([call("ask")]);
+  await next.poll();
+  assert.deepEqual(savedCalls(), []);
+  await card("", false, next).send();
+  assert.equal(dispatches.length, 2);
+});
+
+for (const delayed of [false, true]) {
+  test(`Pi send slot survives an older ${delayed ? "poll after an unknown result" : "timer during dispatch"}`, async (t) => {
+    const { card, dispatches, read, receipt, observer, savedCalls } = await questionViews(t, delayed ? "t76" : "t75");
+    const old = observer(), sender = card("custom"), third = card();
+    const poll = delayed ? old.poll() : null;
+    const answering = sender.send();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(savedCalls(), ["ask"]);
+    if (delayed) {
+      receipt.resolve();
+      await answering;
+    }
+    read.resolve([]);
+    if (delayed) {
+      await poll;
+      // Even a later verified EOF is insufficient if the reader still lacks this call.
+      await old.poll();
+    } else old.tick();
+    await third.send();
+    assert.deepEqual(dispatches, ["helper"]);
+    assert.deepEqual(savedCalls(), ["ask"]);
+    receipt.resolve();
+    await answering;
+  });
+}
+
+test("Pi send slot clears when a fresh view reads the result and the next call", async (t) => {
+  const { card, dispatches, read, receipt, observer, call, savedCalls } = await questionViews(t, "t77");
+  receipt.resolve();
+  await card("custom").send();
+  assert.deepEqual(savedCalls(), ["ask"]);
+  const next = observer();
+  read.resolve([call("ask"), JSON.stringify({ type: "message", id: "result", message: {
+    role: "toolResult", toolCallId: "ask", toolName: "ask_user_question", content: [],
+  } }), call("next")]);
+  await next.poll();
+  assert.deepEqual(savedCalls(), []);
+  await card("", false, next).send();
+  await card("", false, observer([call("next")])).send();
+  assert.deepEqual(dispatches.map((d) => Array.isArray(d) ? d[0] : d), ["helper", "keys"]);
+  assert.deepEqual(savedCalls(), ["next"]);
+});
+
+for (const labelFirst of [true, false]) {
+  test(`Pi question views share one send slot: ${labelFirst ? "delayed label then text" : "text then label"} with a lost receipt`, async (t) => {
+    const { card, dispatches, read, receipt } = await questionViews(t, labelFirst ? "t71" : "t72");
+    const label = card(), text = card("custom");
+    const pending = labelFirst ? label.send() : null;
+    const answering = text.send();
+    // Let the helper start while the label read (if any) and receipt are on hold.
+    await new Promise((resolve) => setImmediate(resolve));
+    read.resolve();
+    await (pending ?? label.send());
+    assert.deepEqual(dispatches, ["helper"]);
+    assert.ok(label.error());
+    await card().send();
+    assert.equal(dispatches.length, 1);
+    receipt.resolve();
+    await answering;
+    await card().send();
+    assert.equal(dispatches.length, 1);
+  });
+}
+
+for (const appeared of [true, false]) {
+  test(`Pi label click keeps its guarded key when an empty field ${appeared ? "appears" : "disappears"}`, async (t) => {
+    const address = appeared ? "t73" : "t74";
+    const { card, dispatches, read } = await questionViews(t, address);
+    const label = card("", !appeared);
+    label.setField(appeared);
+    read.resolve();
+    await label.send();
+    assert.deepEqual(dispatches, [["keys", "--json", "--if-blocked", "question", "--if-app", "pi",
+      "--if-record", `desktop-chat=${SID_A}`, "--", address, "1"]]);
+  });
+}

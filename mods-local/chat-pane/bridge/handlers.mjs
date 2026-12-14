@@ -19,10 +19,20 @@ import { claimFolder as defaultClaimFolder, claimQuestion } from "./claim.mjs";
 import { ENDING_REASON, REQUEST_COMMAND_BYTES } from "./commands.mjs";
 import { lineId } from "./fit.mjs";
 import { exec } from "./host.mjs";
-import { answerPermissionSpool } from "./requests.mjs";
+import { answerPermissionSpool, NOT_APPLIED_REASON } from "./requests.mjs";
+import { expectClaudeReceipt } from "./thread.mjs";
+import {
+  ANSWER_WAIT_MS, NO_ANSWERS_REASON, NO_SUCH_QUESTION_REASON, TWO_ANSWERS_REASON, NOT_AN_OPTION_REASON,
+  ONE_LABEL_REASON, SOME_LABEL_REASON, UNANSWERED_REASON, TWO_LABELS_REASON, TYPED_TEXT_REASON,
+  hookAnswersOf, matchesClaudeResult,
+} from "../../_lib/question-hook.js";
 import { appTerminal, chatTarget, foregroundIdentity, roleOf } from "./terminals.mjs";
 
-export { FILE_CHANGED_REASON, FILE_UNREAD_REASON, OTHER_PROCESS_REASON };
+export {
+  FILE_CHANGED_REASON, FILE_UNREAD_REASON, OTHER_PROCESS_REASON,
+  ANSWER_WAIT_MS, NO_ANSWERS_REASON, NO_SUCH_QUESTION_REASON, TWO_ANSWERS_REASON, NOT_AN_OPTION_REASON,
+  ONE_LABEL_REASON, SOME_LABEL_REASON, UNANSWERED_REASON, TWO_LABELS_REASON, TYPED_TEXT_REASON,
+};
 
 // The longest text of `prompt.send`, in UTF-8 bytes.
 export const TEXT_BYTES = 60_000;
@@ -43,17 +53,10 @@ export const CORE_REFUSED_SEND_REASON = "the core refused the send";
 
 // The refusals and the `unconfirmed` reasons of `question.answer` (docs/chat-stream.md).
 export const NO_ITEM_REASON = "no item";
-export const NO_ANSWERS_REASON = "no answers";
 export const CUSTOM_TEXT_REASON = "custom text is not supported";
 export const NO_OPEN_QUESTION_REASON = "the item is not the open question";
 export const ANSWERED_REASON = "the question is already answered";
 export const ANSWER_SENT_REASON = "an answer to this question was already sent";
-export const NO_SUCH_QUESTION_REASON = "no such question";
-export const TWO_ANSWERS_REASON = "a question has two answers";
-export const NOT_AN_OPTION_REASON = "a label is not an option of the question";
-export const ONE_LABEL_REASON = "a single-select question needs exactly one label";
-export const SOME_LABEL_REASON = "a multi-select question needs at least one label";
-export const UNANSWERED_REASON = "a question has no answer";
 export const TERMINAL_FORM_REASON = "this question must be answered in the terminal";
 export const NOT_BLOCKED_REASON = "the agent is not blocked";
 export const OTHER_BLOCK_REASON = "the agent waits for something other than a question";
@@ -68,12 +71,7 @@ export const NO_ANSWER_SHOWN_REASON = "the session shows no answer in time";
 export const PI_KEYS_REASON = "the bridge cannot read the key bindings of Pi";
 export const CLAIM_REASON = "the bridge cannot keep a claim for the answer";
 export const SESSION_RESET_REASON = "the session changed before the answer showed";
-// The refusals of `request.respond` for a Pi question (contract B3, respond path and input bounds).
-export const TWO_LABELS_REASON = "a label is given twice";
-export const TYPED_TEXT_REASON = "the typed answer is not valid";
 const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
-// How long an answer waits for its question.answered line.
-export const ANSWER_WAIT_MS = 15_000;
 // The pause between two keys, as the chat view (QUESTION_STEP_DELAY_MS of chat-pane/main.js).
 const KEY_STEP_MS = 65;
 // The reads of the screen before one key: the terminal can draw the last key a moment late.
@@ -134,7 +132,7 @@ function isRemote(stream, bound, remote) {
 }
 
 // Remote commands are allowed only for a terminal whose `skill.role` is "coordinator" and whose agent is
-// `agent`: Claude Code, or Pi for `request.respond` on a Pi question `hook` request (piQuestionHook).
+// `agent`: Claude Code, or Pi for `request.respond` on a Pi question `hook` request (respondAgent).
 function remoteDisallowed(stream, bound, remote, agent = "claude") {
   if (!isRemote(stream, bound, remote)) return false;
   const now = stream?.();
@@ -148,10 +146,13 @@ function remoteDisallowed(stream, bound, remote, agent = "claude") {
     || boundRole !== "coordinator";
 }
 
-// A request line of a Pi question record that the stream can answer (requests.mjs, questionRequestFromRecord).
-const piQuestionHook = (req) => req?.kind === "question" && req.method === "hook";
+// A request line of a question record that the stream can answer (requests.mjs, questionRequestFromRecord).
+const questionHook = (req) => req?.kind === "question" && req.method === "hook";
 // The agent that a remote `request.respond` needs: Pi for a Pi question `hook` request, else Claude Code.
-const respondAgent = (stream, requestId) => (piQuestionHook(stream?.()?.requests?.open?.(requestId)?.req) ? "pi" : "claude");
+const respondAgent = (stream, requestId) => {
+  const current = stream?.();
+  return questionHook(current?.requests?.open?.(requestId)?.req) && current.session?.target?.agent === "pi" ? "pi" : "claude";
+};
 // A fresh read of a terminal on another machine that may take a command: `agent` in front, role coordinator.
 const remoteTakes = (fresh, agent) => chatTarget(appTerminal(fresh)).agent === agent && roleOf(fresh) === "coordinator";
 
@@ -164,7 +165,7 @@ export function streamHandlers({
     "prompt.send": (command, signal, bound) => rejectRemote(bound) ?? sendPrompt(command, { signal, stream, hcFn, bound }),
     "turn.stop": (command, signal, bound) => rejectRemote(bound) ?? stopAgent({ signal, stream, hcFn, bound }),
     "question.answer": (command, signal, bound) => rejectRemote(bound) ?? answerQuestion(command, {
-      signal, stream, hcFn, bound, sleep, now, answerWaitMs, claimFolder,
+      signal, stream, hcFn, execFn, bound, sleep, now, answerWaitMs, claimFolder,
     }),
     "request.respond": (command, signal, bound) => rejectRemote(bound, respondAgent(stream, command?.request_id)) ?? respondRequest(command, {
       signal, stream, hcFn, execFn, bound, sleep, now, answerWaitMs, claimFolder,
@@ -343,8 +344,8 @@ function picksOf(answers, questions) {
   const picks = questions.map(() => undefined);
   for (const answer of answers) {
     if (!answer || typeof answer !== "object" || Array.isArray(answer)) return { reason: NO_SUCH_QUESTION_REASON };
-    // No custom text path is proven (KEYS.md of the ticket): text would be free keys.
-    if (answer.custom_text !== undefined && answer.custom_text !== null) return { reason: CUSTOM_TEXT_REASON };
+    // Never turn a typed answer into a key.
+    if (answer.custom_text != null) return { reason: CUSTOM_TEXT_REASON };
     const index = answer.question_index;
     if (!Number.isSafeInteger(index) || index < 0 || index >= questions.length) return { reason: NO_SUCH_QUESTION_REASON };
     if (picks[index] !== undefined) return { reason: TWO_ANSWERS_REASON };
@@ -370,38 +371,6 @@ function picksOf(answers, questions) {
   }
   if (picks.includes(undefined)) return { reason: UNANSWERED_REASON };
   return { picks };
-}
-
-// Each C0 character but tab and new line, DEL and C1 can drive the terminal (contract B3, threat model).
-const BAD_TEXT_RE = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
-const TYPED_CHARS = 2_000;
-const typedText = (v) => typeof v === "string" && v.length <= 2 * TYPED_CHARS && v.isWellFormed() && !BAD_TEXT_RE.test(v)
-  && [...v].length <= TYPED_CHARS && v.trim() !== "";
-
-// The answers of a `request.respond` for the questions of a Pi question record (the `questions` of its line), in
-// the form of the answer file: { answers } or { reason }. Each question one time; labels of that question with
-// no repeat; one choice: one label or a typed text; several: at least one of them. Nothing is cut.
-function piAnswersOf(answers, questions) {
-  if (!Array.isArray(answers) || answers.length === 0) return { reason: NO_ANSWERS_REASON };
-  const out = questions.map(() => undefined);
-  for (const answer of answers) {
-    if (!answer || typeof answer !== "object" || Array.isArray(answer)) return { reason: NO_SUCH_QUESTION_REASON };
-    const index = answer.question_index;
-    if (!Number.isSafeInteger(index) || index < 0 || index >= questions.length) return { reason: NO_SUCH_QUESTION_REASON };
-    if (out[index] !== undefined) return { reason: TWO_ANSWERS_REASON };
-    const { multi_select: multi, options } = questions[index];
-    const text = answer.custom_text ?? null;
-    if (text !== null && !typedText(text)) return { reason: TYPED_TEXT_REASON };
-    const { selected } = answer;
-    if (!Array.isArray(selected)) return { reason: multi ? SOME_LABEL_REASON : ONE_LABEL_REASON };
-    if (selected.some((label) => !options.some((option) => option.label === label))) return { reason: NOT_AN_OPTION_REASON };
-    if (new Set(selected).size !== selected.length) return { reason: TWO_LABELS_REASON };
-    const count = selected.length + (text === null ? 0 : 1);
-    if (count === 0 || (!multi && count !== 1)) return { reason: multi ? SOME_LABEL_REASON : ONE_LABEL_REASON };
-    out[index] = { question_index: index, selected: [...selected], custom_text: text };
-  }
-  if (out.includes(undefined)) return { reason: UNANSWERED_REASON };
-  return { answers: out };
 }
 
 // The open question of the bound session with the line ID `item`, or a refusal: the newest tool call
@@ -469,7 +438,8 @@ function terminalRefusal(fresh, { bound, condition }) {
   return isDeepStrictEqual(questionKeyCondition(target), condition) ? null : KEY_CHANGED_REASON;
 }
 
-async function answerQuestion({ item, answers }, { signal, stream, hcFn, bound, sleep, now, answerWaitMs, claimFolder }) {
+async function answerQuestion({ item, answers }, ctx, request = null) {
+  const { signal, stream, hcFn, bound, sleep, now, claimFolder } = ctx;
   if (typeof item !== "string" || item === "") return refused(NO_ITEM_REASON);
   if (!Array.isArray(answers) || answers.length === 0) return refused(NO_ANSWERS_REASON);
   const reason = boundRefusal(stream, bound, OTHER_PROCESS_REASON);
@@ -477,6 +447,11 @@ async function answerQuestion({ item, answers }, { signal, stream, hcFn, bound, 
   const open = openQuestion(item, bound, stream().thread);
   if (open.reason) return refused(open.reason);
   const { call, turn: callTurn } = open;
+  if (answers.some((a) => a?.custom_text != null)) {
+    const entry = request ?? stream().requests?.claudeQuestion?.(item);
+    if (bound.target.agent !== "claude" || entry?.meta?.agent !== "claude" || !questionHook(entry.req)) return refused(CUSTOM_TEXT_REASON);
+    return answerClaudeText(ctx, entry, call, callTurn, answers);
+  }
   const { picks, reason: wrong } = picksOf(answers, call.question.questions);
   if (wrong) return refused(wrong);
   const { session, target, file } = bound;
@@ -577,6 +552,49 @@ async function answerQuestion({ item, answers }, { signal, stream, hcFn, bound, 
     }
     return { result: "unconfirmed", reason: (delivered.sentCount ?? 0) > 0 ? PARTWAY_REASON : NO_RECEIPT_REASON };
   }
+  return waitForAnswer(ctx, item, callTurn);
+}
+
+async function answerClaudeText(ctx, entry, call, callTurn, input) {
+  const { bound, stream, claimFolder } = ctx;
+  const { target, file } = bound;
+  const { req, meta: { item } } = entry;
+  const { answers, reason } = hookAnswersOf(input, req.questions);
+  if (reason) return refused(reason);
+  const receipt = { session: target.recordTitle, answers };
+  let claim, finish;
+  const openRefusal = () => {
+    const current = stream().requests.open(req.id);
+    if (current?.req !== req || openQuestion(item, bound, stream().thread).call !== call) return NO_OPEN_QUESTION_REASON;
+    if (!(current.meta.leaseMs > performance.now())) return "the request has expired";
+    // Keys and text contend for one claim, after the last asynchronous check.
+    const taken = claimQuestion(
+      { instanceKey: target.instanceKey, session: [target.recordTitle, file.path, file.fileId], item },
+      { folder: claimFolder },
+    );
+    if (taken.reason) return taken.reason === "taken" ? ANSWER_SENT_REASON : CLAIM_REASON;
+    claim = taken.claim;
+    finish = expectClaudeReceipt(call.question);
+    return null;
+  };
+  let result;
+  try {
+    result = await answerHook(ctx, {
+      agent: "claude", kind: "question", otherKind: OTHER_BLOCK_REASON, openRefusal,
+      input: { id: req.id, decision: "accept", answers, claudeCall: call.id },
+    });
+  } finally {
+    finish?.(result?.result === "accepted" ? receipt : null);
+  }
+  if (result.result !== "accepted") {
+    if (result.result === "refused") claim?.release();
+    return result;
+  }
+  return waitForAnswer(ctx, item, callTurn, () => matchesClaudeResult(call.question, receipt));
+}
+
+async function waitForAnswer({ signal, stream, bound, sleep, now, answerWaitMs }, item, callTurn, proof = null) {
+  const { session, file } = bound;
   // Accepted only when the bound session (the same one, after the same session.ready, from the
   // same file) shows the answer of the agent to this item in its turn, written by the thread at the
   // deadline or before it (a late timer does not count a later answer).
@@ -590,6 +608,7 @@ async function answerQuestion({ item, answers }, { signal, stream, hcFn, bound, 
     const shown = thread?.question(item);
     if (shown?.answered && shown.turn === callTurn) {
       const inTime = Number.isFinite(shown.answeredAt) && shown.answeredAt <= deadline;
+      if (proof && !proof()) return { result: "unconfirmed", reason: NOT_APPLIED_REASON };
       return shown.answered.state === "answered" && inTime
         ? { result: "accepted", reason: null }
         : { result: "unconfirmed", reason: NO_ANSWER_SHOWN_REASON };
@@ -616,12 +635,12 @@ async function respondRequest(command, ctx) {
   const { req, meta } = entry;
   if (req.kind === "auth" || req.method === "terminal") return refused("this request must be answered in the terminal");
   if (req.session !== boundSession || req.status !== "pending") return refused("the request is not open");
-  if (req.kind === "question" && req.method === "keys") {
+  if (questionHook(req) && bound.target.agent === "pi") return respondPiQuestion(command, entry, ctx);
+  if (req.kind === "question" && (req.method === "keys" || (questionHook(req) && meta.agent === "claude"))) {
     if (command.decision !== "accept") return refused("unsupported decision");
     if (typeof meta?.item !== "string" || !meta.item) return refused(NO_OPEN_QUESTION_REASON);
-    return answerQuestion({ item: meta.item, answers: command.answers }, ctx);
+    return answerQuestion({ item: meta.item, answers: command.answers }, ctx, entry);
   }
-  if (piQuestionHook(req)) return respondPiQuestion(command, entry, ctx);
   if (req.kind !== "permission" || req.method !== "hook") return refused("this request must be answered in the terminal");
   const { decision, answers } = command;
   if (decision !== "accept" && decision !== "decline") return refused("unsupported decision");
@@ -651,7 +670,7 @@ async function respondRequest(command, ctx) {
 async function respondPiQuestion(command, entry, ctx) {
   const { stream, bound } = ctx;
   if (command.decision !== "accept") return refused("unsupported decision");
-  const { answers, reason } = piAnswersOf(command.answers, entry.req.questions);
+  const { answers, reason } = hookAnswersOf(command.answers, entry.req.questions);
   if (reason) return refused(reason);
   // The same line is still open, the lease of its record (piLeaseMs of requests.mjs, on this clock) has not
   // passed, and its call is still the open question of the session.
@@ -675,7 +694,7 @@ async function respondPiQuestion(command, entry, ctx) {
 async function answerHook({ signal, stream, hcFn, execFn, bound }, { agent, kind, otherKind, openRefusal, input }) {
   const seen = {};
   const outcome = await checked(bound, { stream, hcFn, agent }, seen, null, OTHER_PROCESS_REASON, async (address) => {
-    const last = await lastRefusal(signal, stream, bound, seen.checked.head, OTHER_PROCESS_REASON, { agent });
+    const last = await lastRefusal(signal, stream, bound, seen.checked.head, OTHER_PROCESS_REASON, { agent, exactSize: Boolean(input.claudeCall) });
     if (last) return refused(last);
     const stillOpen = openRefusal();
     if (stillOpen) return refused(stillOpen);

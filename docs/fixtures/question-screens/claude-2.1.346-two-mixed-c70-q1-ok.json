@@ -1,0 +1,76 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.346",
+  "columns": 70,
+  "origin": "The dialog part of a real Claude Code 2.1.346 screen (hc read --json --lines 0), 70 columns, 2026-12-12. Two questions (single-select, then multi-select) for the picks Blue, Small + Large.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color for the test card?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red",
+            "description": "A warm color."
+          },
+          {
+            "label": "Blue",
+            "description": "A cool color."
+          }
+        ]
+      },
+      {
+        "question": "Pick the sizes that fit?",
+        "header": "Sizes",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Small",
+            "description": "The small size."
+          },
+          {
+            "label": "Medium",
+            "description": "The medium size."
+          },
+          {
+            "label": "Large",
+            "description": "The large size."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    [
+      0,
+      2
+    ]
+  ],
+  "keys": [
+    "2",
+    "1",
+    "3",
+    "tab",
+    "enter"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": {
+    "name": "claude-2.1.346-two-mixed-c70",
+    "index": 0,
+    "count": 5
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────────────────────────────\n  Ask  Color   Sizes   Submit\n\n  Pick a color for the test card?\n  ❯ 1. Red\n       A warm color.\n    2. Blue\n       A cool color.\n    3. Type something else\n\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+  }
+}

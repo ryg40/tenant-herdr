@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Claude Code PermissionRequest hook of chat-pane: waits for an answer as data."""
-import datetime as dt, errno, json, os, re, secrets, select, signal, stat, subprocess, sys, time
+import datetime as dt, errno, hashlib, json, os, re, runpy, secrets, select, signal, stat, subprocess, sys, time
 from pathlib import Path
 
 SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9-]{1,128}\Z")
@@ -15,7 +15,7 @@ NO_HARD_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
 ARG_KEYS = ("command", "cmd", "file_path", "notebook_path", "path", "url", "uri", "pattern", "query", "skill", "description")
 SPOOL_PARTS = (".local", "state", "herdr-app", "chat-requests")
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 iso_utc = lambda ts: ts.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ts.microsecond // 1000:03d}Z"
 jbytes = lambda obj: (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -58,13 +58,218 @@ def extract_arg(tool_input):
     return "", False
 
 
-def build_record(data, terminal, wait_s):
+def same_json(left, right):
+    # Python equality treats true as 1 and false as 0, even inside a question.
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+# Only tool_use blocks use id and name for the tool. In the spool, id names the request.
+ALIASES = {
+    "call": ("tool_use_id", "toolUseId", "toolUseID", "tool_call_id", "toolCallId", "call_id", "callId", "id"),
+    "tool": ("tool_name", "toolName", "tool", "name"),
+    "session": ("session_id", "sessionId", "session"),
+    "prompt": ("prompt_id", "promptId"),
+    "agent": ("agent_id", "agentId"),
+    "side": ("isSidechain", "is_sidechain"),
+    "terminal": ("terminal", "terminal_id", "terminalId", "address"),
+    "report": ("status", "report"),
+}
+MISSING, CONFLICT = object(), object()
+
+
+def identity(obj, field, tool_use=False):
+    value = MISSING
+    for key in ALIASES[field]:
+        if key not in obj or (not tool_use and key in ("id", "name")):
+            continue
+        if value is not MISSING and not same_json(value, obj[key]):
+            return CONFLICT
+        value = obj[key]
+    return value
+
+
+def identities(obj, inherited=None, *, tool_use=False):
+    fields = dict(inherited or {})
+    for field in ALIASES:
+        if field == "report":  # Only hc uses status as a report.
+            continue
+        value = identity(obj, field, tool_use)
+        if value is MISSING:
+            continue
+        if value is CONFLICT or (field in fields and not same_json(value, fields[field])):
+            raise ValueError("conflicting question identity")
+        fields[field] = value
+    # Bad markers are not evidence of a different branch. The poll skips a bad
+    # row, but the full scan must refuse a decision while it remains damaged.
+    if not isinstance(fields.get("side", False), bool) or not isinstance(obj.get("isMeta", False), bool):
+        raise ValueError("invalid question marker")
+    agent = fields.get("agent")
+    if agent is not None and (not isinstance(agent, str) or not agent or re.search(r"[\s\x00-\x1f\x7f-\x9f]", agent)):
+        raise ValueError("invalid agent ID")
+    return fields
+
+
+def side_chain(fields):
+    return fields.get("agent") is not None or fields.get("side") is True
+
+
+def question_row(row, sid, terminal):
+    if row.get("type") not in ("assistant", "user"):
+        return None
+    fields = identities(row)
+    if side_chain(fields):
+        return None
+    session = fields.get("session", sid)
+    if not isinstance(session, str) or not SESSION_ID_RE.fullmatch(session):
+        raise ValueError("invalid row session")
+    if session != sid:
+        return None
+    if fields.get("terminal", terminal) != terminal:
+        raise ValueError("wrong terminal")
+    fields["terminal"] = terminal
+    content = row["message"]["content"]
+    use = row["type"] == "assistant"
+    block_type = "tool_use" if use else "tool_result"
+    blocks = [b for b in content if b.get("type") == block_type] if isinstance(content, list) else []
+    if row.get("isMeta") is True and (use or not blocks):
+        return None
+    if not use and not blocks:
+        return "prompt", fields, []
+    if not use and "session" not in fields:
+        raise ValueError("unbound result")
+    tools = []
+    for block in blocks:
+        ids = identities(block, {**fields, "session": sid}, tool_use=use)
+        if side_chain(ids):
+            continue
+        call = block.get("id") if use else identity(block, "call")
+        if not isinstance(call, str) or not call:
+            raise ValueError("missing tool ID")
+        tools.append((ids, block))
+    return ("call" if use else "result"), fields, tools
+
+
+def transcript_rows(data, helper, terminal, *, polling=False):
+    path, sid = Path(data["transcript_path"]), data["session_id"]
+    if not path.is_absolute() or path.name != sid + ".jsonl":
+        raise ValueError("wrong transcript")
+    with os.fdopen(os.open(path, FILE_FLAGS), "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError("unsafe transcript")
+        start = max(0, st.st_size - 4 * 1024 * 1024)
+        if start:
+            handle.seek(start - 1)
+        partial = start and handle.read(1) != b"\n"
+        lines = handle.read(st.st_size - start).split(b"\n")
+    if lines.pop() and not polling:
+        raise ValueError("incomplete transcript")
+    for line in lines[1 if partial else 0:]:
+        if not line:
+            continue
+        try:
+            row = json.loads(line, object_pairs_hook=helper["unique_object"])
+            if polling and row.get("type") != "user":
+                continue
+            parsed = question_row(row, sid, terminal)
+            if parsed:
+                yield parsed
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            if not polling:
+                raise
+
+
+def pending_call(data, helper, terminal=None):
+    # Results span the whole window, even before a call. Only the current prompt
+    # can supply the question. Count ID reuse across all tools and prompts.
+    questions, counts, completed, prompt = {}, {}, set(), None
+    for kind, fields, tools in transcript_rows(data, helper, terminal):
+        if kind == "prompt":
+            prompt = fields.get("prompt") if "session" in fields else None
+        if prompt == data["prompt_id"] and fields.get("prompt", prompt) != prompt:
+            return None
+        for ids, block in tools:
+            call = ids["call"]
+            if prompt == data["prompt_id"] and ids.get("prompt", prompt) != prompt:
+                return None
+            if kind == "result":
+                completed.add(call)
+            else:
+                counts[call] = counts.get(call, 0) + 1
+                if block.get("name") == "AskUserQuestion":
+                    questions[call] = (prompt, block["input"])
+    pending = questions.keys() - completed
+    if prompt != data["prompt_id"] or len(pending) != 1:
+        return None
+    call = next(iter(pending))
+    call_prompt, tool_input = questions[call]
+    if (call_prompt != prompt or len(call.encode()) > 1024 or re.search(r"[\x00-\x1f\x7f-\x9f]", call)
+            or counts[call] != 1 or not same_json(tool_input, data["tool_input"])
+            or identity(data, "call") not in (MISSING, call)):
+        return None
+    return call
+
+
+def completed_call(data, helper, rec):
+    for kind, _, tools in transcript_rows(data, helper, rec["terminal"], polling=True):
+        if kind == "result" and any(ids["call"] == rec["tool_call_id"] and ids.get("prompt", rec["prompt_id"]) == rec["prompt_id"]
+                                    and ids.get("tool", rec["tool"]) == rec["tool"] for ids, _ in tools):
+            return True
+    return False
+
+
+def question_record(data, terminal, wait_s, helper):
+    prompt, inp = data.get("prompt_id"), data.get("tool_input")
+    if (not isinstance(prompt, str) or not SESSION_ID_RE.fullmatch(prompt)
+            or side_chain(identities(data, {"terminal": terminal}))
+            or not isinstance(inp, dict) or set(inp) != {"questions"}
+            or not isinstance(inp["questions"], list) or not 1 <= len(inp["questions"]) <= 4):
+        return None
+    questions = []
+    for q in inp["questions"]:
+        if (not isinstance(q, dict) or set(q) != {"question", "header", "multiSelect", "options"}
+                or not isinstance(q["header"], str) or not isinstance(q["options"], list) or not 2 <= len(q["options"]) <= 4):
+            return None
+        options = []
+        for opt in q["options"]:
+            if (not isinstance(opt, dict) or not {"label", "description"} <= set(opt) <= {"label", "description", "preview"}
+                    or not isinstance(opt["description"], str) or not isinstance(opt.get("preview", ""), str)):
+                return None
+            options.append({"label": opt["label"], "description": opt["description"]})
+        questions.append({"question": q["question"], "header": q["header"], "multi_select": q["multiSelect"], "options": options})
+    if not helper["questions_ok"](questions):
+        return None
+    call = pending_call(data, helper, terminal)
+    # Claude may still be flushing the matching PreToolUse entry.
+    for _ in range(5):
+        if call:
+            break
+        time.sleep(0.05)
+        call = pending_call(data, helper, terminal)
+    if not call:
+        return None
+    sid = data["session_id"]
+    # Identical hook registrations for one call must contend for the same exclusive file.
+    key = jbytes(["claude", terminal, sid, prompt, call])
+    rid = "req_" + hashlib.sha256(key).hexdigest()[:32]
+    now = dt.datetime.now(dt.timezone.utc)
+    rec = {"v": 1, "type": "request.open", "id": rid, "session": sid, "terminal": terminal,
+           "kind": "question", "agent": "claude", "tool": "AskUserQuestion", "status": "pending",
+           "prompt_id": prompt, "tool_call_id": call, "questions": questions, "created_at": iso_utc(now),
+           "expires_at": iso_utc(now + dt.timedelta(seconds=wait_s))}
+    if len(jbytes({**rec, "status": "closed", "closed_at": rec["created_at"]})) <= RECORD_MAX_BYTES:
+        return rid, rec, jbytes(rec)
+
+
+def build_record(data, terminal, wait_s, helper):
     if not isinstance(data, dict) or data.get("agent_id") or data.get("hook_event_name") != "PermissionRequest":
         return None
     sid, raw_tool = data.get("session_id"), data.get("tool_name")
     if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid) or not isinstance(raw_tool, str) or not raw_tool.strip():
         return None
     tool = clip_inline(raw_tool, TOOL_MAX)
+    if helper:
+        return question_record(data, terminal, wait_s, helper)
     arg, arg_truncated = extract_arg(data.get("tool_input"))
     if not tool or arg is None:
         return None
@@ -119,7 +324,7 @@ def open_spool_dir():
     return dir_fd
 
 
-def write_record(dir_fd, req_id, encoded, final_name=None, exclusive=True):
+def write_record(dir_fd, req_id, encoded, final_name=None, exclusive=True, require_link=False):
     final_name = final_name or f"{req_id}.json"
     tmp_name = f".tmp.{req_id}.{os.getpid()}.{secrets.token_hex(4)}"
     fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
@@ -140,7 +345,7 @@ def write_record(dir_fd, req_id, encoded, final_name=None, exclusive=True):
             try:
                 os.link(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             except OSError as exc:
-                if exc.errno not in NO_HARD_LINKS:
+                if require_link or exc.errno not in NO_HARD_LINKS:
                     raise
                 os.rename(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     finally:
@@ -188,7 +393,7 @@ def prune_spool(dir_fd, now_s, keep_name):
                     pass
 
 
-def read_state(terminal):
+def read_state(terminal, kind, helper, rec=None):
     env = {k: v for k, v in os.environ.items() if k != "HC_TERMINAL_ID"}
     try:
         res = subprocess.run(["hc", "get", "--json", terminal], stdin=subprocess.DEVNULL,
@@ -198,7 +403,7 @@ def read_state(terminal):
     if res.returncode == 3:
         return "gone"
     try:
-        term = json.loads(res.stdout) if res.returncode == 0 else None
+        term = json.loads(res.stdout, object_pairs_hook=helper and helper["unique_object"]) if res.returncode == 0 else None
     except ValueError:
         return "unreadable"
     if not isinstance(term, dict) or term.get("address") != terminal:
@@ -206,10 +411,21 @@ def read_state(terminal):
     if term.get("state") not in (None, "live"):
         return "gone"
     rep = term.get("status") if isinstance(term.get("status"), dict) else term.get("report")
-    return "blocked" if isinstance(rep, dict) and rep.get("state") == "blocked" and rep.get("kind") == "permission" else "other"
+    if helper:
+        try:
+            fields = identities(term, identities(rec) if rec else None)
+            if identity(term, "report") is CONFLICT or side_chain(fields):
+                return "unreadable"
+            if isinstance(rep, dict) and (side_chain(identities(rep, fields)) or rep.get("app") != "claude-code"):
+                return "other"
+        except ValueError:
+            return "unreadable"
+    return "blocked" if isinstance(rep, dict) and rep.get("state") == "blocked" and rep.get("kind") == kind else "other"
 
 
-def read_answer(dir_fd, req_id, sid, terminal, uid):
+def read_answer(dir_fd, rec, uid, helper):
+    req_id, sid, terminal = rec["id"], rec["session"], rec["terminal"]
+    limit = helper["QUESTION_MAX"] if helper else ANSWER_MAX_BYTES
     try:
         fd = os.open(f"{req_id}.answer.json", FILE_FLAGS, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -218,38 +434,61 @@ def read_answer(dir_fd, req_id, sid, terminal, uid):
         return "invalid"
     with os.fdopen(fd, "rb") as handle:
         st = os.fstat(handle.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077) or st.st_size > ANSWER_MAX_BYTES:
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or (st.st_mode & 0o077) or st.st_size > limit:
             return "invalid"
         if st.st_size == 0:
             return "empty"
-        raw = handle.read(ANSWER_MAX_BYTES + 1)
+        raw = handle.read(limit + 1)
+    if helper:
+        parsed = helper["parse_input"](raw)
+        if not parsed or parsed[:4] != (req_id, sid, terminal, "accept") or parsed[5] != rec["tool_call_id"]:
+            return "invalid"
+        return raw if helper["answers_ok"](parsed[4], rec["questions"]) else "invalid"
     try:
-        ans = json.loads(raw.decode("utf-8")) if len(raw) <= ANSWER_MAX_BYTES else None
+        ans = json.loads(raw.decode("utf-8")) if len(raw) <= limit else None
     except (UnicodeDecodeError, ValueError):
         return "invalid"
-    if (isinstance(ans, dict) and type(ans.get("v")) is int and ans["v"] == 1 and ans.get("id") == req_id
+    if (isinstance(ans, dict) and set(ans) == {"v", "id", "session", "terminal", "decision"}
+            and type(ans.get("v")) is int and ans["v"] == 1 and ans.get("id") == req_id
             and ans.get("session") == sid and ans.get("terminal") == terminal and ans.get("decision") in ("accept", "decline")):
         return ans["decision"]
     return "invalid"
 
 
-def wait_decision(dir_fd, req_id, sid, terminal, wait_s, stopped, wake_fd):
-    state = read_state(terminal)
+def wait_decision(dir_fd, rec, deadline, stopped, wake_fd, helper, data):
+    terminal, kind = rec["terminal"], rec["kind"]
+    state = read_state(terminal, kind, helper, rec)
+    last_change = None
     if stopped[0] or state in ("unreadable", "gone"):
         return None
     uid, started = os.getuid(), time.monotonic()
-    deadline, next_state, saw_blocked, empty_n, unread_n = started + wait_s, started + STATE_POLL_S, state == "blocked", 0, 0
+    next_state, saw_blocked, empty_n, unread_n = started + STATE_POLL_S, state == "blocked", 0, 0
     while not stopped[0]:
-        ans = read_answer(dir_fd, req_id, sid, terminal, uid)
-        if ans in ("accept", "decline"):
-            return None if stopped[0] else ans
+        ans = read_answer(dir_fd, rec, uid, helper)
+        if isinstance(ans, bytes) or ans in ("accept", "decline"):
+            if stopped[0] or (helper and (read_state(terminal, kind, helper, rec) != "blocked" or time.monotonic() >= deadline)):
+                return None
+            return ans
         if ans == "invalid" or (ans == "empty" and (empty_n := empty_n + 1) >= 4):
             return None
         now = time.monotonic()
         if now >= deadline:
             return None
         if now >= next_state:
-            state, next_state = read_state(terminal), time.monotonic() + STATE_POLL_S
+            if helper:
+                if not same_json(helper["read_json"](dir_fd, rec["id"] + ".json", RECORD_MAX_BYTES, uid)[0], rec):
+                    return None
+                # A partial append or a read error does not prove completion.
+                try:
+                    st = os.stat(data["transcript_path"], follow_symlinks=False)
+                    change = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    if change != last_change:
+                        if completed_call(data, helper, rec):
+                            return None
+                        last_change = change
+                except (OSError, ValueError):
+                    pass
+            state, next_state = read_state(terminal, kind, helper, rec), time.monotonic() + STATE_POLL_S
             if stopped[0] or state == "gone":
                 return None
             if state == "blocked":
@@ -268,43 +507,86 @@ def wait_decision(dir_fd, req_id, sid, terminal, wait_s, stopped, wake_fd):
     return None
 
 
+def finish_question(dir_fd, data, rec, raw, stopped, deadline, helper):
+    if not isinstance(raw, bytes) or stopped[0] or pending_call(data, helper, rec["terminal"]) != rec["tool_call_id"]:
+        return
+    answer = json.loads(raw, object_pairs_hook=helper["unique_object"])
+    questions = data["tool_input"]["questions"]
+    values = {}
+    for a in answer["answers"]:
+        text = a["custom_text"]
+        values[questions[a["question_index"]]["question"]] = ", ".join(a["selected"] + ([] if text is None else [text]))
+    decision = {"behavior": "allow", "updatedInput": {"questions": questions, "answers": values}}
+    wire = jbytes({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}})
+    receipt = jbytes({**answer, "type": "question.receipt"})
+    rid = rec["id"]
+    def live():
+        return not stopped[0] and time.monotonic() < deadline and iso_utc(dt.datetime.now(dt.timezone.utc)) < rec["expires_at"]
+    # The final hc get can block. Do not acknowledge a changed or removed answer.
+    if read_answer(dir_fd, rec, os.getuid(), helper) == raw and live():
+        write_record(dir_fd, rid, receipt, final_name=f"{rid}.receipt.json", require_link=True)
+        if live():
+            sys.stdout.buffer.write(wire)
+            sys.stdout.buffer.flush()
+
+
 def main():
     terminal = os.environ.get("HC_TERMINAL_ID", "")
     if not TERMINAL_ID_RE.fullmatch(terminal):
         return
     try:
-        data = json.load(sys.stdin)
+        raw = sys.stdin.read()
+        data = json.loads(raw)
     except ValueError:
         return
     wait_s = wait_seconds()
-    built = build_record(data, terminal, wait_s)
+    # Reuse the installed helper's validators. It also runs standalone via python3 -I -c.
+    helper = None
+    # A tool-name conflict leaves the original tool_name permission route in control.
+    if (isinstance(data, dict) and data.get("tool_name") == "AskUserQuestion" and not data.get("agent_id")
+            and identity(data, "tool") is not CONFLICT):
+        helper = runpy.run_path(str(Path(__file__).with_name("request-answer.py")))
+        data = json.loads(raw, object_pairs_hook=helper["unique_object"])
+    built = build_record(data, terminal, wait_s, helper)
     if built is None:
         return
     req_id, rec, encoded = built
+    deadline = time.monotonic() + wait_s
     dir_fd = open_spool_dir()
     if dir_fd is None:
         return
     stopped, (r_fd, w_fd) = [False], os.pipe()
     os.set_blocking(r_fd, False); os.set_blocking(w_fd, False)
     prev_wake = signal.set_wakeup_fd(w_fd, warn_on_full_buffer=False)
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, lambda _s, _f: stopped.__setitem__(0, True))
     wrote, decision = False, None
     try:
-        final_name = write_record(dir_fd, req_id, encoded)
+        if helper:
+            for suffix in ("answer", "receipt"):
+                try:
+                    os.lstat(f"{req_id}.{suffix}.json", dir_fd=dir_fd)
+                    return
+                except FileNotFoundError:
+                    pass
+        final_name = write_record(dir_fd, req_id, encoded, require_link=bool(helper))
         wrote = True
         try:
             prune_spool(dir_fd, time.time(), final_name)
         except OSError:
             pass
-        decision = wait_decision(dir_fd, req_id, rec["session"], terminal, wait_s, stopped, r_fd)
+        decision = wait_decision(dir_fd, rec, deadline, stopped, r_fd, helper, data)
     finally:
         if wrote:
             try:
+                if helper and not same_json(helper["read_json"](dir_fd, final_name, RECORD_MAX_BYTES, os.getuid())[0], rec):
+                    decision = None
                 write_record(dir_fd, req_id, jbytes({**rec, "status": "closed", "closed_at": iso_utc(dt.datetime.now(dt.timezone.utc))}), exclusive=False)
+                if helper:
+                    finish_question(dir_fd, data, rec, decision, stopped, deadline, helper)
             except OSError:
                 pass
-        if not stopped[0] and decision in ("accept", "decline"):
+        if not helper and not stopped[0] and decision in ("accept", "decline"):
             receipt = {"v": 1, "id": req_id, "session": rec["session"], "terminal": terminal,
                        "decision": decision, "consumed_at": iso_utc(dt.datetime.now(dt.timezone.utc))}
             try:

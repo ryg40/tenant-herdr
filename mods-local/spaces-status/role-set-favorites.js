@@ -5,26 +5,34 @@ import {
   ROLES,
   ROLE_KEYS,
   REVIEWER_SLOTS,
-  THINKING,
   COPILOT_PREFIX,
   MAX_COPILOT_ID_LENGTH,
   isValidCopilotModel,
   isModelUnavailable,
-  providerOf,
   roleForKey,
   sanitizeRoles,
+  thinkingLevelsFor,
   writeSpaceRoles,
 } from "../_lib/role-set-runner.js";
+import { MAX_TABLE_LABEL_LEN, isTableLabel, tableLabelParts } from "../_lib/role-set-table.js";
 
-/** Shared-state key holding the cross-space list of saved role-set favorites. */
+/** Shared-state key holding the cross-space list of saved role-set favorites (old labels and Copilot only). */
 export const FAVORITES_KEY = "role-set.favorites";
 
-/** Maximum number of saved favorites kept in shared storage and shown in the dropdown. */
+/**
+ * Shared-state key of the favorites that hold a table label (`table/<harness>/<name>`). A window of an
+ * earlier version reads only `FAVORITES_KEY`, skips an entry it cannot read, and writes the key back on a
+ * star click: a table favorite in that key would be lost. So a table favorite lives here, and a window of
+ * this version reads both keys and writes only the key that holds the entry.
+ */
+export const FAVORITES_TABLE_KEY = "role-set.favorites.table";
+
+/** Maximum number of saved favorites kept in shared storage and shown in the dropdown (both keys together). */
 export const MAX_FAVORITES = 20;
 
 // Upper bound on raw stored items scanned per read so an oversized damaged array cannot stall renders.
 const MAX_RAW_ITEMS_SCAN = 256;
-const MAX_MODEL_LEN = COPILOT_PREFIX.length + MAX_COPILOT_ID_LENGTH;
+const MAX_MODEL_LEN = Math.max(COPILOT_PREFIX.length + MAX_COPILOT_ID_LENGTH, MAX_TABLE_LABEL_LEN);
 
 const ROLE_SHORT_LABELS = {
   coordinator: "C",
@@ -65,8 +73,17 @@ export function roleSetKey(roles) {
  * unknown key, invalid model/thinking pair, or all-Any set returns null so damaged entries
  * are ignored whole rather than partially salvaged. Reviewer slots with a gap or a repeated
  * model are damaged too.
+ *
+ * When `options.legacyAstraMinimal` is true (used only by `sanitizeFavorites` on storage reads),
+ * a valid `codex/astra` role saved with `minimal` is treated as Any after checking the role
+ * name, entry keys, and model.
+ *
+ * A table label (`table/<harness>/<name>`) is valid for each role, with a known level word, unless
+ * `options.table` is false: the rule of the old key, the same as in a window of an earlier version.
  */
-export function validateFavoriteEntry(raw) {
+export function validateFavoriteEntry(raw, options = null) {
+  const legacyAstraMinimal = Boolean(options?.legacyAstraMinimal);
+  const allowTable = options?.table !== false;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const topKeys = boundedOwnKeys(raw, 1);
   if (!topKeys || topKeys.length !== 1 || topKeys[0] !== "roles") return null;
@@ -77,8 +94,6 @@ export function validateFavoriteEntry(raw) {
   if (!roleKeys) return null;
 
   const clean = {};
-  let mappedAgy = false;
-  const rawReviewerModels = new Set();
   for (const roleId of roleKeys) {
     const role = roleForKey(roleId);
     if (!role) return null;
@@ -91,77 +106,71 @@ export function validateFavoriteEntry(raw) {
       if (k !== "model" && k !== "thinking") return null;
     }
 
-    let model = entry.model;
+    const model = entry.model;
     if (typeof model !== "string" || model.length === 0 || model.length > MAX_MODEL_LEN) return null;
     if (model === "Any") {
-      if (entry.thinking !== undefined && entry.thinking !== "Any") return null;
+      const thinking = entry.thinking;
+      if (thinking !== undefined && thinking !== "Any") return null;
       continue;
-    }
-    let thinking = entry.thinking;
-    if (role.id === "reviewer") {
-      if (rawReviewerModels.has(model)) return null;
-      rawReviewerModels.add(model);
-    }
-    // Saved agy/neon entries map to google/neon on read; max becomes xhigh (google ends at xhigh).
-    if (model === "agy/neon") {
-      model = "google/neon";
-      if (thinking === "max") thinking = "xhigh";
-      mappedAgy = true;
     }
 
     const isFixed = role.models.includes(model);
     const isCopilot = !isFixed && isValidCopilotModel(model);
-    if (!isFixed && !isCopilot) return null;
+    const isTable = !isFixed && !isCopilot && allowTable && isTableLabel(model);
+    if (!isFixed && !isCopilot && !isTable) return null;
 
     const item = { model };
+    const thinking = entry.thinking;
     if (thinking !== undefined) {
       if (typeof thinking !== "string") return null;
       if (thinking !== "Any") {
-        const provider = providerOf(model);
-        const levels = THINKING[provider] ?? ["Any"];
-        if (!levels.includes(thinking)) return null;
-        item.thinking = thinking;
+        const levels = thinkingLevelsFor(model);
+        if (!levels.includes(thinking)) {
+          if (!(legacyAstraMinimal && model === "codex/astra" && thinking === "minimal")) return null;
+        } else {
+          item.thinking = thinking;
+        }
       }
     }
     clean[roleId] = item;
   }
 
-  let sawEmptyReviewer = false;
-  for (const slot of REVIEWER_SLOTS) {
-    if (clean[slot]) {
-      if (sawEmptyReviewer) return null;
-    } else {
-      sawEmptyReviewer = true;
-    }
-  }
+  const key = roleSetKey(clean);
+  if (!key) return null;
 
   const ordered = {};
   for (const roleKey of ROLE_KEYS) {
     if (clean[roleKey]) ordered[roleKey] = clean[roleKey];
   }
-  const packed = sanitizeRoles(ordered);
-  // sanitizeRoles packs the slots and drops a repeated model: any change (without mapping) means a damaged entry.
-  if (!mappedAgy && JSON.stringify(packed) !== JSON.stringify(ordered)) return null;
-  const key = roleSetKey(packed);
-  if (!key) return null;
-  return { roles: packed, key };
+  // sanitizeRoles packs the slots and drops a repeated model: any change means a damaged entry.
+  if (JSON.stringify(sanitizeRoles(ordered)) !== JSON.stringify(ordered)) return null;
+  return { roles: ordered, key };
+}
+
+/** True when a role set holds a table label: its favorite belongs in `FAVORITES_TABLE_KEY`. */
+export function hasTableLabel(roles) {
+  if (!roles || typeof roles !== "object") return false;
+  return ROLE_KEYS.some((key) => isTableLabel(roles[key]?.model));
 }
 
 /**
  * Validates and deduplicates the untrusted `role-set.favorites` shared value.
+ * Legacy `codex/astra` + `minimal` entries are treated as Any inside strict validation.
  * Damaged entries are skipped whole, duplicates keep their first occurrence, and the list
- * is capped at `MAX_FAVORITES`.
+ * is capped at `MAX_FAVORITES`. With `{ table: true }` it reads `role-set.favorites.table`:
+ * the same shape, and table labels are valid.
  */
-export function sanitizeFavorites(raw) {
+export function sanitizeFavorites(raw, options = null) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
   if (raw.version !== 1 || !Array.isArray(raw.favorites)) return [];
+  const table = options?.table === true;
 
   const list = raw.favorites;
   const out = [];
   const seen = new Set();
   const limit = Math.min(list.length, MAX_RAW_ITEMS_SCAN);
   for (let i = 0; i < limit && out.length < MAX_FAVORITES; i += 1) {
-    const entry = validateFavoriteEntry(list[i]);
+    const entry = validateFavoriteEntry(list[i], table ? { table: true } : { legacyAstraMinimal: true, table: false });
     if (!entry || seen.has(entry.key)) continue;
     seen.add(entry.key);
     out.push(entry);
@@ -169,9 +178,34 @@ export function sanitizeFavorites(raw) {
   return out;
 }
 
+function readKeyLists(sharedFn) {
+  if (typeof sharedFn !== "function") return { table: [], old: [] };
+  return {
+    table: sanitizeFavorites(sharedFn(FAVORITES_TABLE_KEY), { table: true }),
+    old: sanitizeFavorites(sharedFn(FAVORITES_KEY)),
+  };
+}
+
+/**
+ * The favorites of both keys: the table key first, then the old key; a repeated set once; at most
+ * `MAX_FAVORITES`. Each key keeps its own order, so a newer favorite of the old key comes after the older
+ * table favorites. A read never writes.
+ */
 export function readFavorites(sharedFn) {
-  if (typeof sharedFn !== "function") return [];
-  return sanitizeFavorites(sharedFn(FAVORITES_KEY));
+  const { table, old } = readKeyLists(sharedFn);
+  return mergeLists(table, old);
+}
+
+function mergeLists(table, old) {
+  const out = [];
+  const seen = new Set();
+  for (const entry of [...table, ...old]) {
+    if (seen.has(entry.key)) continue;
+    seen.add(entry.key);
+    out.push(entry);
+    if (out.length >= MAX_FAVORITES) break;
+  }
+  return out;
 }
 
 function extractFavoriteCandidate(rawEntry) {
@@ -201,9 +235,24 @@ export function favoritesStorageValue(entries) {
   return { version: 1, favorites: clean };
 }
 
-export function writeFavorites(setSharedFn, entries) {
+export function writeFavorites(setSharedFn, entries, key = FAVORITES_KEY) {
   if (typeof setSharedFn !== "function") return;
-  setSharedFn(FAVORITES_KEY, favoritesStorageValue(entries));
+  setSharedFn(key, favoritesStorageValue(entries));
+}
+
+// Removes `targetKey` from each key that holds it and writes only those keys. Returns the merged list
+// after the remove, or null when no key held it.
+function removeFromKeys(sharedFn, setSharedFn, targetKey) {
+  const lists = readKeyLists(sharedFn);
+  let removed = false;
+  for (const [name, storageKey] of [["table", FAVORITES_TABLE_KEY], ["old", FAVORITES_KEY]]) {
+    const next = lists[name].filter((fav) => fav.key !== targetKey);
+    if (next.length === lists[name].length) continue;
+    writeFavorites(setSharedFn, next, storageKey);
+    lists[name] = next;
+    removed = true;
+  }
+  return removed ? mergeLists(lists.table, lists.old) : null;
 }
 
 export function findMatchingFavorite(favorites, roles) {
@@ -213,8 +262,10 @@ export function findMatchingFavorite(favorites, roles) {
 }
 
 /**
- * Saves `roles` as a favorite (newest first) if not yet saved, or removes it if already saved.
- * An all-Any set is a quiet no-op; exceeding `MAX_FAVORITES` refuses without evicting existing entries.
+ * Saves `roles` as a favorite (first in the list of its key) if not yet saved, or removes it if already saved.
+ * An all-Any set is a quiet no-op; exceeding `MAX_FAVORITES` (both keys together) refuses without
+ * evicting existing entries. A set with a table label goes to `FAVORITES_TABLE_KEY`, any other set
+ * to `FAVORITES_KEY`; a remove writes each key that held it. The other key is not written.
  */
 export function toggleFavorite(sharedFn, setSharedFn, roles) {
   const current = readFavorites(sharedFn);
@@ -224,16 +275,21 @@ export function toggleFavorite(sharedFn, setSharedFn, roles) {
   }
   const existingIndex = current.findIndex((fav) => fav.key === candidate.key);
   if (existingIndex !== -1) {
-    const next = current.filter((fav) => fav.key !== candidate.key);
-    writeFavorites(setSharedFn, next);
+    const next = removeFromKeys(sharedFn, setSharedFn, candidate.key) ?? current;
     return { action: "removed", reason: null, entry: candidate, favorites: next };
   }
   if (current.length >= MAX_FAVORITES) {
     return { action: "full", reason: "limit", entry: candidate, favorites: current };
   }
-  const next = [candidate, ...current];
-  writeFavorites(setSharedFn, next);
-  return { action: "added", reason: null, entry: candidate, favorites: next };
+  const lists = readKeyLists(sharedFn);
+  if (hasTableLabel(candidate.roles)) {
+    lists.table = [candidate, ...lists.table];
+    writeFavorites(setSharedFn, lists.table, FAVORITES_TABLE_KEY);
+  } else {
+    lists.old = [candidate, ...lists.old];
+    writeFavorites(setSharedFn, lists.old, FAVORITES_KEY);
+  }
+  return { action: "added", reason: null, entry: candidate, favorites: mergeLists(lists.table, lists.old) };
 }
 
 export function removeFavoriteByKey(sharedFn, setSharedFn, targetKey) {
@@ -241,12 +297,8 @@ export function removeFavoriteByKey(sharedFn, setSharedFn, targetKey) {
   if (typeof targetKey !== "string" || !targetKey) {
     return { removed: false, favorites: current };
   }
-  const next = current.filter((fav) => fav.key !== targetKey);
-  if (next.length === current.length) {
-    return { removed: false, favorites: current };
-  }
-  writeFavorites(setSharedFn, next);
-  return { removed: true, favorites: next };
+  const next = removeFromKeys(sharedFn, setSharedFn, targetKey);
+  return next ? { removed: true, favorites: next } : { removed: false, favorites: current };
 }
 
 /**
@@ -266,7 +318,11 @@ export function applyFavoriteToSpace(setSharedFn, spaceId, rawEntry, machineMode
 export function shortModelLabel(model) {
   if (typeof model !== "string" || !model || model === "Any") return "Any";
   if (model.startsWith(COPILOT_PREFIX)) return model;
-  if (model === "google/neon") return model;
+  // A table label shows its row name, as on the tile; the tooltip keeps the full label.
+  const table = tableLabelParts(model);
+  if (table) return table.name;
+  // agy/* and google/neon share short names with other providers (claude/*, agy/neon) and start different harnesses: keep the provider.
+  if (model.startsWith("agy/") || model === "google/neon") return model;
   const slash = model.indexOf("/");
   return slash >= 0 ? model.slice(slash + 1) : model;
 }
@@ -277,8 +333,8 @@ function shortEntry(entry) {
 }
 
 /**
- * One-line short summary of all four roles (for example `C fable medium | R sonnet medium | W google/neon xhigh | Rv opus low`).
- * The reviewer slots follow slot 1 with " + " (for example `Rv google/neon low + sonnet + opus high`).
+ * One-line short summary of all four roles (for example `C fable medium | R sonnet medium | W agy/neon xhigh | Rv google/neon low`).
+ * The reviewer slots follow slot 1 with " + " (for example `Rv agy/neon low + sonnet + opus high`).
  */
 export function formatFavoriteSummary(roles) {
   const clean = sanitizeRoles(roles);
@@ -291,7 +347,7 @@ export function formatFavoriteSummary(roles) {
   }).join(" | ");
 }
 
-/** Lists any saved `copilot/<id>` models in `roles` that `machineModels` reports as unavailable. */
+/** Lists the saved `copilot/<id>` models and table labels in `roles` that `machineModels` reports as unavailable. */
 export function favoriteUnavailableModels(roles, machineModels = null) {
   const clean = sanitizeRoles(roles);
   const out = [];

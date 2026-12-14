@@ -1,0 +1,92 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.346",
+  "columns": 64,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.346 screen (hc read --json --lines 0), full-screen mode, 64 columns, 2026-12-13. In a terminal narrower than the whole footer, Claude Code leaves out the first hints of the footer: ↑/↓ to navigate, then ←/→ to switch.",
+  "question": {
+    "questions": [
+      {
+        "question": "[T1] The test stack keeps its settings in a local file that the backup job does not read. A plain restart would bring back the old values from that file, so the new values would not hold. How do I make the new values stay after a restart of the test stack?",
+        "header": "T1 File",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Remove the old lines from the file (Recommended)",
+            "description": "After a copy of the file, the two old lines leave it, so the tracked file is the only source of the values. No container change."
+          },
+          {
+            "label": "Set the new value in the file too",
+            "description": "Change only the first line of the file to the new value, and keep both files in step by hand at each later change."
+          },
+          {
+            "label": "You edit the file yourself",
+            "description": "No agent touches the file. I give you the exact line, and the commit waits for your edit."
+          }
+        ]
+      },
+      {
+        "question": "[T2] Before the next review, a worker refreshes the staging copy of the test stack to the new build, and a reviewer checks it, with no live change. Your earlier answer keeps the network build of the install script. Does that refresh still run?",
+        "header": "T2 Staging",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Yes, refresh to the new build (Recommended)",
+            "description": "Workers change only the staging copy and read no data. The install itself stays your live step."
+          },
+          {
+            "label": "No, wait for the next plan",
+            "description": "The staging copy stays at the old build until the next plan."
+          }
+        ]
+      },
+      {
+        "question": "[T3] Agents test the new export, import and deploy scripts only on a scratch stack with made-up data. That test needs short-lived scratch containers and networks (stub images, no mounts of any real data folder, removed at the end), as the older tests already do. May workers run them?",
+        "header": "T3 Scratch",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Yes, scratch containers only (Recommended)",
+            "description": "Scratch projects and networks with their own names, made-up data only, removed after each run, and a check that nothing is left."
+          },
+          {
+            "label": "No containers; static tests only",
+            "description": "Workers test with syntax checks, fake commands and dry runs on scratch folders. The first real run is yours."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0,
+    1,
+    0
+  ],
+  "keys": [
+    "1",
+    "2",
+    "1",
+    "enter"
+  ],
+  "step": {
+    "kind": "review",
+    "picks": [
+      0,
+      1,
+      0
+    ]
+  },
+  "form": {
+    "name": "claude-2.1.346-three-single-c64",
+    "index": 3,
+    "count": 4
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────────\n  Ask  T1 File ✔   T2 Staging ✔   T3 Scratch ✔   Submit\n\n  T1 File:     Remove the old lines from the file\n               (Recommended)\n  T2 Staging:  No, wait for the next plan\n  T3 Scratch:  Yes, scratch containers only (Recommended)\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  ←/→ to switch · enter to select · esc to cancel"
+  }
+}

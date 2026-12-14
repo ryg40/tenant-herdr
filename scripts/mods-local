@@ -3888,7 +3888,7 @@ def main():
             "that a Desktop Chat of the + menu passes, so Claude Code runs each one time. Claude Code writes\n"
             "a waiting question into its session file only with a matching PreToolUse hook (Claude Code\n"
             "2.1.337); claude-session.py does nothing for PreToolUse and exits 0. permission-request.py\n"
-            "writes one bounded pending permission record to ~/.local/state/herdr-app/chat-requests/, waits\n"
+            "writes one bounded pending permission or question record to ~/.local/state/herdr-app/chat-requests/, waits\n"
             f"up to {PERMISSION_HOOK_WAIT_S} s for a validated answer while watching its terminal state, and closes its record on\n"
             "every exit path.\n"
             "When an existing PermissionRequest entry of this tool has another timeout or no timeout, only\n"

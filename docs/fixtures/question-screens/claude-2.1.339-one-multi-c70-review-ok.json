@@ -1,0 +1,60 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.339",
+  "columns": 70,
+  "origin": "The dialog part of a real Claude Code 2.1.339 screen (hc read --json --lines 0), 70 columns, 2026-12-07. One multi-select question after Tab: the cursor on its Submit row (no Review step).",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick the toppings that you want on the test card?",
+        "header": "Toppings",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Cheese",
+            "description": "Soft white cheese."
+          },
+          {
+            "label": "Olives",
+            "description": "Black olives."
+          },
+          {
+            "label": "Basil",
+            "description": "Fresh basil leaves."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    [
+      0,
+      2
+    ]
+  ],
+  "keys": [
+    "1",
+    "3",
+    "tab",
+    "enter"
+  ],
+  "step": {
+    "kind": "review",
+    "picks": [
+      [
+        0,
+        2
+      ]
+    ]
+  },
+  "form": null,
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────────────────────────────\n  Ask · Toppings\n\n  Pick the toppings that you want on the test card?\n    1. [✔] Cheese\n           Soft white cheese.\n    2. [ ] Olives\n           Black olives.\n    3. [✔] Basil\n           Fresh basil leaves.\n    4. [ ] Type something else\n  ❯    Submit\n\n  ↑/↓ to navigate · Enter to confirm · Esc to cancel"
+  }
+}

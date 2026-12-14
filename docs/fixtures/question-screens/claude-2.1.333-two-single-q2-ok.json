@@ -1,0 +1,71 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.333",
+  "columns": null,
+  "origin": "A short copy of the dialog part of a real Claude Code 2.1.333 screen of the sandbox qguard (2026-11-30), with a rule of 60 cells; the width of the terminal is not recorded.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red",
+            "description": "Warm primary"
+          },
+          {
+            "label": "Blue",
+            "description": "Cool primary"
+          }
+        ]
+      },
+      {
+        "question": "Pick a size?",
+        "header": "Size",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Small",
+            "description": "Compact"
+          },
+          {
+            "label": "Medium",
+            "description": "Standard"
+          },
+          {
+            "label": "Large",
+            "description": "Spacious"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    2
+  ],
+  "keys": [
+    "2",
+    "3",
+    "enter"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 1
+  },
+  "form": {
+    "name": "claude-2.1.333-two-single",
+    "index": 1,
+    "count": 3
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────\n←  ☒ Color  ☐ Size  ✔ Submit  →\n\nPick a size?\n\n❯ 1. Small\n     Compact\n  2. Medium\n     Standard\n  3. Large\n     Spacious\n  4. Type something.\n────────────────────────────────────────────────────────────\n  5. Chat about this\n\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel"
+  }
+}

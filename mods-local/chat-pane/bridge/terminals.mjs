@@ -88,7 +88,7 @@ export function remoteCanSend(terminal, target = chatTarget(terminal)) {
 }
 
 /** True for Pi with `skill.role` "coordinator": on another machine the bridge reads it (a read-only stream), and it
- *  takes only `request.respond` on a Pi question `hook` request (contract B3, owner approval of 2026-12-07). */
+ *  takes only `request.respond` on a Pi question `hook` request (contract B3). */
 export function remotePiCoordinator(terminal, target = chatTarget(terminal)) {
   return target?.agent === "pi" && roleOf(terminal) === "coordinator";
 }

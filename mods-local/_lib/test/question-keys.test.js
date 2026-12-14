@@ -2,12 +2,15 @@
 // Guarded question-answer key sending and blocked non-question prompt safety.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { parseTranscript } from "../transcript.js";
 import {
   classifyQuestionCard,
   deliverQuestionAnswers,
   deliverQuestionKey,
   probeKeysConditionsSupport,
+  questionKeysForSubmission,
   questionScreensBeforeKeys,
   sendQuestionKeySequence,
   sendQuestionKeys,
@@ -25,7 +28,6 @@ import {
 const SID = "3b7c8d9e-1a2b-4c5d-8e9f-0123456789ab";
 const SESSION = { ok: true, path: "/sessions/demo.jsonl", file_id: "7:99", guessed: false, reset: false, eof: true };
 const EXPECT = { path: SESSION.path, fileId: SESSION.file_id };
-const RULE = "─".repeat(60);
 
 function hcReadJson(text, over = {}) {
   return {
@@ -35,735 +37,158 @@ function hcReadJson(text, over = {}) {
   };
 }
 
-// Short copies of real screens recorded in sandbox `qguard` (`real-screens-probe.json` & round-5 3Q mixed).
-const REAL_SCREENS = {
-  claude2qStart: [
-    RULE,
-    "←  ☐ Color  ☐ Size  ✔ Submit  →",
-    "",
-    "Pick a color?",
-    "",
-    "❯ 1. Red",
-    "     Warm primary",
-    "  2. Blue",
-    "     Cool primary",
-    "  3. Type something.",
-    RULE,
-    "  4. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claude2qStartNoDesc: [
-    RULE,
-    "←  ☐ Color  ☐ Size  ✔ Submit  →",
-    "",
-    "Pick a color?",
-    "",
-    "❯ 1. Red",
-    "  2. Blue",
-    "  3. Type something.",
-    RULE,
-    "  4. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claude2qCursorDown: [
-    RULE,
-    "←  ☐ Color  ☐ Size  ✔ Submit  →",
-    "",
-    "Pick a color?",
-    "",
-    "  1. Red",
-    "     Warm primary",
-    "❯ 2. Blue",
-    "     Cool primary",
-    "  3. Type something.",
-    RULE,
-    "  4. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claude2qAfterQ1: [
-    RULE,
-    "←  ☒ Color  ☐ Size  ✔ Submit  →",
-    "",
-    "Pick a size?",
-    "",
-    "❯ 1. Small",
-    "     Compact",
-    "  2. Medium",
-    "     Standard",
-    "  3. Large",
-    "     Spacious",
-    "  4. Type something.",
-    RULE,
-    "  5. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claude2qAfterQ1NoDesc: [
-    RULE,
-    "←  ☒ Color  ☐ Size  ✔ Submit  →",
-    "",
-    "Pick a size?",
-    "",
-    "❯ 1. Small",
-    "  2. Medium",
-    "  3. Large",
-    "  4. Type something.",
-    RULE,
-    "  5. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claude2qBackOnQ1Answered: [
-    RULE,
-    "←  ☒ Color  ☐ Size  ✔ Submit  →",
-    "",
-    "Pick a color?",
-    "",
-    "  1. Red",
-    "     Warm primary",
-    "❯ 2. Blue ✔",
-    "     Cool primary",
-    "  3. Type something.",
-    RULE,
-    "  4. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claude2qReview: [
-    RULE,
-    "←  ☒ Color  ☒ Size  ✔ Submit  →",
-    "",
-    "Review your answers",
-    "",
-    " ● Pick a color?",
-    "   → Blue",
-    " ● Pick a size?",
-    "   → Large",
-    "",
-    "❯ 1. Submit answers",
-    "  2. Cancel",
-  ].join("\n"),
-  claudeMultiStart: [
-    RULE,
-    "←  ☐ Features  ✔ Submit  →",
-    "",
-    "Enable features?",
-    "",
-    "❯ 1. [ ] Cache",
-    "         Faster reads",
-    "  2. [ ] Audit",
-    "         Log actions",
-    "  3. [ ] Tracing",
-    "         Collect spans",
-    "  4. [ ] Type something",
-    "     Submit",
-    RULE,
-    "  5. Chat about this",
-    "",
-    "Enter to select · ↑/↓ to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeMultiStartNoDesc: [
-    RULE,
-    "←  ☐ Features  ✔ Submit  →",
-    "",
-    "Enable features?",
-    "",
-    "❯ 1. [ ] Cache",
-    "  2. [ ] Audit",
-    "  3. [ ] Tracing",
-    "  4. [ ] Type something",
-    "     Submit",
-    RULE,
-    "  5. Chat about this",
-    "",
-    "Enter to select · ↑/↓ to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeMultiCursorDown: [
-    RULE,
-    "←  ☐ Features  ✔ Submit  →",
-    "",
-    "Enable features?",
-    "",
-    "  1. [ ] Cache",
-    "         Faster reads",
-    "❯ 2. [ ] Audit",
-    "         Log actions",
-    "  3. [ ] Tracing",
-    "         Collect spans",
-    "  4. [ ] Type something",
-    "     Submit",
-    RULE,
-    "  5. Chat about this",
-    "",
-    "Enter to select · ↑/↓ to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeMultiAfterToggle1: [
-    RULE,
-    "←  ☒ Features  ✔ Submit  →",
-    "",
-    "Enable features?",
-    "",
-    "❯ 1. [✔] Cache",
-    "         Faster reads",
-    "  2. [ ] Audit",
-    "         Log actions",
-    "  3. [ ] Tracing",
-    "         Collect spans",
-    "  4. [ ] Type something",
-    "     Submit",
-    RULE,
-    "  5. Chat about this",
-    "",
-    "Enter to select · ↑/↓ to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeMultiReview: [
-    RULE,
-    "←  ☒ Features  ✔ Submit  →",
-    "",
-    "Review your answers",
-    "",
-    " ● Enable features?",
-    "   → Cache, Tracing",
-    "",
-    "❯ 1. Submit answers",
-    "  2. Cancel",
-  ].join("\n"),
-  claudeMixed3qStart: [
-    RULE,
-    "←  ☐ Features  ☐ Color  ☐ Targets  ✔ Submit  →",
-    "Enable features?",
-    "❯ 1. [ ] Cache",
-    "  2. [ ] Audit",
-    "  3. [ ] Tracing",
-    "  4. [ ] Type something",
-    "     Next",
-    RULE,
-    "  5. Chat about this",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeMixed3qQ2: [
-    RULE,
-    "←  ☒ Features  ☐ Color  ☐ Targets  ✔ Submit  →",
-    "Pick a color?",
-    "❯ 1. Red",
-    "  2. Blue",
-    "  3. Type something.",
-    RULE,
-    "  4. Chat about this",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeMixed3qQ3: [
-    RULE,
-    "←  ☒ Features  ☒ Color  ☐ Targets  ✔ Submit  →",
-    "Target platforms?",
-    "❯ 1. [ ] Linux",
-    "  2. [ ] macOS",
-    "  3. [ ] Type something",
-    "     Next",
-    RULE,
-    "  4. Chat about this",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeMixed3qReview: [
-    RULE,
-    "←  ☒ Features  ☒ Color  ☒ Targets  ✔ Submit  →",
-    "Review your answers",
-    " ● Enable features?",
-    "   → Cache, Tracing",
-    " ● Pick a color?",
-    "   → Blue",
-    " ● Target platforms?",
-    "   → macOS",
-    "❯ 1. Submit answers",
-    "  2. Cancel",
-  ].join("\n"),
-  pi2qStart: [
-    RULE,
-    " ←  □ Color   □ Size   ✓ Submit  →",
-    "",
-    " Pick a color?",
-    "",
-    "❯ 1. Red",
-    "     Warm primary",
-    "  2. Blue",
-    "     Cool primary",
-    "  3. Type something.",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse",
-    "openai-codex/gpt-6-luna · xhigh",
-  ].join("\n"),
-  pi2qStartNoDesc: [
-    RULE,
-    " ←  □ Color   □ Size   ✓ Submit  →",
-    "",
-    " Pick a color?",
-    "",
-    "❯ 1. Red",
-    "  2. Blue",
-    "  3. Type something.",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  pi2qCursorDown: [
-    RULE,
-    " ←  □ Color   □ Size   ✓ Submit  →",
-    "",
-    " Pick a color?",
-    "",
-    "  1. Red",
-    "     Warm primary",
-    "❯ 2. Blue",
-    "     Cool primary",
-    "  3. Type something.",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  pi2qAfterQ1: [
-    RULE,
-    " ←  ■ Color   □ Size   ✓ Submit  →",
-    "",
-    " Pick a size?",
-    "",
-    "❯ 1. Small",
-    "     Compact",
-    "  2. Medium",
-    "     Standard",
-    "  3. Large",
-    "     Spacious",
-    "  4. Type something.",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  pi2qAfterQ1NoDesc: [
-    RULE,
-    " ←  ■ Color   □ Size   ✓ Submit  →",
-    "",
-    " Pick a size?",
-    "",
-    "❯ 1. Small",
-    "  2. Medium",
-    "  3. Large",
-    "  4. Type something.",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  pi2qBackOnQ1Answered: [
-    RULE,
-    " ←  ■ Color   □ Size   ✓ Submit  →",
-    "",
-    " Pick a color?",
-    "",
-    "  1. Red",
-    "     Warm primary",
-    "❯ 2. Blue ✔",
-    "     Cool primary",
-    "  3. Type something.",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  pi2qReview: [
-    RULE,
-    " ←  ■ Color   ■ Size   ✓ Submit  →",
-    "",
-    " Review your answers",
-    "",
-    "  ● Color",
-    "    → Blue",
-    "  ● Size",
-    "    → Large",
-    "",
-    RULE,
-    "",
-    " Ready to submit your answers?",
-    "❯ 1. Submit answers",
-    "  2. Cancel",
-    " Enter to select · ↑/↓ to navigate · n to add a note · Esc to cancel",
-  ].join("\n"),
-  piMultiStart: [
-    RULE,
-    "",
-    "  Features",
-    "",
-    " Enable features?",
-    "",
-    "❯ 1. [ ] Cache",
-    "  Faster reads",
-    "  2. [ ] Audit",
-    "  Log actions",
-    "  3. [ ] Tracing",
-    "  Collect spans",
-    "  4. [ ] Type something.",
-    "  Submit",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · Space to toggle · n to add notes · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  piMultiStartNoDesc: [
-    RULE,
-    "",
-    "  Features",
-    "",
-    " Enable features?",
-    "",
-    "❯ 1. [ ] Cache",
-    "  2. [ ] Audit",
-    "  3. [ ] Tracing",
-    "  4. [ ] Type something.",
-    "  Submit",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · Space to toggle · n to add notes · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  piMultiCursorDown: [
-    RULE,
-    "",
-    "  Features",
-    "",
-    " Enable features?",
-    "",
-    "  1. [ ] Cache",
-    "  Faster reads",
-    "❯ 2. [ ] Audit",
-    "  Log actions",
-    "  3. [ ] Tracing",
-    "  Collect spans",
-    "  4. [ ] Type something.",
-    "  Submit",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · Space to toggle · n to add notes · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  piMultiAfterToggle1: [
-    RULE,
-    "",
-    "  Features",
-    "",
-    " Enable features?",
-    "",
-    "❯ 1. [✔] Cache",
-    "  Faster reads",
-    "  2. [ ] Audit",
-    "  Log actions",
-    "  3. [ ] Tracing",
-    "  Collect spans",
-    "  4. [ ] Type something.",
-    "  Submit",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · Space to toggle · n to add notes · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  piMultiSubmitFocused: [
-    RULE,
-    "",
-    "  Features",
-    "",
-    " Enable features?",
-    "",
-    "  1. [✔] Cache",
-    "  Faster reads",
-    "  2. [ ] Audit",
-    "  Log actions",
-    "  3. [✔] Tracing",
-    "  Collect spans",
-    "  4. [ ] Type something.",
-    "❯ Submit",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · Space to toggle · n to add notes · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  piMultiSubmitFocusedNoDesc: [
-    RULE,
-    "",
-    "  Features",
-    "",
-    " Enable features?",
-    "",
-    "  1. [✔] Cache",
-    "  2. [ ] Audit",
-    "  3. [✔] Tracing",
-    "  4. [ ] Type something.",
-    "❯ Submit",
-    "",
-    RULE,
-    "",
-    " Enter to select · ↑/↓ to navigate · Space to toggle · n to add notes · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  piMixed3qStart: [
-    RULE,
-    " ←  □ Features   □ Color   □ Targets   ✓ Submit  →",
-    " Enable features?",
-    "❯ 1. [ ] Cache",
-    "  2. [ ] Audit",
-    "  3. [ ] Tracing",
-    "  4. [ ] Type something.",
-    "  Next",
-    RULE,
-    " Enter to select · ↑/↓ to navigate · Space to toggle · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  piMixed3qQ2: [
-    RULE,
-    " ←  ■ Features   □ Color   □ Targets   ✓ Submit  →",
-    " Pick a color?",
-    "❯ 1. Red",
-    "  2. Blue",
-    "  3. Type something.",
-    RULE,
-    " Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  piMixed3qQ3: [
-    RULE,
-    " ←  ■ Features   ■ Color   □ Targets   ✓ Submit  →",
-    " Target platforms?",
-    "❯ 1. [ ] Linux",
-    "  2. [ ] macOS",
-    "  3. [ ] Type something.",
-    "  Next",
-    RULE,
-    " Enter to select · ↑/↓ to navigate · Space to toggle · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse",
-  ].join("\n"),
-  piMixed3qReview: [
-    RULE,
-    " ←  ■ Features   ■ Color   ■ Targets   ✓ Submit  →",
-    " Review your answers",
-    "  ● Features",
-    "    → Cache, Tracing",
-    "  ● Color",
-    "    → Blue",
-    "  ● Targets",
-    "    → macOS",
-    RULE,
-    " Ready to submit your answers?",
-    "❯ 1. Submit answers",
-    "  2. Cancel",
-    " Enter to select · ↑/↓ to navigate · n to add a note · Esc to cancel",
-  ].join("\n"),
-};
+// The recorded screens of the screen check: docs/fixtures/question-screens/<name>.json holds one
+// screen of a question dialog at one step of its key plan, with its question, picks, key plan and
+// verdict (MANIFEST.json and `node scripts/question-screens.mjs --check` keep the set of files).
+// The table test below checks the verdict of each file, the form test the recorded order of each
+// complete form; the other tests take their screens here.
+const SCREENS_DIR = new URL("../../../docs/fixtures/question-screens/", import.meta.url);
+const SCREEN_FILES = new Map(readdirSync(SCREENS_DIR)
+  .filter((name) => name.endsWith(".json") && name !== "MANIFEST.json")
+  .sort()
+  .map((name) => [name.slice(0, -".json".length), JSON.parse(readFileSync(new URL(name, SCREENS_DIR), "utf8"))]));
+
+// The fixture file `name` (without ".json"); an error when there is none.
+function fixture(name) {
+  const file = SCREEN_FILES.get(name);
+  if (!file) throw new Error(`no question screen fixture ${name}`);
+  return file;
+}
+
+const screenOf = (name) => fixture(name).read.text;
+const screensOf = (names) => Object.fromEntries(Object.entries(names).map(([key, name]) => [key, screenOf(name)]));
+// The question of fixture `name` as the transcript parser gives it.
+const questionOf = (name) => ({ state: "pending", harness: fixture(name).harness, questions: fixture(name).question.questions });
+
+// The complete forms: a dialog recorded before each key of the key plan of its picks. The `form` of
+// each of its files ({name, index, count}) gives the place of that screen in the recorded order, so
+// the order comes from the recording and not from the code under test. `form` is null in the other
+// files (a refused screen, or a form not recorded at every step).
+const FORM_FILES = new Map();
+for (const [name, file] of SCREEN_FILES) {
+  if (file.form === null) continue;
+  if (!FORM_FILES.has(file.form.name)) FORM_FILES.set(file.form.name, []);
+  FORM_FILES.get(file.form.name).push([name, file]);
+}
+
+// The form `name` as recorded: its question, picks and key plan, and the names, steps and screens of
+// its files in recorded order. An error when a place is missing or doubled, or when its files differ
+// in their question, picks or key plan.
+function recordedForm(name) {
+  const entries = FORM_FILES.get(name);
+  assert.ok(entries, `no recorded form ${name}`);
+  const [, first] = entries[0];
+  const files = Array.from({ length: first.form.count }, (_, index) => {
+    const found = entries.filter(([, file]) => file.form.index === index);
+    assert.equal(found.length, 1, `${name}: one file at index ${index}`);
+    return found[0];
+  });
+  assert.equal(entries.length, files.length, `${name}: ${entries.length} files for ${first.form.count} places`);
+  for (const [fileName, file] of files) {
+    assert.ok(fileName.startsWith(`${name}-`), `${fileName}: a file of ${name}`);
+    assert.equal(file.form.count, first.form.count, `${fileName}: count`);
+    assert.deepEqual(file.expect, { ok: true }, `${fileName}: verdict`);
+    for (const key of ["harness", "question", "picks", "keys"]) assert.deepEqual(file[key], first[key], `${fileName}: ${key}`);
+  }
+  return {
+    name,
+    harness: first.harness,
+    question: { state: "pending", harness: first.harness, questions: first.question.questions },
+    picks: first.picks,
+    keys: first.keys,
+    files: files.map(([fileName]) => fileName),
+    steps: files.map(([, file]) => file.step),
+    screens: files.map(([, file]) => file.read.text),
+  };
+}
+
+// Short copies of real screens recorded in sandbox `qguard`: Claude Code 2.1.333, and Pi 1.7.0 with
+// rpiv 2.16.0 (`real-screens-probe.json` & round-5 3Q mixed).
+const REAL_SCREENS = screensOf({
+  claude2qStart: "claude-2.1.333-two-single-q1-ok",
+  claude2qStartNoDesc: "claude-2.1.333-two-single-plain-q1-ok",
+  claude2qCursorDown: "claude-2.1.333-two-single-q1-cursor-down",
+  claude2qAfterQ1: "claude-2.1.333-two-single-q2-ok",
+  claude2qAfterQ1NoDesc: "claude-2.1.333-two-single-plain-q2-ok",
+  claude2qBackOnQ1Answered: "claude-2.1.333-two-single-q1-answered",
+  claude2qReview: "claude-2.1.333-two-single-review-ok",
+  claudeMultiStart: "claude-2.1.333-one-multi-q1-ok",
+  claudeMultiStartNoDesc: "claude-2.1.333-one-multi-plain-q1-ok",
+  claudeMultiCursorDown: "claude-2.1.333-one-multi-q1-cursor-down",
+  claudeMultiAfterToggle1: "claude-2.1.333-one-multi-q1-box-checked",
+  claudeMultiReview: "claude-2.1.333-one-multi-review-ok",
+  claudeMixed3qStart: "claude-2.1.333-three-mixed-q1-ok",
+  claudeMixed3qQ2: "claude-2.1.333-three-mixed-q2-ok",
+  claudeMixed3qQ3: "claude-2.1.333-three-mixed-q3-ok",
+  claudeMixed3qReview: "claude-2.1.333-three-mixed-review-ok",
+  pi2qStart: "pi-1.7.0-two-single-q1-ok",
+  pi2qStartNoDesc: "pi-1.7.0-two-single-plain-q1-ok",
+  pi2qCursorDown: "pi-1.7.0-two-single-q1-cursor-down",
+  pi2qAfterQ1: "pi-1.7.0-two-single-q2-ok",
+  pi2qAfterQ1NoDesc: "pi-1.7.0-two-single-plain-q2-ok",
+  pi2qBackOnQ1Answered: "pi-1.7.0-two-single-q1-answered",
+  pi2qReview: "pi-1.7.0-two-single-review-ok",
+  piMultiStart: "pi-1.7.0-one-multi-q1-ok",
+  piMultiStartNoDesc: "pi-1.7.0-one-multi-plain-q1-ok",
+  piMultiCursorDown: "pi-1.7.0-one-multi-q1-cursor-down",
+  piMultiAfterToggle1: "pi-1.7.0-one-multi-q1-box-checked",
+  piMultiSubmitFocused: "pi-1.7.0-one-multi-submit-ok",
+  piMultiSubmitFocusedNoDesc: "pi-1.7.0-one-multi-plain-submit-ok",
+  piMixed3qStart: "pi-1.7.0-three-mixed-q1-ok",
+  piMixed3qQ2: "pi-1.7.0-three-mixed-q2-ok",
+  piMixed3qQ3: "pi-1.7.0-three-mixed-q3-ok",
+  piMixed3qReview: "pi-1.7.0-three-mixed-review-ok",
+});
 
 // Dialog part of real Claude Code 2.1.334 screens (`hc read --json --lines 0`) recorded in sandbox `qbar`
 // (tenant-pi ticket 485). Claude Code draws `│ ` before each line of a question text over 80 cells.
-const RULE_100 = "─".repeat(100);
-const RULE_200 = "─".repeat(200);
-const BAR_LONG_A = "[A] The nightly build of the demo project finished, but the new report page is not live yet. An install replaces the report folder in the config directory of the app and needs a closed main window (all panes of the window close for some seconds; a backup is made; the reverse step is the rollback command of the tool). Install the new page now?";
-const BAR_LONG_B = "[B] The release of the sample library waits for one more check. The check reads each test file of the library again and writes a short record of the result (it takes about two minutes; nothing is sent to another computer; the old record stays in place; a failed check stops the release). Run the check before the release?";
-const BAR_LONG_M = "Which parts of the demo project should the next nightly build include? Each part adds some minutes to the build, and a part that is not picked keeps its last good copy from the earlier build (the copies stay on this computer; nothing is deleted; a later build can pick the part again, and the list can change).";
-const BAR_MEDIUM = "The nightly build of the demo project finished and the new report page is ready; should the install run now while the main window is open?";
-const BAR_SCREENS = {
-  claudeBar2qStart200: [
-    RULE_200,
-    "←  ☐ Install  ☐ Check  ✔ Submit  →",
-    "",
-    "│ [A] The nightly build of the demo project finished, but the new report page is not live yet. An install replaces the report folder in the config directory of the app and needs a closed main window",
-    "│ (all panes of the window close for some seconds; a backup is made; the reverse step is the rollback command of the tool). Install the new page now?",
-    "",
-    "❯ 1. Install now",
-    "     The window closes and opens again.",
-    "  2. Not now",
-    "     The report page stays as it is.",
-    "  3. I close it myself",
-    "     You close the window, then the install runs.",
-    "  4. Type something.",
-    RULE_200,
-    "  5. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeBar2qQ2At200: [
-    RULE_200,
-    "←  ☒ Install  ☐ Check  ✔ Submit  →",
-    "",
-    "│ [B] The release of the sample library waits for one more check. The check reads each test file of the library again and writes a short record of the result (it takes about two minutes; nothing is",
-    "│ sent to another computer; the old record stays in place; a failed check stops the release). Run the check before the release?",
-    "",
-    "❯ 1. Run the check",
-    "     About two minutes.",
-    "  2. Skip it",
-    "     The release goes on without it.",
-    "  3. Type something.",
-    RULE_200,
-    "  4. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeBar2qReview200: [
-    RULE_200,
-    "←  ☒ Install  ☒ Check  ✔ Submit  →",
-    "",
-    "Review your answers",
-    "",
-    " │ ● [A] The nightly build of the demo project finished, but the new report page is not live yet. An install replaces the report folder in the config directory of the app and needs a closed main",
-    " │   window (all panes of the window close for some seconds; a backup is made; the reverse step is the rollback command of the tool). Install the new page now?",
-    "   → Not now",
-    " │ ● [B] The release of the sample library waits for one more check. The check reads each test file of the library again and writes a short record of the result (it takes about two minutes; nothing is",
-    " │   sent to another computer; the old record stays in place; a failed check stops the release). Run the check before the release?",
-    "   → Run the check",
-    "",
-    "❯ 1. Submit answers",
-    "  2. Cancel",
-  ].join("\n"),
-  claudeBar2qStart100: [
-    RULE_100,
-    "←  ☐ Install  ☐ Check  ✔ Submit  →",
-    "",
-    "│ [A] The nightly build of the demo project finished, but the new report page is not live yet. An",
-    "│ install replaces the report folder in the config directory of the app and needs a closed main",
-    "│ window (all panes of the window close for some seconds; a backup is made; the reverse step is the",
-    "│ rollback command of the tool). Install the new page now?",
-    "",
-    "❯ 1. Install now",
-    "     The window closes and opens again.",
-    "  2. Not now",
-    "     The report page stays as it is.",
-    "  3. I close it myself",
-    "     You close the window, then the install runs.",
-    "  4. Type something.",
-    RULE_100,
-    "  5. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeBar2qQ2At100: [
-    RULE_100,
-    "←  ☒ Install  ☐ Check  ✔ Submit  →",
-    "",
-    "│ [B] The release of the sample library waits for one more check. The check reads each test file of",
-    "│ the library again and writes a short record of the result (it takes about two minutes; nothing is",
-    "│ sent to another computer; the old record stays in place; a failed check stops the release). Run",
-    "│ the check before the release?",
-    "",
-    "❯ 1. Run the check",
-    "     About two minutes.",
-    "  2. Skip it",
-    "     The release goes on without it.",
-    "  3. Type something.",
-    RULE_100,
-    "  4. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeBar2qReview100: [
-    RULE_100,
-    "←  ☒ Install  ☒ Check  ✔ Submit  →",
-    "",
-    "Review your answers",
-    "",
-    " │ ● [A] The nightly build of the demo project finished, but the new report page is not live yet. An",
-    " │   install replaces the report folder in the config directory of the app and needs a closed main",
-    " │   window (all panes of the window close for some seconds; a backup is made; the reverse step is",
-    " │   the rollback command of the tool). Install the new page now?",
-    "   → Not now",
-    " │ ● [B] The release of the sample library waits for one more check. The check reads each test file",
-    " │   of the library again and writes a short record of the result (it takes about two minutes;",
-    " │   nothing is sent to another computer; the old record stays in place; a failed check stops the",
-    " │   release). Run the check before the release?",
-    "   → Run the check",
-    "",
-    "❯ 1. Submit answers",
-    "  2. Cancel",
-  ].join("\n"),
-  claudeBarMultiStart100: [
-    RULE_100,
-    "←  ☐ Parts  ✔ Submit  →",
-    "",
-    "│ Which parts of the demo project should the next nightly build include? Each part adds some minutes",
-    "│ to the build, and a part that is not picked keeps its last good copy from the earlier build (the",
-    "│ copies stay on this computer; nothing is deleted; a later build can pick the part again, and the",
-    "│ list can change).",
-    "",
-    "❯ 1. [ ] Reports",
-    "         The report pages.",
-    "  2. [ ] Docs",
-    "         The manual and the guide.",
-    "  3. [ ] Samples",
-    "         The sample programs.",
-    "  4. [ ] Type something",
-    "     Submit",
-    RULE_100,
-    "  5. Chat about this",
-    "",
-    "Enter to select · ↑/↓ to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeBarMultiReview100: [
-    RULE_100,
-    "←  ☒ Parts  ✔ Submit  →",
-    "",
-    "Review your answers",
-    "",
-    " │ ● Which parts of the demo project should the next nightly build include? Each part adds some",
-    " │   minutes to the build, and a part that is not picked keeps its last good copy from the earlier",
-    " │   build (the copies stay on this computer; nothing is deleted; a later build can pick the part",
-    " │   again, and the list can change).",
-    "   → Reports, Samples",
-    "",
-    "❯ 1. Submit answers",
-    "  2. Cancel",
-  ].join("\n"),
-  claudeBarMediumStart200: [
-    RULE_200,
-    "←  ☐ Medium  ☐ Size  ✔ Submit  →",
-    "",
-    "│ The nightly build of the demo project finished and the new report page is ready; should the install run now while the main window is open?",
-    "",
-    "❯ 1. Install now",
-    "     The window closes and opens again.",
-    "  2. Not now",
-    "     Nothing changes.",
-    "  3. Type something.",
-    RULE_200,
-    "  4. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeBarMediumQ2At200: [
-    RULE_200,
-    "←  ☒ Medium  ☐ Size  ✔ Submit  →",
-    "",
-    "Pick a size?",
-    "",
-    "❯ 1. Small",
-    "     Compact",
-    "  2. Large",
-    "     Spacious",
-    "  3. Type something.",
-    RULE_200,
-    "  4. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n"),
-  claudeBarMediumReview200: [
-    RULE_200,
-    "←  ☒ Medium  ☒ Size  ✔ Submit  →",
-    "",
-    "Review your answers",
-    "",
-    " │ ● The nightly build of the demo project finished and the new report page is ready; should the install run now while the main window is open?",
-    "   → Install now",
-    " ● Pick a size?",
-    "   → Large",
-    "",
-    "❯ 1. Submit answers",
-    "  2. Cancel",
-  ].join("\n"),
-};
+const BAR_SCREENS = screensOf({
+  claudeBar2qStart200: "claude-2.1.334-two-long-c200-q1-ok",
+  claudeBar2qQ2At200: "claude-2.1.334-two-long-c200-q2-ok",
+  claudeBar2qReview200: "claude-2.1.334-two-long-c200-review-ok",
+  claudeBar2qStart100: "claude-2.1.334-two-long-c100-q1-ok",
+  claudeBar2qQ2At100: "claude-2.1.334-two-long-c100-q2-ok",
+  claudeBar2qReview100: "claude-2.1.334-two-long-c100-review-ok",
+  claudeBarMultiStart100: "claude-2.1.334-one-multi-long-c100-q1-ok",
+  claudeBarMultiReview100: "claude-2.1.334-one-multi-long-c100-review-ok",
+  claudeBarMediumStart200: "claude-2.1.334-medium-short-c200-q1-ok",
+  claudeBarMediumQ2At200: "claude-2.1.334-medium-short-c200-q2-ok",
+  claudeBarMediumReview200: "claude-2.1.334-medium-short-c200-review-ok",
+});
+
+test("each recorded question screen gives its recorded verdict at its step, and the picks of its file give the recorded key plan", () => {
+  assert.ok(SCREEN_FILES.size > 0);
+  for (const [name, file] of SCREEN_FILES) {
+    assert.equal(file.v, 1, name);
+    const question = { state: "pending", harness: file.harness, questions: file.question.questions };
+    if (file.picks === null) {
+      assert.equal(file.keys, null, name);
+    } else {
+      assert.deepEqual(questionKeysForSubmission({ harness: file.harness, question, picks: file.picks }), file.keys, `${name}: key plan`);
+      const steps = questionScreensBeforeKeys({ harness: file.harness, question, picks: file.picks });
+      assert.ok(steps.some((step) => isDeepStrictEqual(step, file.step)), `${name}: a step of the key plan`);
+    }
+    const res = verifyQuestionScreenRead({ harness: file.harness, question, screenRead: file.read, step: file.step });
+    assert.deepEqual(res.ok ? { ok: true } : { ok: false, code: res.reason }, file.expect, name);
+  }
+});
+
+// The bridge reads the screen before key i and checks it at step i: a step in another place would
+// check each screen at the wrong key, even with the right keys.
+test("each complete recorded form gives the steps of its key plan in recorded order, and each screen passes at its own index", () => {
+  assert.ok(FORM_FILES.size > 0);
+  for (const name of FORM_FILES.keys()) {
+    const form = recordedForm(name);
+    const plan = { harness: form.harness, question: form.question, picks: form.picks };
+    assert.deepEqual(questionKeysForSubmission(plan), form.keys, `${name}: key plan`);
+    const steps = questionScreensBeforeKeys(plan);
+    assert.deepEqual(steps, form.steps, `${name}: the steps in recorded order`);
+    form.screens.forEach((screen, i) => {
+      const res = verifyQuestionScreenRead({ ...plan, screenRead: hcReadJson(screen), step: steps[i] });
+      assert.equal(res.ok, true, `${form.files[i]} at index ${i}: ${res.reason}`);
+    });
+  }
+});
 
 function claudePendingLines({ questions, extraAfter = [] } = {}) {
   const qs = questions ?? [{
@@ -819,7 +244,7 @@ function piPendingLines({ questions, extraAfter = [] } = {}) {
 }
 
 function targetOf(agent, over = {}) {
-  const app = agent === "claude" ? "claude-code" : agent === "pi" ? "pi" : "unknown";
+  const app = agent === "claude" ? "claude-code" : agent === "pi" ? "pi" : "antigravity";
   return {
     kind: "ready",
     address: "t8",
@@ -913,6 +338,17 @@ test("question key guard sends option keys only when all conditions hold, refuse
     ],
   }));
 
+  const agySnap = parseTranscript([
+    JSON.stringify({ type: "USER_INPUT", step_index: 0, created_at: "2026-11-30T10:00:00Z", content: "<USER_REQUEST>Ask</USER_REQUEST>" }),
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      step_index: 1,
+      created_at: "2026-11-30T10:00:01Z",
+      content: "",
+      tool_calls: [{ name: "ask_question", args: { questions: [{ question: "Pick?", options: ["Yes", "No"], is_multi_select: false }] } }],
+    }),
+  ]);
+
   const refusals = [
     ["not blocked (idle)", { target: targetOf("claude", { status: "idle", reportedState: "idle" }) }],
     ["report kind permission", { target: targetOf("claude", { report: { state: "blocked", kind: "permission", app: "claude-code" } }) }],
@@ -928,6 +364,7 @@ test("question key guard sends option keys only when all conditions hold, refuse
     ["interrupted session", { turns: interruptedSnap.turns }],
     ["multi-question form", { turns: multiQuestionSnap.turns, cardItemKey: multiQuestionSnap.turns[0].items[0].itemKey, cardCallId: "tu_q1" }],
     ["multi-select form", { target: targetOf("pi"), turns: multiSelectSnap.turns, cardItemKey: multiSelectSnap.turns[0].items[0].itemKey, cardCallId: "tc_q1" }],
+    ["unproven harness (agy)", { target: targetOf("agy"), turns: agySnap.turns, cardItemKey: agySnap.turns[0].items[0].itemKey, cardCallId: agySnap.turns[0].items[0].id }],
     ["out-of-range option index", { optionIndex: 5 }],
     ["second click while in flight", { inFlight: true }],
   ];
@@ -1382,7 +819,7 @@ test("proven key sequences for multi-question and multi-select forms on Claude C
     );
   }
 
-  // Unproven forms (>9 options, 0 options, empty multi-select pick) send nothing and stay read-only.
+  // Unproven forms (>9 options, 0 options, empty multi-select pick, agy multi-question) send nothing and stay read-only.
   const tenOptionsSnap = parseTranscript(claudePendingLines({
     questions: [{
       question: "Pick one?",
@@ -1500,15 +937,16 @@ test("screen guard fails closed and sends no hc keys on unknown, unreadable, cut
     { question: "Pick a cup?", header: "Cup", multiSelect: false, options: [{ label: "Small", description: "8 oz" }, { label: "Large", description: "16 oz" }] },
   ];
 
-  const badReads = [
-    ["empty screen", hcReadJson("")],
+  // The made-up screens are the files <agent>-none-two-single-q1-<case>.
+  const badReads = (agent) => [
+    ["empty screen", hcReadJson(screenOf(`${agent}-none-two-single-q1-empty`))],
     ["hc read exit 1", { code: 1, stdout: "", stderr: "no screen" }],
     ["invalid json", { code: 0, stdout: "not json", stderr: "" }],
     ["incomplete read", hcReadJson(REAL_SCREENS.claude2qStart, { complete: false })],
     ["non-screen fallback", hcReadJson(REAL_SCREENS.claude2qStart, { how: "log" })],
-    ["alternate screen / another program", hcReadJson("ALT SCREEN ACTIVE")],
-    ["shell prompt", hcReadJson("user@host:~/proj$ git status\nnothing to commit")],
-    ["cut claude screen (missing top border & tab bar)", hcReadJson("Pick a color?\n\n❯ 1. Red\n  2. Blue\n  3. Type something.\n" + RULE + "\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel")],
+    ["alternate screen / another program", hcReadJson(screenOf(`${agent}-none-two-single-q1-alt-screen`))],
+    ["shell prompt", hcReadJson(screenOf(`${agent}-none-two-single-q1-shell`))],
+    ["cut claude screen (missing top border & tab bar)", hcReadJson(screenOf(`${agent}-none-two-single-q1-cut`))],
     ["clipped tab bar (narrow terminal)", hcReadJson(REAL_SCREENS.claude2qStart.replace("✔ Submit  →", "✔ Sub…"))],
     ["clipped option label (narrow terminal)", hcReadJson(REAL_SCREENS.pi2qStart.replace("2. Blue", "2. Blu…"))],
     ["pi notes editor open", hcReadJson(REAL_SCREENS.pi2qStart.replace("  3. Type something.", "  3. Type something.\n  Notes:\n  draft"))],
@@ -1523,7 +961,7 @@ test("screen guard fails closed and sends no hc keys on unknown, unreadable, cut
     const snap = parseTranscript(lines);
     const card = snap.turns[0].items[0];
     const target = targetOf(agent);
-    for (const [label, readRes] of badReads) {
+    for (const [label, readRes] of badReads(agent)) {
       if (label === "wrong harness screen on claude" && agent !== "claude") continue;
       if (label === "wrong harness screen on pi" && agent !== "pi") continue;
       const keyCalls = [];
@@ -1694,57 +1132,12 @@ test("recorded start screens let proven Claude Code and Pi key sequences run and
   assert.equal(singleCalls.some((a) => a[0] === "read"), false);
 });
 
-const BAR_INSTALL_QUESTION = {
-  question: BAR_LONG_A,
-  header: "Install",
-  multiSelect: false,
-  options: [
-    { label: "Install now", description: "The window closes and opens again." },
-    { label: "Not now", description: "The report page stays as it is." },
-    { label: "I close it myself", description: "You close the window, then the install runs." },
-  ],
-};
-const BAR_TWO_LONG_QS = [
-  BAR_INSTALL_QUESTION,
-  {
-    question: BAR_LONG_B,
-    header: "Check",
-    multiSelect: false,
-    options: [
-      { label: "Run the check", description: "About two minutes." },
-      { label: "Skip it", description: "The release goes on without it." },
-    ],
-  },
-];
+// The questions of the bar screens (their files hold them).
+const BAR_TWO_LONG_QS = questionOf("claude-2.1.334-two-long-c200-q1-ok").questions;
 
 test("Claude Code bar before a question text over 80 cells passes at the start, at question switches and on Review, and the card sends its key plan", async () => {
-  const longMultiQs = [{
-    question: BAR_LONG_M,
-    header: "Parts",
-    multiSelect: true,
-    options: [
-      { label: "Reports", description: "The report pages." },
-      { label: "Docs", description: "The manual and the guide." },
-      { label: "Samples", description: "The sample programs." },
-    ],
-  }];
-  const mediumThenShortQs = [
-    {
-      question: BAR_MEDIUM,
-      header: "Medium",
-      multiSelect: false,
-      options: [
-        { label: "Install now", description: "The window closes and opens again." },
-        { label: "Not now", description: "Nothing changes." },
-      ],
-    },
-    {
-      question: "Pick a size?",
-      header: "Size",
-      multiSelect: false,
-      options: [{ label: "Small", description: "Compact" }, { label: "Large", description: "Spacious" }],
-    },
-  ];
+  const longMultiQs = questionOf("claude-2.1.334-one-multi-long-c100-q1-ok").questions;
+  const mediumThenShortQs = questionOf("claude-2.1.334-medium-short-c200-q1-ok").questions;
   const cases = [
     ["2 long questions, 200 columns", BAR_TWO_LONG_QS, [1, 0], ["2", "1", "enter"], [BAR_SCREENS.claudeBar2qStart200, BAR_SCREENS.claudeBar2qQ2At200, BAR_SCREENS.claudeBar2qReview200]],
     ["2 long questions, 100 columns (4 lines each)", BAR_TWO_LONG_QS, [1, 0], ["2", "1", "enter"], [BAR_SCREENS.claudeBar2qStart100, BAR_SCREENS.claudeBar2qQ2At100, BAR_SCREENS.claudeBar2qReview100]],
@@ -1844,105 +1237,31 @@ test("Claude Code bar before an option row, on only some lines of a question tex
 // Dialog part of a real Claude Code 2.1.334 screen of the owner's pane while the chat view was shown:
 // the terminal was 70 columns wide, and the question text takes 5 lines (tenant-pi ticket 485).
 test("Claude Code question text of 5 lines in a 70-column terminal passes at the start, and 13 lines are refused", () => {
-  const RULE_70 = "─".repeat(70);
-  const questions = [
-    {
-      question: "[A] The capture of the last dialog did not run, so this dialog repeats it: a background command now reads the screen of this pane while the dialog is open. Its question text is wider than 80 cells, as in the dialogs that the card refused. Press Send answer in the card first, then tell me here what the card did?",
-      header: "Card test 3",
-      multiSelect: false,
-      options: [
-        { label: "The card showed the error", description: "The red line \"Could not confirm this dialog is at its start on screen\" came again, and you answered in the terminal." },
-        { label: "The card sent the answers", description: "No error line came, and the dialog closed after Send answer." },
-      ],
-    },
-    {
-      question: "Pick a size?",
-      header: "Capture",
-      multiSelect: false,
-      options: [{ label: "Yes", description: "Yes." }, { label: "No", description: "No." }],
-    },
-  ];
-  const screen = (questionLines) => [
-    RULE_70,
-    "←  ☐ Card test 3  ☐ Capture  ✔ Submit  →",
-    "",
-    ...questionLines,
-    "",
-    "❯ 1. The card showed the error",
-    "     The red line \"Could not confirm this dialog is at its start on",
-    "     screen\" came again, and you answered in the terminal.",
-    "  2. The card sent the answers",
-    "     No error line came, and the dialog closed after Send answer.",
-    "  3. Type something.",
-    RULE_70,
-    "  4. Chat about this",
-    "",
-    "Enter to select · Tab/Arrow keys to navigate · Esc to cancel",
-  ].join("\n");
-  const captured = [
-    "│ [A] The capture of the last dialog did not run, so this dialog",
-    "│ repeats it: a background command now reads the screen of this pane",
-    "│ while the dialog is open. Its question text is wider than 80 cells,",
-    "│ as in the dialogs that the card refused. Press Send answer in the",
-    "│ card first, then tell me here what the card did?",
-  ];
-  const step = { kind: "question", questionIndex: 0 };
+  const { question: { questions }, step, read: { text: captured } } = fixture("claude-2.1.334-two-long-c70-q1-ok");
   assert.deepEqual(
-    verifyQuestionScreenStep({ harness: "claude", question: { questions }, screenText: screen(captured), step }),
+    verifyQuestionScreenStep({ harness: "claude", question: { questions }, screenText: captured, step }),
     { ok: true },
   );
+  // The same screen with the question text on 13 barred lines in place of its 5.
   const words = questions[0].question.split(" ");
   const thirteen = Array.from({ length: 13 }, (_, i) => `│ ${words.slice(i * 5, i === 12 ? undefined : i * 5 + 5).join(" ")}`);
   assert.equal(thirteen.map((l) => l.slice(2)).join(" "), questions[0].question);
+  const lines = captured.split("\n");
+  const first = lines.findIndex((l) => l.startsWith("│ "));
+  assert.deepEqual(lines.slice(first, first + 6).map((l) => l.startsWith("│ ")), [true, true, true, true, true, false]);
+  const longer = [...lines.slice(0, first), ...thirteen, ...lines.slice(first + 5)].join("\n");
   assert.equal(
-    verifyQuestionScreenStep({ harness: "claude", question: { questions }, screenText: screen(thirteen), step }).reason,
+    verifyQuestionScreenStep({ harness: "claude", question: { questions }, screenText: longer, step }).reason,
     "screen_unrecognized",
   );
 });
 
 // The dialog part of a real Claude Code 2.1.339 screen (`hc read --json --lines 0`, a 70-column
-// terminal as behind the chat view) of the question that the card refused on 2026-12-07. Two host
-// names are replaced by words of the same length, so each line wraps as captured.
-const ASK_QUESTION = {
-  state: "pending",
-  harness: "claude",
-  questions: [
-    {
-      question: "Your screenshot shows the owner-task card panel for this coordinator (tenant-herdr/coordinator, Laptop producer on port 18767). What should I turn off?",
-      header: "Turn off",
-      multiSelect: false,
-      options: [
-        { label: "Laptop cards (Recommended)", description: "Set \"enabled\": false in ~/.config/owner-popup/settings.json. Laptop Claude sessions make no new cards from the next turn end. remote01 cards (18766) still show. One key; I keep a .bak copy; you can turn it on again." },
-        { label: "Only this card", description: "Keep the cards on. I drop the live-rail check (action A) from my reports and close this surface, so the card goes away. Other cards still come." },
-        { label: "The whole rail panel", description: "Remove the rail from the tenant-hairline layout, so no card shows from Laptop or remote01. This changes a layout file and needs a window close and reopen." },
-      ],
-    },
-  ],
-};
-const ASK_SCREEN = [
-  "──────────────────────────────────────────────────────────────────────",
-  "  Ask · Turn off",
-  "",
-  "  │ Your screenshot shows the owner-task card panel for this",
-  "  │ coordinator (tenant-herdr/coordinator, Laptop producer on port",
-  "  │ 18767). What should I turn off?",
-  "  ❯ 1. Laptop cards (Recommended)",
-  "       Set \"enabled\": false in ~/.config/owner-popup/settings.json.",
-  "       Laptop Claude sessions make no new cards from the next turn",
-  "       end. remote01 cards (18766) still show. One key; I keep a",
-  "       .bak copy; you can turn it on again.",
-  "    2. Only this card",
-  "       Keep the cards on. I drop the live-rail check (action A) from",
-  "       my reports and close this surface, so the card goes away.",
-  "       Other cards still come.",
-  "    3. The whole rail panel",
-  "       Remove the rail from the tenant-hairline layout, so no card",
-  "       shows from Laptop or remote01. This changes a layout file and",
-  "       needs a window close and reopen.",
-  "    4. Type something else",
-  "",
-  "  ↑/↓ to navigate · Enter to select · Esc to cancel",
-].join("\n");
+// terminal as behind the chat view) of the question that the card refused on 2026-12-07. Host names
+// and project names are replaced by words of the same length, so each line wraps as captured.
+const ASK_FILE = "claude-2.1.339-one-single-c70-q1-ok";
+const ASK_QUESTION = questionOf(ASK_FILE);
+const ASK_SCREEN = screenOf(ASK_FILE);
 
 test("Claude Code 2.1.339 start screen of one single-select question passes the check before the first key", () => {
   const form = { harness: "claude", question: ASK_QUESTION, picks: [0] };
@@ -1954,9 +1273,8 @@ test("Claude Code 2.1.339 single-select question with its custom-answer field op
   const form = { harness: "claude", question: ASK_QUESTION, picks: [0] };
   const [step] = questionScreensBeforeKeys(form);
   // As captured: the cursor on the field with a draft (another footer), then the draft left behind.
-  const open = ASK_SCREEN
-    .replace("  ❯ 1. Laptop cards (Recommended)", "    1. Laptop cards (Recommended)")
-    .replace("    4. Type something else", "  ❯ 4. abc")
+  const open = moveCursor(ASK_SCREEN, 1, 4)
+    .replace("  ❯ 4. Type something else", "  ❯ 4. abc")
     .replace("  ↑/↓ to navigate · Enter to select · Esc to cancel", "  Enter to submit · ctrl+g to edit in nano · Esc to cancel");
   const draft = ASK_SCREEN.replace("    4. Type something else", "    4. abc");
   for (const screen of [open, draft]) {
@@ -1968,67 +1286,13 @@ test("Claude Code 2.1.339 single-select question with its custom-answer field op
 // The dialog parts of real Claude Code 2.1.339 screens (`hc read --json --lines 0`, 70 columns) of a
 // call of 3 questions with a multi-select question in the middle, at the steps of the bridge's key
 // plan for the picks Blue, Small + Large, Round; and of one multi-select question after Tab.
-const ASK3_QUESTION = { state: "pending", harness: "claude", questions: [{"question": "Pick a color for the test card?", "header": "Color", "multiSelect": false, "options": [{"label": "Red", "description": "A warm color."}, {"label": "Blue", "description": "A cool color."}]}, {"question": "Pick the sizes that fit?", "header": "Sizes", "multiSelect": true, "options": [{"label": "Small", "description": "The small size."}, {"label": "Medium", "description": "The medium size."}, {"label": "Large", "description": "The large size."}]}, {"question": "Pick a shape for the card?", "header": "Shape", "multiSelect": false, "options": [{"label": "Round", "description": "Soft corners."}, {"label": "Square", "description": "Sharp corners."}]}] };
-const ASK3_PICKS = [1, [0, 2], 0];
-const ASK3_START = [
-  "──────────────────────────────────────────────────────────────────────",
-  "  Ask  Color   Sizes   Shape   Submit",
-  "",
-  "  Pick a color for the test card?",
-  "  ❯ 1. Red",
-  "       A warm color.",
-  "    2. Blue",
-  "       A cool color.",
-  "    3. Type something else",
-  "",
-  "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
-].join("\n");
-const ASK3_TOGGLED = [
-  "──────────────────────────────────────────────────────────────────────",
-  "  Ask  Color ✔   Sizes ✔   Shape   Submit",
-  "",
-  "  Pick the sizes that fit?",
-  "  ❯ 1. [✔] Small",
-  "           The small size.",
-  "    2. [ ] Medium",
-  "           The medium size.",
-  "    3. [ ] Large",
-  "           The large size.",
-  "    4. [ ] Type something else",
-  "       Next",
-  "",
-  "  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel",
-].join("\n");
-const ASK3_REVIEW = [
-  "──────────────────────────────────────────────────────────────────────",
-  "  Ask  Color ✔   Sizes ✔   Shape ✔   Submit",
-  "",
-  "  Color:  Blue",
-  "  Sizes:  Small, Large",
-  "  Shape:  Round",
-  "",
-  "  ❯ 1. Submit answers",
-  "    2. Cancel",
-  "",
-  "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
-].join("\n");
-const ASK_MULTI_QUESTION = { state: "pending", harness: "claude", questions: [{"question": "Pick the toppings that you want on the test card?", "header": "Toppings", "multiSelect": true, "options": [{"label": "Cheese", "description": "Soft white cheese."}, {"label": "Olives", "description": "Black olives."}, {"label": "Basil", "description": "Fresh basil leaves."}]}] };
-const ASK_MULTI_SUBMIT = [
-  "──────────────────────────────────────────────────────────────────────",
-  "  Ask · Toppings",
-  "",
-  "  Pick the toppings that you want on the test card?",
-  "    1. [✔] Cheese",
-  "           Soft white cheese.",
-  "    2. [ ] Olives",
-  "           Black olives.",
-  "    3. [✔] Basil",
-  "           Fresh basil leaves.",
-  "    4. [ ] Type something else",
-  "  ❯    Submit",
-  "",
-  "  ↑/↓ to navigate · Enter to confirm · Esc to cancel",
-].join("\n");
+const ASK3_QUESTION = questionOf("claude-2.1.339-three-mixed-c70-q1-ok");
+const ASK3_PICKS = fixture("claude-2.1.339-three-mixed-c70-q1-ok").picks;
+const ASK3_START = screenOf("claude-2.1.339-three-mixed-c70-q1-ok");
+const ASK3_TOGGLED = screenOf("claude-2.1.339-three-mixed-c70-q2-box1-ok");
+const ASK3_REVIEW = screenOf("claude-2.1.339-three-mixed-c70-review-ok");
+const ASK_MULTI_QUESTION = questionOf("claude-2.1.339-one-multi-c70-review-ok");
+const ASK_MULTI_SUBMIT = screenOf("claude-2.1.339-one-multi-c70-review-ok");
 
 // The first step of the key plan for ASK3_PICKS that `match` accepts.
 function ask3Step(match) {
@@ -2082,4 +1346,217 @@ test("Claude Code 2.1.339 multi-select screen with a wrong box set is refused", 
   assert.equal(ask3Check(medium, small), false);
   // A box number past the options is refused, though no such box can show.
   assert.equal(ask3Check(ASK3_TOGGLED, { ...small, checked: [0, 99] }), false);
+});
+
+// The dialog parts of real Claude Code 2.1.346 screens (`hc read --json --lines 0`, a 70-column
+// terminal, 2026-12-12) at each step of the bridge's key plan: one single-select question (its
+// text wider than 80 cells, so with the `│ ` bar), one multi-select question for the picks Cheese +
+// Basil, and two questions for the picks Blue, Small + Large. 2.1.346 draws the Ask form of 2.1.339
+// and writes the key names of each footer in lower case. The screens of each form are in recorded
+// order (the form test checks each at its own index).
+const ASK346_FORMS = [
+  recordedForm("claude-2.1.346-one-single-c70"),
+  recordedForm("claude-2.1.346-one-multi-c70"),
+  recordedForm("claude-2.1.346-two-mixed-c70"),
+];
+const [ASK346_SINGLE] = ASK346_FORMS[0].screens;
+const [ASK346_MULTI_START, , , ASK346_MULTI_SUBMIT] = ASK346_FORMS[1].screens;
+const [ASK346_TWO_START, ASK346_TWO_SECOND, ASK346_TWO_TOGGLED_1, ASK346_TWO_TOGGLED_13, ASK346_TWO_REVIEW] = ASK346_FORMS[2].screens;
+// The cursor on the custom-answer row: its field is open, and the footer names its keys.
+const ASK346_SINGLE_OTHER = screenOf("claude-2.1.346-one-single-c70-q1-other-open");
+
+// The checks of `form` at each step of its key plan, with each screen changed by `edit`. The steps
+// must be the recorded steps in recorded order, so that a refusal comes from the edit and not from a
+// screen checked at another step.
+function ask346Checks(form, edit = (screen) => screen) {
+  const steps = questionScreensBeforeKeys({ harness: "claude", question: form.question, picks: form.picks });
+  assert.deepEqual(steps, form.steps, `${form.name}: the steps in recorded order`);
+  return steps.map((step, i) => verifyQuestionScreenRead({
+    harness: "claude", question: form.question, screenRead: hcReadJson(edit(form.screens[i])), step,
+  }));
+}
+
+const lastLine = (screen) => screen.split("\n").at(-1);
+const withFooter = (screen, footer) => [...screen.split("\n").slice(0, -1), footer].join("\n");
+
+// `screen` of the Ask form with the cursor moved from option row `from` to option row `to`: only the
+// row prefixes `  ❯ <from>. ` and `    <to>. ` change, whatever the text of the options.
+function moveCursor(screen, from, to) {
+  const moved = screen
+    .replace(new RegExp(`^  ❯ ${from}\\. `, "m"), `    ${from}. `)
+    .replace(new RegExp(`^    ${to}\\. `, "m"), `  ❯ ${to}. `);
+  assert.match(moved, new RegExp(`^  ❯ ${to}\\. `, "m"));
+  assert.doesNotMatch(moved, new RegExp(`^  ❯ ${from}\\. `, "m"));
+  return moved;
+}
+
+test("Claude Code 2.1.346 screens differ from 2.1.339 only in the footer, and the footer of either client passes", () => {
+  // The 2.1.339 spelling of each footer: the same words with the key names capitalized.
+  const as339 = (screen) => withFooter(screen, lastLine(screen)
+    .replace("enter to", "Enter to").replace("space to", "Space to").replace("esc to", "Esc to"));
+  for (const form of ASK346_FORMS) {
+    for (const screen of form.screens) assert.notEqual(as339(screen), screen);
+    ask346Checks(form, as339).forEach((res, i) => assert.equal(res.ok, true, `${form.name}, screen ${i + 1}: ${res.reason}`));
+  }
+  // The same screens of 2.1.339 above (ASK_MULTI_SUBMIT, the start and Review of ASK3) end in that spelling.
+  assert.equal(lastLine(as339(ASK346_MULTI_SUBMIT)), lastLine(ASK_MULTI_SUBMIT));
+  assert.equal(as339(ASK346_MULTI_SUBMIT), ASK_MULTI_SUBMIT);
+  assert.equal(lastLine(as339(ASK346_TWO_START)), lastLine(ASK3_START));
+  assert.equal(lastLine(as339(ASK346_TWO_REVIEW)), lastLine(ASK3_REVIEW));
+  assert.equal(lastLine(as339(ASK346_TWO_TOGGLED_1)), lastLine(ASK3_TOGGLED));
+});
+
+test("Claude Code Ask footers that mix the two spellings, change a word, or belong to another step are refused", () => {
+  // Each key name of a footer in either case: only all lower case (2.1.346) or all capitalized
+  // (2.1.339) is a footer that a client writes.
+  const keyWords = ["enter", "space", "esc"];
+  const cap = (word) => word[0].toUpperCase() + word.slice(1);
+  for (const form of ASK346_FORMS) {
+    form.screens.forEach((screen, i) => {
+      const footer = lastLine(screen);
+      const words = keyWords.filter((w) => footer.includes(`${w} to`));
+      assert.equal(words.length, 2, footer);
+      for (let mask = 0; mask < 4; mask += 1) {
+        let mixed = footer;
+        words.forEach((w, wi) => { if (mask & (1 << wi)) mixed = mixed.replace(`${w} to`, `${cap(w)} to`); });
+        const res = ask346Checks(form, (s) => (s === screen ? withFooter(s, mixed) : s))[i];
+        assert.equal(res.ok, mask === 0 || mask === 3, `${form.name}, screen ${i + 1}: ${mixed}`);
+      }
+      // Other words, case or marks than a client writes.
+      for (const wrong of [
+        footer.replace("to navigate", "to Navigate"),
+        footer.replace(" · esc to cancel", " · ESC to cancel"),
+        footer.replace(" · esc to cancel", ""),
+        footer.replace("esc to cancel", "esc to cancel · ctrl+] to collapse"),
+        footer.replaceAll(" · ", " - "),
+        footer.toUpperCase(),
+      ]) {
+        assert.notEqual(wrong, footer);
+        const res = ask346Checks(form, (s) => (s === screen ? withFooter(s, wrong) : s))[i];
+        assert.equal(res.ok, false, `${form.name}, screen ${i + 1}: ${wrong}`);
+      }
+    });
+  }
+  // The footer of another step on a 2.1.346 screen, in either spelling.
+  const single = ASK346_FORMS[0];
+  const multi = ASK346_FORMS[1];
+  const two = ASK346_FORMS[2];
+  const swaps = [
+    [single, 0, lastLine(ASK346_MULTI_START)],
+    [single, 0, lastLine(ASK346_TWO_START)],
+    [single, 0, lastLine(ASK_MULTI_SUBMIT)],
+    [multi, 0, lastLine(ASK346_SINGLE)],
+    [multi, 1, lastLine(ASK346_MULTI_SUBMIT)],
+    [multi, 3, lastLine(ASK346_MULTI_START)],
+    [multi, 3, lastLine(ASK346_TWO_REVIEW)],
+    [two, 0, lastLine(ASK346_SINGLE)],
+    [two, 1, lastLine(ASK346_TWO_START)],
+    [two, 2, lastLine(ASK346_MULTI_START)],
+    [two, 4, lastLine(ASK346_TWO_SECOND)],
+    [two, 4, lastLine(ASK346_MULTI_SUBMIT)],
+    [two, 4, lastLine(ASK3_TOGGLED)],
+  ];
+  for (const [form, i, footer] of swaps) {
+    assert.notEqual(footer, lastLine(form.screens[i]));
+    const res = ask346Checks(form, (s) => (s === form.screens[i] ? withFooter(s, footer) : s))[i];
+    assert.equal(res.ok, false, `${form.name}, screen ${i + 1}: ${footer}`);
+  }
+});
+
+test("Claude Code 2.1.346 single-select question with its custom-answer field open, or a draft in it, is refused", () => {
+  const form = { harness: "claude", question: ASK346_FORMS[0].question, picks: ASK346_FORMS[0].picks };
+  const [step] = questionScreensBeforeKeys(form);
+  const draft = ASK346_SINGLE.replace("    4. Type something else", "    4. abc");
+  for (const screen of [ASK346_SINGLE_OTHER, draft]) {
+    assert.notEqual(screen, ASK346_SINGLE);
+    assert.equal(verifyQuestionScreenRead({ ...form, screenRead: hcReadJson(screen), step }).ok, false);
+  }
+  // The open field with the footer of the start screen is refused too: the cursor is not on option 1.
+  const moved = withFooter(ASK346_SINGLE_OTHER, lastLine(ASK346_SINGLE));
+  assert.equal(verifyQuestionScreenRead({ ...form, screenRead: hcReadJson(moved), step }).reason, "screen_cursor_moved");
+});
+
+test("Claude Code 2.1.346 screens with a wrong box set, a wrong Review answer, or a moved cursor are refused", () => {
+  const two = ASK346_FORMS[2];
+  const multi = ASK346_FORMS[1];
+  const cases = [
+    // Before the second digit: Small and Large checked, though only Small was pressed.
+    [two, 2, (s) => (s === ASK346_TWO_TOGGLED_1 ? ASK346_TWO_TOGGLED_13 : s)],
+    // Medium in place of Large.
+    [two, 3, (s) => s.replace("2. [ ] Medium", "2. [✔] Medium").replace("3. [✔] Large", "3. [ ] Large")],
+    [two, 4, (s) => s.replace("Color:  Blue", "Color:  Red")],
+    [two, 4, (s) => moveCursor(s, 1, 2)],
+    [multi, 3, (s) => s.replace("3. [✔] Basil", "3. [ ] Basil")],
+    [multi, 0, (s) => moveCursor(s, 1, 2)],
+  ];
+  for (const [form, i, edit] of cases) {
+    assert.notEqual(edit(form.screens[i]), form.screens[i]);
+    const res = ask346Checks(form, (s) => (s === form.screens[i] ? edit(s) : s))[i];
+    assert.equal(res.ok, false, `${form.name}, screen ${i + 1}`);
+  }
+});
+
+// Real Claude Code 2.1.346 screens of narrow terminals (the files claude-2.1.346-*-c64-* and -c46-*;
+// the form test checks each form in recorded order), the dialog part before each key of the key plan.
+// A terminal narrower than the whole footer gets a cut footer: no `↑/↓ to navigate`, then no
+// `←/→ to switch`. The check refused these good screens, so a card of several questions sent no key
+// from the chat (2026-12-13). This form: 3 single-select questions at 64 columns, in recorded order.
+const NARROW_THREE = recordedForm("claude-2.1.346-three-single-c64");
+
+// deliverQuestionAnswers for `questions` and `picks` on terminal t8, with the screen reads given by
+// `screenAt(readIndex)`; returns its result and the hc keys calls.
+async function deliverOnScreens(questions, picks, screenAt) {
+  const snap = parseTranscript(claudePendingLines({ questions }));
+  const card = snap.turns[0].items[0];
+  const target = targetOf("claude");
+  const keyCalls = [];
+  let readIdx = 0;
+  const out = await deliverQuestionAnswers({
+    boundAddress: "t8",
+    expectedInstanceKey: target.instanceKey,
+    expectedSession: EXPECT,
+    cardItemKey: card.itemKey,
+    cardCallId: card.id,
+    picks,
+    readFresh: async () => ({ target, verifiedSession: SESSION, turns: snap.turns }),
+    hcFn: async (args) => {
+      if (args[0] === "read") {
+        const text = screenAt(readIdx);
+        readIdx += 1;
+        return hcReadJson(text);
+      }
+      keyCalls.push(args);
+      return { code: 0, stdout: JSON.stringify({ status: "blocked", turn: 1 }), stderr: "" };
+    },
+  });
+  return { out, keyCalls };
+}
+
+const keyCall = (k) => ["keys", "--json", "--if-blocked", "question", "--if-app", "claude-code", "--if-record", `desktop-chat=${SID}`, "--", "t8", k];
+
+test("a card of 3 questions in a 64-column Claude Code 2.1.346 terminal is answered with its key plan", async () => {
+  const three = NARROW_THREE;
+  const { out, keyCalls } = await deliverOnScreens(three.question.questions, three.picks, (i) => three.screens[Math.min(i, three.screens.length - 1)]);
+  assert.equal(out.sent, true);
+  assert.deepEqual(keyCalls, three.keys.map(keyCall));
+});
+
+test("a narrow Claude Code 2.1.346 screen with the footer of another step, a mixed or cut-short footer, or a moved cursor gets no key", async () => {
+  const three = NARROW_THREE;
+  const first = three.screens[0];
+  const wrong = [
+    withFooter(first, "  ←/→ to switch · space to toggle · esc to cancel"),
+    withFooter(first, "  enter to confirm · esc to cancel"),
+    withFooter(first, "  ↑/↓ to navigate · enter to select · esc to cancel"),
+    withFooter(first, "  ←/→ to switch · Enter to select · Esc to cancel"),
+    withFooter(first, "  ←/→ to switch · enter to select"),
+    withFooter(first, "  esc to cancel"),
+    moveCursor(first, 1, 2),
+  ];
+  for (const screen of wrong) {
+    assert.notEqual(screen, first);
+    const { out, keyCalls } = await deliverOnScreens(three.question.questions, three.picks, () => screen);
+    assert.equal(out.sent, false, lastLine(screen));
+    assert.deepEqual(keyCalls, [], lastLine(screen));
+  }
 });

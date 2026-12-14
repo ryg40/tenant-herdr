@@ -13,7 +13,7 @@ import {
   buildContextBarModel,
   mergeOpsFooterSettings,
   claudeSessionIdFromPath,
-  parseSessionMeta,
+  parseAgySessionMeta,
   selectFooterQuotaRows,
 } from "../../_lib/ops-footer.js";
 import { READER, buildRows, readerFiles } from "../../_lib/quota-sources.js";
@@ -48,7 +48,7 @@ test("damaged ops-footer settings and damaged cache files do not break the chat 
   const mergedWrongTypes = mergeOpsFooterSettings(null, readFileSync(profilePath, "utf8"));
   assert.deepEqual(mergedWrongTypes, DEFAULT_OPS_FOOTER_SETTINGS);
 
-  // Write damaged quota cache files beside one intact cache file, plus a damaged session cache.
+  // Write damaged quota cache files beside one intact cache file, plus a damaged agy session cache.
   const now = Date.UTC(2026, 10, 28, 12, 0, 0);
   writeFileSync(path.join(cacheDir, "codex-usage.json"), "{truncated json");
   writeFileSync(path.join(cacheDir, "copilot-usage.json"), '{"snapshot": "broken"}');
@@ -57,13 +57,13 @@ test("damaged ops-footer settings and damaged cache files do not break the chat 
     at: now - 60_000,
     limits: [{ kind: "session", percent: 25, resets_at: new Date(now + 3_600_000).toISOString() }],
   }));
-  const sessionBadPath = path.join(cacheDir, "session-conv1.json");
-  writeFileSync(sessionBadPath, '{"context_window_size": NaN, "broken');
+  const agyBadPath = path.join(cacheDir, "agy-session-conv1.json");
+  writeFileSync(agyBadPath, '{"context_window_size": NaN, "broken');
 
-  assert.equal(parseSessionMeta(readFileSync(sessionBadPath, "utf8")), null);
+  assert.equal(parseAgySessionMeta(readFileSync(agyBadPath, "utf8")), null);
   // The real cache files keep the status line input: the window size is under input.context_window.
-  assert.equal(parseSessionMeta({ version: 1, input: { context_window: { context_window_size: 200000 } } }).contextWindow, 200000);
-  assert.equal(parseSessionMeta({ version: 1, input: { context_window: { context_window_size: "200000" } } }), null);
+  assert.equal(parseAgySessionMeta({ version: 1, input: { context_window: { context_window_size: 200000 } } }).contextWindow, 200000);
+  assert.equal(parseAgySessionMeta({ version: 1, input: { context_window: { context_window_size: "200000" } } }), null);
   // The session ID becomes a file name on the machine of the terminal: no dot and no path part passes.
   assert.equal(claudeSessionIdFromPath("/c/projects/-p/abc-123_XYZ.jsonl"), "abc-123_XYZ");
   for (const bad of ["/c/projects/-p/..jsonl", "/c/projects/-p/a..b.jsonl", "/c/projects/-p/a.b.jsonl", "a b.jsonl", "/c/x.json"]) {
@@ -142,6 +142,7 @@ test("chat footer reads Claude slot 3 with active 3 and survives damaged slot 3 
   assert.ok(damagedFiles && typeof damagedFiles === "object");
   const damagedRows = buildRows(damagedFiles, now);
   assert.deepEqual(damagedRows.map((r) => r.label), ["Claude1", "Claude2"]);
+  assert.deepEqual(selectFooterQuotaRows(damagedRows, DEFAULT_OPS_FOOTER_SETTINGS).rows, budgeted.rows.slice(0, 2));
 });
 
 test("contextStageForPercent switches stage word and mark states together at 60, 75, and 90 percent", () => {

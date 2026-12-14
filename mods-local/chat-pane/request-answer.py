@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Fixed answer helper for chat-pane permission requests and Pi questions (local or `python3 -I -c <source>`)."""
+"""Fixed answer helper for chat-pane permission requests and questions (local or `python3 -I -c <source>`)."""
 import datetime as dt, errno, json, os, re, secrets, stat, sys, time
 from pathlib import Path
 
 REQ_RE, SESS_RE = re.compile(r"\Areq_[0-9a-f]{32}\Z"), re.compile(r"\A[A-Za-z0-9-]{1,128}\Z")
 TERM_RE, ISO_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z"), re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z\Z")
+# The desktop card checks for this capability before showing text fields.
+CARD_FILE_INPUT_V1 = "--file"
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 # O_NONBLOCK: a FIFO in the spool does not block the open; the fstat of read_json refuses it.
 FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 NEW_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 NO_HARD_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
 STDIN_MAX, RECORD_MAX, RECEIPT_MAX, WAIT_S, POLL_S = 4096, 16384, 4096, 2.0, 0.025
-# A Pi question (the input has `answers`): the bounds of pi-requests.js. Each C0 character but tab and new line,
+# Questions use the bounds of pi-requests.js. Each C0 character but tab and new line,
 # DEL, C1 and a lone surrogate can drive the terminal.
 QUESTION_MAX, BAD_TEXT = 16384, re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 CODES, ENTRY_KEYS = ("not_found", "invalid_answer", "invalid_payload", "unsupported_host"), {"question_index", "selected", "custom_text"}
@@ -51,14 +53,54 @@ def answers_ok(answers, qs):
         seen.add(i)
     return len(seen) == len(qs)
 
-def parse_input():
-    raw = sys.stdin.buffer.read(QUESTION_MAX + 1) if len(sys.argv) == 1 else b""
+# The card replaces a private empty file with writeTextFile (which preserves the mode).
+# Open relative to the checked folder, never follow a link or block on a FIFO. Consume it
+# before waiting for a receipt. The bridge still uses stdin, including on a remote host.
+def card_input(path):
+    p = Path(path)
+    if not p.is_absolute() or p.name != "answer" or not p.parent.name.startswith("herdr-answer-"):
+        return b""
+    folder = os.open(p.parent, DIR_FLAGS)
     try:
-        d = json.loads(raw.decode("utf-8")) if 0 < len(raw) <= QUESTION_MAX else None
+        st = os.fstat(folder)
+        if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+            return b""
+        with os.fdopen(os.open(p.name, FILE_FLAGS, dir_fd=folder), "rb") as f:
+            st = os.fstat(f.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1
+                    or stat.S_IMODE(st.st_mode) != 0o600 or not 0 < st.st_size <= QUESTION_MAX):
+                return b""
+            os.unlink(p.name, dir_fd=folder)
+            return f.read(QUESTION_MAX + 1)
+    finally:
+        os.close(folder)
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate key")
+    return obj
+
+def decode(raw):
+    # Keep the existing decoder for permissions and Pi. Check every object of a
+    # Claude answer, record or receipt before trusting any of its fields.
+    text = raw.decode("utf-8")
+    obj = json.loads(text)
+    # Records carry kind. Question answers and their receipts carry answers instead.
+    if (isinstance(obj, dict) and obj.get("agent") == "claude"
+            and (obj.get("kind") == "question" or ("kind" not in obj and "answers" in obj))):
+        return json.loads(text, object_pairs_hook=unique_object)
+    return obj
+
+def parse_input(raw):
+    try:
+        d = decode(raw) if 0 < len(raw) <= QUESTION_MAX else None
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     ask = isinstance(d, dict) and "answers" in d
-    if not isinstance(d, dict) or set(d) != {"v", "id", "session", "terminal", "decision"} | ({"answers"} if ask else set()) \
+    claude = ask and d.get("agent") == "claude"
+    extra = {"answers", "agent", "tool_call_id"} if claude else {"answers"} if ask else set()
+    if not isinstance(d, dict) or set(d) != {"v", "id", "session", "terminal", "decision"} | extra \
             or len(raw) > (QUESTION_MAX if ask else STDIN_MAX):
         return None
     v, rid, sid, term, dec = d["v"], d["id"], d["session"], d["terminal"], d["decision"]
@@ -71,7 +113,11 @@ def parse_input():
             isinstance(a, dict) and set(a) == ENTRY_KEYS and type(a["question_index"]) is int and isinstance(a["selected"], list)
             and all(isinstance(label, str) for label in a["selected"]) and ok_text(a["custom_text"], 2000, True) for a in answers)):
         return None
-    return rid, sid, term, dec, answers
+    call = d.get("tool_call_id")
+    if claude and (not ok_text(call, 1024) or "\n" in call or "\t" in call or len(call.encode()) > 1024
+                   or not any(a["custom_text"] is not None for a in answers)):
+        return None
+    return rid, sid, term, dec, answers, call
 
 def open_spool():
     override = os.environ.get("HERDR_CHAT_REQUESTS_DIR", "").strip()
@@ -118,7 +164,7 @@ def read_json(dir_fd, name, limit, uid):
             return None, "invalid"
         raw = handle.read(limit + 1)
     try:
-        obj = json.loads(raw.decode("utf-8")) if len(raw) <= limit else None
+        obj = decode(raw) if len(raw) <= limit else None
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None, "invalid"
     return (obj, None) if isinstance(obj, dict) else (None, "invalid")
@@ -151,11 +197,36 @@ def claim(dir_fd, rid, encoded):
         try: os.unlink(tmp_name, dir_fd=dir_fd)
         except OSError: pass
 
+def remote_card(machine, raw):
+    # Same transport as bridge/host.mjs: only the fixed helper source goes in argv.
+    import base64, subprocess
+    try:
+        res = subprocess.run(["hc", "exec", "-i", "--json", "--on", machine, "--timeout", "8",
+                              "--", "python3", "-I", "-c", Path(__file__).read_text(encoding="utf-8")],
+                             input=raw, capture_output=True, timeout=12)
+        data = json.loads(res.stdout)
+        if res.returncode == 0 and not data.get("timed_out") and data.get("code") in (0, 1):
+            sys.stdout.buffer.write(base64.b64decode(data["stdout"], validate=True))
+            sys.exit(data["code"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+        pass
+    fail("unconfirmed")
+
 def main():
-    parsed = parse_input()
+    if len(sys.argv) == 1:
+        raw = sys.stdin.buffer.read(QUESTION_MAX + 1)
+    elif len(sys.argv) in (3, 4) and sys.argv[1] == CARD_FILE_INPUT_V1:
+        try: raw = card_input(sys.argv[2])
+        except OSError: fail("invalid")
+    else:
+        fail("invalid")
+    parsed = parse_input(raw)
     if parsed is None: fail("invalid")
-    rid, sid, term, dec, answers = parsed
+    rid, sid, term, dec, answers, call = parsed
+    claude = call is not None
     ask = answers is not None
+    if len(sys.argv) > 1 and not ask: fail("invalid")
+    if len(sys.argv) == 4: remote_card(sys.argv[3], raw)
     dir_fd, err = open_spool()
     if err or dir_fd is None: fail(err or "invalid")
     uid = os.getuid()
@@ -164,7 +235,9 @@ def main():
         if rerr == "missing": fail("unknown")
         if (rerr or type(rec.get("v")) is not int or rec["v"] != 1 or rec.get("id") != rid
                 or rec.get("session") != sid or rec.get("terminal") != term
-                or not ((rec.get("kind") == "question" and rec.get("agent") == "pi" and questions_ok(rec.get("questions"))) if ask
+                or (claude and (rec.get("tool_call_id") != call or rec.get("tool") != "AskUserQuestion"))
+                or not ((rec.get("kind") == "question" and rec.get("agent") == ("claude" if claude else "pi")
+                         and questions_ok(rec.get("questions"))) if ask
                         else (rec.get("kind") == "permission" and rec.get("arg_truncated") is False))):
             fail("invalid")
         # A question also needs no receipt yet: a receipt before the claim would confirm an answer that the publisher never took.
@@ -178,6 +251,7 @@ def main():
         if ask and not answers_ok(answers, rec["questions"]): fail("invalid")
         body = {"v": 1, "id": rid, "session": sid, "terminal": term, "decision": dec}
         if ask: body["answers"] = [{k: a[k] for k in ("question_index", "selected", "custom_text")} for a in answers]
+        if claude: body.update(agent="claude", tool_call_id=call)
         encoded = (json.dumps(body, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         if len(encoded) > QUESTION_MAX: fail("invalid")
         try:
@@ -185,9 +259,15 @@ def main():
         except OSError: fail("invalid")
         deadline, confirmed, code = time.monotonic() + WAIT_S, False, None
         while True:
-            obj, err = read_json(dir_fd, f"{rid}.receipt.json", RECEIPT_MAX, uid)
-            # A question receipt also says whether the publisher applied the answer, and if not, why.
-            if (err is None and type(obj.get("v")) is int and obj["v"] == 1 and obj.get("id") == rid
+            obj, err = read_json(dir_fd, f"{rid}.receipt.json", QUESTION_MAX + 64 if claude else RECEIPT_MAX, uid)
+            # Claude echoes the full answer. This proves consumption only, never the tool result.
+            if claude:
+                if obj == {**body, "type": "question.receipt"} and type(obj["v"]) is int and all(
+                        type(a["question_index"]) is int for a in obj["answers"]):
+                    confirmed = True
+                    break
+            # A Pi receipt also says whether the publisher applied the answer, and if not, why.
+            elif (err is None and type(obj.get("v")) is int and obj["v"] == 1 and obj.get("id") == rid
                     and obj.get("session") == sid and obj.get("terminal") == term and obj.get("decision") == dec
                     and (not ask or set(obj) == RECEIPT_KEYS and ((obj["applied"] is True and obj["code"] is None)
                                                                   or (obj["applied"] is False and obj["code"] in CODES)))):

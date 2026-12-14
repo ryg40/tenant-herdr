@@ -2,6 +2,19 @@
 // items in place and has no events: the thread keeps what it wrote and writes what is new or changed.
 import { isDeepStrictEqual } from "node:util";
 import { lineId } from "./fit.mjs";
+import { matchesClaudeResult } from "../../_lib/question-hook.js";
+
+export { matchesClaudeResult };
+
+// Only the sending stream has the structured receipt. Never reconstruct it by splitting text.
+const receipts = new WeakMap();
+export function expectClaudeReceipt(question) {
+  receipts.set(question, null);
+  return (receipt) => {
+    if (receipt) receipts.set(question, receipt);
+    else receipts.delete(question);
+  };
+}
 
 export const SNAPSHOT_TURNS = 30;
 
@@ -26,14 +39,23 @@ function questionsOf({ questions }) {
     { question, header, multi_select: multiSelect, options }));
 }
 
-function answersOf({ answers, globalNote }) {
+function answeredFields(question) {
+  const receipt = receipts.get(question);
+  if (receipt && matchesClaudeResult(question, receipt)) {
+    const answers = receipt.answers.map((a) => {
+      const q = question.questions[a.question_index];
+      return { ...a, question: q.question, kind: q.multiSelect ? "multi" : a.custom_text === null ? "option" : "custom", notes: null };
+    });
+    return { state: "answered", answers };
+  }
+  const { answers, globalNote } = question;
   const list = answers.map(({ questionIndex, question, kind, selected, customText, notes }) => (
     { question_index: questionIndex, question, kind, selected, custom_text: customText, notes }));
   // A note on the questions as a whole.
   if (globalNote) {
     list.push({ question_index: null, question: null, kind: "note", selected: [], custom_text: null, notes: globalNote });
   }
-  return list;
+  return { state: question.state, answers: list };
 }
 
 // The lines that show an item now: [type, fields].
@@ -44,9 +66,10 @@ function linesOf(item) {
   const lines = [question
     ? ["question.open", { questions: questionsOf(question) }]
     : ["tool.start", { tool: item.tool, header: item.header, arg: item.arg, at: item.startedAt }]];
-  if (status === "running") return lines;
+  // A result can beat the helper reply. Wait for that reply before formatting the answer.
+  if (status === "running" || receipts.get(question) === null) return lines;
   lines.push(question
-    ? ["question.answered", { state: question.state, answers: answersOf(question) }]
+    ? ["question.answered", answeredFields(question)]
     : ["tool.end", {
       status, output: item.output, total_lines: item.totalLines, truncated: item.truncated, duration_ms: item.durationMs,
     }]);

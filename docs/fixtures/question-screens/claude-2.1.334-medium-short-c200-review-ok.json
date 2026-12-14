@@ -1,0 +1,70 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.334",
+  "columns": 200,
+  "origin": "The dialog part of a real Claude Code 2.1.334 screen (hc read --json --lines 0) of the sandbox qbar, 200 columns. Claude Code draws `│ ` before each line of a question text over 80 cells. A question text of one barred line, then a question with no bar.",
+  "question": {
+    "questions": [
+      {
+        "question": "The nightly build of the demo project finished and the new report page is ready; should the install run now while the main window is open?",
+        "header": "Medium",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Install now",
+            "description": "The window closes and opens again."
+          },
+          {
+            "label": "Not now",
+            "description": "Nothing changes."
+          }
+        ]
+      },
+      {
+        "question": "Pick a size?",
+        "header": "Size",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Small",
+            "description": "Compact"
+          },
+          {
+            "label": "Large",
+            "description": "Spacious"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0,
+    1
+  ],
+  "keys": [
+    "1",
+    "2",
+    "enter"
+  ],
+  "step": {
+    "kind": "review",
+    "picks": [
+      0,
+      1
+    ]
+  },
+  "form": {
+    "name": "claude-2.1.334-medium-short-c200",
+    "index": 2,
+    "count": 3
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n←  ☒ Medium  ☒ Size  ✔ Submit  →\n\nReview your answers\n\n │ ● The nightly build of the demo project finished and the new report page is ready; should the install run now while the main window is open?\n   → Install now\n ● Pick a size?\n   → Large\n\n❯ 1. Submit answers\n  2. Cancel"
+  }
+}

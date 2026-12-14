@@ -1,14 +1,17 @@
-// Open request lines (question, permission, auth) and bounded spool reads (permission, Pi question) for the bridge.
+// Open request lines (question, permission, auth) and bounded spool reads (permission, question) for the bridge.
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { splitAddress } from "../../_lib/chat-target.js";
 import { newestUnansweredToolCall, piRawQuestions } from "../../_lib/transcript.js";
-import { cleanQuestions, piQuestions, questionRecord, validCallId } from "../pi-requests.js";
+import { piQuestions, questionRecord, validCallId } from "../pi-requests.js";
+import { piLeaseMs, sanitizeQuestionRecord, selectQuestionRecord } from "../../_lib/question-hook.js";
 import { lineId } from "./fit.mjs";
 import { exec } from "./host.mjs";
 import { terminalInstanceKey } from "./terminals.mjs";
+
+export { piLeaseMs, selectQuestionRecord };
 
 const TERM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SESS_RE = /^[A-Za-z0-9-]{1,128}$/;
@@ -25,12 +28,12 @@ const READER_PATH = fileURLToPath(READER_URL);
 const ANSWER_URL = new URL("../request-answer.py", import.meta.url);
 const ANSWER_PATH = fileURLToPath(ANSWER_URL);
 const ANSWER_INPUT_BYTES = 4_096;
-// The input of a Pi question answer (contract B3, input bounds).
+// The input of a question answer (contract B3, input bounds).
 const QUESTION_INPUT_BYTES = 16_384;
 const NO_RESPOND = { decisions: [], free_text: false };
 const HOOK_RESPOND = { decisions: ["accept", "decline"], free_text: false };
-const PI_HOOK_RESPOND = { decisions: ["accept"], free_text: true };
-// The terminal form of a Pi question `hook` line: the same ID, question and item, answered in the terminal only.
+const QUESTION_HOOK_RESPOND = { decisions: ["accept"], free_text: true };
+// The terminal form of a question `hook` line: the same ID, question and item, answered in the terminal only.
 const terminalForm = (req) => ({ ...req, method: "terminal", respond: NO_RESPOND });
 const FALLBACKS = {
   question: ["qb", { summary: "Question waiting in terminal" }],
@@ -72,18 +75,8 @@ const openReq = (id, session, kind, extra) => ({
   ui_visible: true, summary: "", questions: [], respond: NO_RESPOND, expires_at: null, ...extra,
 });
 
-const validIso = (v) => typeof v === "string" && ISO_TS_RE.test(v) && Number.isFinite(Date.parse(v));
-// A Pi request line fits in 16,384 bytes as a whole stream line: output.mjs adds `seq` and a line feed.
-const fitsPiLine = (req) => Buffer.byteLength(JSON.stringify({ type: req.type, seq: Number.MAX_SAFE_INTEGER, ...req }), "utf8") + 1 <= 16_384;
-
-// A pending Pi question record of pi-requests.js, with each text checked again.
-function sanitizeQuestionRecord(raw, terminal, session) {
-  const { id, tool_call_id: call, created_at: created, expires_at: expires } = raw;
-  const questions = cleanQuestions(raw.questions);
-  if (raw.agent !== "pi" || raw.status !== "pending" || raw.terminal !== terminal || raw.session !== session
-    || typeof id !== "string" || !REQ_ID_RE.test(id) || !validCallId(call) || !questions || !validIso(created) || !validIso(expires)) return null;
-  return { id, session, terminal, kind: "question", agent: "pi", status: "pending", tool_call_id: call, questions, created_at: created, expires_at: expires };
-}
+// A question request line fits in 16,384 bytes as a whole stream line: output.mjs adds `seq` and a line feed.
+const fitsQuestionLine = (req) => Buffer.byteLength(JSON.stringify({ type: req.type, seq: Number.MAX_SAFE_INTEGER, ...req }), "utf8") + 1 <= 16_384;
 
 export function sanitizeSpoolRecord(raw, terminal, session) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -100,14 +93,15 @@ export function sanitizeSpoolRecord(raw, terminal, session) {
   return { id, session, terminal, kind: "permission", status: "pending", method: "terminal", tool, arg, arg_truncated: truncated, created_at: created, expires_at: expires };
 }
 
-/** The newest record of `kind` (`permission`, or `question` of pi-requests.js) of the terminal and session. */
-export async function readPermissionSpool({ machine = null, terminal, session, kind = "permission", timeoutMs = 3_000 }) {
+/** The newest records of this kind and agent on the terminal and session. */
+export async function readPermissionSpool({ machine = null, terminal, session, kind = "permission", agent = "pi", timeoutMs = 3_000 }) {
   if (!TERM_RE.test(terminal) || !SESS_RE.test(session) || (kind !== "permission" && kind !== "question")) return { ok: false, state: "unavailable" };
   try {
     const program = machine ? ["-I", "-c", (cachedSource ??= readFileSync(READER_URL, "utf8"))] : ["-I", READER_PATH];
     const opts = machine ? { on: machine, timeout: Math.max(200, timeoutMs) } : { timeout: Math.max(200, timeoutMs) };
     const sentAtMs = performance.now();
-    const { code, stdout } = await exec("python3", [...program, terminal, session, kind], opts);
+    const mode = kind === "question" && agent === "claude" ? "claude-question" : kind;
+    const { code, stdout } = await exec("python3", [...program, terminal, session, mode], opts);
     const replyAtMs = performance.now();
     const parsed = code === 0 && String(stdout ?? "").trim() ? JSON.parse(String(stdout).trim()) : null;
     if (!parsed || parsed.ok !== true || !Array.isArray(parsed.records) || typeof parsed.now_ms !== "number" || !Number.isFinite(parsed.now_ms)) {
@@ -119,11 +113,6 @@ export async function readPermissionSpool({ machine = null, terminal, session, k
     return { ok: false, state: readErrState(err?.message) };
   }
 }
-
-/** The lease of Pi question record `rec` of spool read `spool` on the local clock (`performance.now()`).
- *  The host samples `nowMs` after the read starts (`sentAtMs`): a slow start or reply makes this lease
- *  shorter, never longer. RequestTracker.sync and list.mjs both use it. */
-export const piLeaseMs = (spool, rec) => spool.sentAtMs + Date.parse(rec.expires_at) - spool.nowMs;
 
 export function selectPermissionRecord(records, { createdMs = null, episodeFloorMs = null, excludeIds = null, nowMs = Date.now() } = {}) {
   const rec = records?.[0];
@@ -139,21 +128,15 @@ export function selectPermissionRecord(records, { createdMs = null, episodeFloor
   return rec;
 }
 
-/** The Pi question record of the running call `toolCallId`, when it is pending and not expired on the host clock.
- *  The reader gives the newest record of each call, so a record of another call hides none. */
-export function selectQuestionRecord(records, { toolCallId, nowMs = Date.now() } = {}) {
-  const rec = Array.isArray(records) ? records.find((r) => r?.kind === "question" && r.tool_call_id === toolCallId) : null;
-  return rec?.status === "pending" && Date.parse(rec.expires_at) > nowMs ? rec : null;
-}
-
-/** The request line of a Pi question record: its ID and questions, and `item` of its `question.open`.
+/** The request line of a question record: its ID and questions, and `item` of its `question.open`.
  *  `hook`: the stream can answer it (`request.respond` with `answers`), else it stays `method: "terminal"`. */
 export function questionRequestFromRecord(rec, session, item, { hook = false } = {}) {
   const req = openReq(rec.id, session, "question", {
     status: "pending", item, summary: clipSummary(rec.questions[0].question, "Question waiting"), questions: rec.questions,
-    ...(hook ? { method: "hook", respond: PI_HOOK_RESPOND } : {}),
+    ...(rec.agent === "claude" ? { expires_at: rec.expires_at } : {}),
+    ...(hook ? { method: "hook", respond: QUESTION_HOOK_RESPOND } : {}),
   });
-  return fitsPiLine(req) ? req : null;
+  return fitsQuestionLine(req) ? req : null;
 }
 
 export function questionRequestFromCall(call, terminal, session, { canKeys = false } = {}) {
@@ -170,7 +153,7 @@ export function questionRequestFromCall(call, terminal, session, { canKeys = fal
     const req = questions && openReq(id, session, "question", {
       status: "pending", summary: clipSummary(questions[0].question, "Question waiting"), questions,
     });
-    return req && fitsPiLine(req) ? req : over;
+    return req && fitsQuestionLine(req) ? req : over;
   }
   const rawList = Array.isArray(call?.question?.questions) ? call.question.questions : [];
   let valid = rawList.length >= 1 && rawList.length <= 4;
@@ -205,14 +188,14 @@ export function questionRequestFromCall(call, terminal, session, { canKeys = fal
 }
 
 /** Runs the fixed helper request-answer.py one time, with the answer on stdin only: a permission `decision`, or
- *  with `answers` (checked by the caller) the answer of a Pi question record. Never retried. */
-export async function answerPermissionSpool({ machine = null, id, session, terminal, decision, answers = null, timeoutMs = 10_000, execFn = exec }) {
+ *  with `answers` (checked by the caller) the answer of a question record. Never retried. */
+export async function answerPermissionSpool({ machine = null, id, session, terminal, decision, answers = null, claudeCall = null, timeoutMs = 10_000, execFn = exec }) {
   const ask = answers !== null;
   if (!REQ_ID_RE.test(id) || !SESS_RE.test(session) || !TERM_RE.test(terminal)
     || (ask ? decision !== "accept" || !Array.isArray(answers) : decision !== "accept" && decision !== "decline")) {
     return { result: "refused", reason: HELPER_REFUSALS.get("invalid") };
   }
-  const input = `${JSON.stringify({ v: 1, id, session, terminal, decision, ...(ask ? { answers } : {}) })}\n`;
+  const input = `${JSON.stringify({ v: 1, id, session, terminal, decision, ...(ask ? { answers } : {}), ...(claudeCall ? { agent: "claude", tool_call_id: claudeCall } : {}) })}\n`;
   if (Buffer.byteLength(input, "utf8") > (ask ? QUESTION_INPUT_BYTES : ANSWER_INPUT_BYTES)) {
     return { result: "refused", reason: HELPER_REFUSALS.get("invalid") };
   }
@@ -284,6 +267,10 @@ export class RequestTracker {
 
   open(id) { return this.#open.get(id) ?? null; }
 
+  claudeQuestion(item) {
+    return [...this.#open.values()].find(({ req, meta }) => meta.agent === "claude" && meta.item === item && req.method === "hook");
+  }
+
   noteStatus(terminal, status, session, output) {
     const next = status.state === "blocked" ? status.kind ?? null : null;
     if (this.#blockedKind !== next) {
@@ -318,22 +305,25 @@ export class RequestTracker {
     const call = newestUnansweredToolCall(turns);
     const callItem = call ? lineId(call.itemKey) : null;
     const asked = call?.question?.state === "pending" && thread.question(callItem)?.open;
-    const piRec = asked && sid && spool?.ok && status.state === "blocked" && status.kind === "question"
-      ? selectQuestionRecord(spool.records, { toolCallId: call.id, nowMs: spool.nowMs }) : null;
+    const rec = asked && sid && spool?.ok && status.state === "blocked" && status.kind === "question"
+      ? selectQuestionRecord(spool.records, { call, nowMs: spool.nowMs }) : null;
     // The host lease on the local clock, from the start of the read (piLeaseMs). A lease that passed
     // before this sync (a slow read) is an expired record.
-    const leaseMs = piRec ? piLeaseMs(spool, piRec) : null;
-    const piReq = piRec && leaseMs > performance.now() ? questionRequestFromRecord(piRec, sid, callItem, { hook: piHook }) : null;
-    // A failed or late spool read proves no end: the record line of the same session, call and blocked
+    const leaseMs = rec ? piLeaseMs(spool, rec) : null;
+    const hook = rec?.agent === "claude" ? canHook : piHook;
+    const recordReq = rec && leaseMs > performance.now() ? questionRequestFromRecord(rec, sid, callItem, { hook }) : null;
+    // For Pi a failed or late spool read proves no end: the record line of the same session, call and blocked
     // question stays as it is while its last lease is in the future.
     const held = asked && spool?.ok === false && status.state === "blocked" && status.kind === "question"
-      ? [...this.#open.values()].find(({ req, meta }) => meta.source === "record" && meta.item === callItem
+      ? [...this.#open.values()].find(({ req, meta }) => meta.source === "record" && meta.agent === "pi" && meta.item === callItem
         && req.session === sid && meta.leaseMs > performance.now())
       : null;
-    if (piReq) {
-      if (this.#recordItems.size >= 64) this.#recordItems.clear();
-      this.#recordItems.add(callItem);
-      desired.set(piReq.id, { req: piReq, meta: { source: "record", item: callItem, leaseMs } });
+    if (recordReq) {
+      if (rec.agent === "pi") {
+        if (this.#recordItems.size >= 64) this.#recordItems.clear();
+        this.#recordItems.add(callItem);
+      }
+      desired.set(recordReq.id, { req: recordReq, meta: { source: "record", agent: rec.agent, item: callItem, leaseMs } });
     } else if (held) {
       // Without `piHook` (no live record names the session) a held `hook` line goes back to the terminal form:
       // the line that a read would give now. A failed read never makes a `hook` line.
@@ -379,16 +369,16 @@ export class RequestTracker {
 
   closeAll(reason, output) { for (const id of [...this.#open.keys()]) this.#close(id, reason, output); }
 
-  /** Closes each open line of a Pi question record now, with its lease timer. */
+  /** Closes each open line of a question record now, with its lease timer. */
   closeRecords(reason, output) {
     for (const [id, { meta }] of [...this.#open]) if (meta.source === "record") this.#close(id, reason, output);
   }
 
-  /** Puts each open Pi question `hook` line back in the terminal form now, with its ID, meta and lease timer. The
+  /** Puts each open question `hook` line back in the terminal form now, with its ID, meta and lease timer. The
    *  caller saw that the stream offers no `hook` line any more; no read of the session or of the spool is waited for. */
-  dropHooks(output) {
+  dropHooks(output, agent) {
     for (const { req, meta } of [...this.#open.values()]) {
-      if (meta.source === "record" && req.method === "hook") this.#upsert(terminalForm(req), meta, output);
+      if (meta.source === "record" && meta.agent === agent && req.method === "hook") this.#upsert(terminalForm(req), meta, output);
     }
   }
 

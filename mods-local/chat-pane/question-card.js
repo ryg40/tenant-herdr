@@ -16,6 +16,8 @@ import {
   setDraftSinglePick,
   toggleDraftMultiPick,
 } from "../_lib/question-keys.js";
+import { matchesClaudeResult } from "../_lib/question-hook.js";
+import { claudeQuestionResult } from "../_lib/transcript.js";
 import { isComposingEvent } from "./composer-keys.js";
 import { liveDisplayPendingQuestions } from "./thread-format.js";
 
@@ -47,6 +49,61 @@ export function parseOptionLabel(rawLabel) {
     return { label: raw, recommended: false };
   }
   return { label: stripped, recommended: true };
+}
+
+// Keep a sending card's draft only with the exact parser object, never in saved send slots.
+// A result can arrive before the helper reply. A receipt proves only that the hook read the answer.
+const claudeSubmissions = new WeakMap();
+
+export function beginClaudeAnswer(question, receipt) {
+  const attempt = { receipt, result: "waiting" };
+  claudeSubmissions.set(question, attempt);
+  return async (reply, stillBound, sleep) => {
+    if (reply.result !== "received") {
+      attempt.result = reply.result;
+      return reply;
+    }
+    while (stillBound() && performance.now() <= reply.deadline) {
+      if (question.state !== "pending") {
+        if (question.state === "answered" && matchesClaudeResult(question, receipt)) {
+          attempt.result = "accepted";
+          return { result: "accepted", reason: null };
+        }
+        break;
+      }
+      const left = reply.deadline - performance.now();
+      if (left <= 0) break;
+      await sleep(Math.min(left, 100));
+    }
+    attempt.result = "unconfirmed";
+    return { result: "unconfirmed", reason: "the session did not confirm this answer" };
+  };
+}
+
+// The transcript stays unchanged. A terminal answer wins even if the helper reports a refusal.
+export function cardQuestion(question) {
+  const attempt = claudeSubmissions.get(question);
+  if (!attempt || question.state !== "answered") return question;
+  const raw = claudeQuestionResult(question);
+  if (raw?.source === "user_temporary") return { ...question, cardOutcome: "terminal" };
+  const exact = matchesClaudeResult(question, attempt.receipt);
+  const cardOutcome = attempt.result === "waiting" ? "waiting"
+    : exact && attempt.result === "accepted" ? "accepted" : "unconfirmed";
+  if (!exact) return { ...question, cardOutcome };
+  const answers = attempt.receipt.answers.map(({ question_index: questionIndex, selected, custom_text: customText }) => {
+    const q = question.questions[questionIndex];
+    return { questionIndex, question: q.question, selected, customText, raw: raw.answers[q.question],
+      kind: q.multiSelect ? "multi" : customText === null ? "option" : "custom" };
+  });
+  return { ...question, cardOutcome, answers };
+}
+
+export function cardOutcomeLabel(question) {
+  // Only the answered projection above can claim acceptance, even if a later result replaces it.
+  const attempt = claudeSubmissions.get(question);
+  const outcome = question?.cardOutcome ?? (attempt?.result === "accepted" ? "unconfirmed" : attempt?.result);
+  return { terminal: "Answered in terminal", accepted: "Accepted", unconfirmed: "Unconfirmed",
+    refused: "Refused", waiting: "Checking answer…" }[outcome];
 }
 
 /** Concise answer text for the picked folded "You answered ..." row. */
@@ -101,12 +158,13 @@ export function questionHeadMeta(mode, { questions = [], sending = false, waitin
  */
 export function classifyQuestionKey(event, {
   composerFocused = false,
+  fieldFocused = false,
   item = null,
   mode = "stale",
   sending = false,
   waiting = false,
 } = {}) {
-  if (composerFocused || sending || waiting || mode !== "live_interactive") return null;
+  if (composerFocused || fieldFocused || sending || waiting || mode !== "live_interactive") return null;
   if (!event || typeof event !== "object" || isComposingEvent(event)) return null;
   const mods = event.modifiers && typeof event.modifiers === "object" ? event.modifiers : {};
   if (mods.control || mods.alt || mods.platform || mods.shift || mods.function) return null;
@@ -142,9 +200,44 @@ export function selectQuestionDraft(question, draftPicks, action) {
   return draftPicks ?? null;
 }
 
-/** Resolve the "Send answer" submission payload from selected draft picks, or null if incomplete. */
-export function submitQuestionAction({ item, draftPicks }) {
+export function questionFieldLabel(question) {
+  return question.multiSelect ? "Type an answer with or without options" : "Or type an answer instead";
+}
+
+// Count Unicode code points like the Pi publisher, not UTF-16 units. Never trim the payload.
+export function questionTextError(text) {
+  if (!text) return null;
+  if (text.length > 4000 || [...text].length > 2000) return "Use at most 2,000 characters per answer.";
+  if (/[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]/u.test(text)) return "Remove control characters. Only tabs and new lines are allowed.";
+  if (!text.trim()) return "An answer cannot contain only spaces, tabs or new lines.";
+  return null;
+}
+
+/** A single choice replaces the previous answer. Multi-select keeps both parts. */
+export function picksAfterTyping(question, draftPicks, index, text) {
+  if (!text || question.questions[index]?.multiSelect || draftPicks?.[index] == null) return draftPicks;
+  const next = cloneDraftPicks(draftPicks);
+  next[index] = null;
+  return next;
+}
+
+/** Resolve a complete submission. An invalid text draft must never fall through to keys. */
+export function submitQuestionAction({ item, draftPicks, draftTexts = null }) {
   const question = item?.question;
+  if (draftTexts?.some(Boolean)) {
+    if (!["pi", "claude"].includes(question?.harness) || question.questions.length !== draftTexts.length) return null;
+    const answers = [];
+    for (const [i, q] of question.questions.entries()) {
+      const text = draftTexts[i] || null;
+      const pick = draftPicks?.[i];
+      const indexes = pick == null ? [] : (q.multiSelect ? pick : [pick]);
+      if (questionTextError(text) || !Array.isArray(indexes) || new Set(indexes).size !== indexes.length
+          || indexes.some((n) => !Number.isInteger(n) || !q.options[n])
+          || (!indexes.length && !text) || (!q.multiSelect && indexes.length && text)) return null;
+      answers.push({ question_index: i, selected: indexes.map((n) => q.options[n].label), custom_text: text });
+    }
+    return { kind: "text", answers };
+  }
   if (!question || !isDraftComplete(question, draftPicks)) return null;
   if (isSingleClickQuestion(question)) {
     return { kind: "single", optionIndex: draftPicks[0], picks: null };
@@ -215,6 +308,8 @@ export function makeQuestionBinding({
   item = null,
   draftRevision = null,
   draftPicks = undefined,
+  draftTexts = null,
+  requestId = null,
 } = {}) {
   if (
     typeof instanceKey !== "string" || !instanceKey
@@ -234,6 +329,7 @@ export function makeQuestionBinding({
     callId: item.id ?? null,
     ...(Number.isInteger(draftRevision) ? { draftRevision } : {}),
     ...(draftPicks !== undefined ? { draftPicks: cloneDraftPicks(draftPicks) } : {}),
+    ...(draftTexts ? { draftTexts: [...draftTexts], requestId } : {}),
   };
 }
 
@@ -277,7 +373,13 @@ export function matchQuestionBinding(binding, current, { requireDraft = false } 
     if (binding.draftRevision !== current.draftRevision) {
       return { ok: false, reason: "draft_revision_changed" };
     }
-    if (!Array.isArray(binding.draftPicks) || !draftPicksEqual(binding.draftPicks, current.draftPicks)) {
+    // A request can appear or expire between draw and click without changing a label answer.
+    const hasText = binding.draftTexts?.some(Boolean) || current.draftTexts?.some(Boolean);
+    if (hasText && (!draftPicksEqual(binding.draftTexts, current.draftTexts)
+        || binding.requestId !== current.requestId)) {
+      return { ok: false, reason: "draft_text_changed" };
+    }
+    if ((!Array.isArray(binding.draftPicks) && !hasText) || !draftPicksEqual(binding.draftPicks, current.draftPicks)) {
       return { ok: false, reason: "draft_picks_changed" };
     }
   }
@@ -285,7 +387,7 @@ export function matchQuestionBinding(binding, current, { requireDraft = false } 
 }
 
 /**
- * Pure view-layer gate for a picked "Send answer" click before invoking `_lib/question-keys.js`.
+ * Pure view-layer gate for a picked "Send answer" click before invoking the key or request transport.
  * Checks the rendered session/item/draft binding, active locks, and resolves the action payload.
  */
 export function preparePickedQuestionSend({
@@ -304,7 +406,8 @@ export function preparePickedQuestionSend({
   if (stopped) return { ok: false, reason: "stopped" };
   if (sentLock) return { ok: false, reason: "already_sent" };
   if (!keysSupported) return { ok: false, reason: "keys_unsupported" };
-  const action = submitQuestionAction({ item: binding.item, draftPicks: binding.draftPicks });
+  const action = submitQuestionAction(binding);
+  if (action?.kind === "text" && !binding.requestId) return { ok: false, reason: "missing_request" };
   if (!action) return { ok: false, reason: "incomplete_draft" };
   return {
     ok: true,
@@ -369,13 +472,14 @@ export function classifyPickedQuestionCard({
 }
 
 /**
- * Reconcile persisted picked post-send locks for one terminal:
- * - Deletes locks belonging to another session of that terminal when the current session is known.
- * - Deletes locks of the current session only when `transcriptReady` is true (read to EOF, not reading)
- *   and the question is no longer pending in `activeKeys`.
- * - Flips waiting locks of the current session to timed-out after `timeoutMs`.
+ * `transcriptReady: true` asserts coverage of the entire supplied map. For a shared map,
+ * pass `covers` instead: a read can predate the claim or omit its call.
+ * Only then does absence from the active turn mean the result arrived or the turn ended.
  */
-export function reconcilePickedSentLocks(sentMap, { address = null, sessionId = null, transcriptPath = null, activeKeys = null, transcriptReady = false, nowMs = Date.now(), timeoutMs = 12_000 } = {}) {
+export function reconcilePickedSentLocks(sentMap, {
+  address = null, sessionId = null, transcriptPath = null, activeKeys = null,
+  transcriptReady = false, covers = () => transcriptReady, nowMs = Date.now(), timeoutMs = 12_000,
+} = {}) {
   if (!sentMap || typeof address !== "string" || !address) return false;
   const curId = typeof sessionId === "string" && sessionId ? sessionId : null;
   const curPath = typeof transcriptPath === "string" && transcriptPath ? transcriptPath : null;
@@ -383,15 +487,14 @@ export function reconcilePickedSentLocks(sentMap, { address = null, sessionId = 
   let changed = false;
   for (const [lockKey, entry] of [...sentMap.entries()]) {
     if (entry.address !== address) continue;
-    const sameById = Boolean(entry.sessionId && curId && entry.sessionId === curId);
-    const sameByPath = Boolean(entry.transcriptPath && curPath && entry.transcriptPath === curPath);
-    if ((entry.sessionId && curId && !sameById) || (!sameById && entry.transcriptPath && curPath && !sameByPath)) {
+    const byId = entry.sessionId && curId;
+    if (!byId && !(entry.transcriptPath && curPath)) continue;
+    const sessionChanged = byId ? entry.sessionId !== curId : entry.transcriptPath !== curPath;
+    if (!covers(entry, sessionChanged)) continue;
+    if (sessionChanged || (activeKeys && !activeKeys.has(entry.itemKey))) {
       sentMap.delete(lockKey);
       changed = true;
-    } else if ((sameById || sameByPath) && transcriptReady && activeKeys && !activeKeys.has(entry.itemKey)) {
-      sentMap.delete(lockKey);
-      changed = true;
-    } else if ((sameById || sameByPath) && !entry.timedOut && nowMs - entry.at >= timeoutMs) {
+    } else if (!entry.timedOut && nowMs - entry.at >= timeoutMs) {
       entry.timedOut = true;
       entry.error = PICKED_SENT_TIMEOUT_LINE;
       changed = true;
@@ -475,6 +578,7 @@ export function buildQuestionCardSurface({
   sending = false,
   waiting = false,
   errorText = null,
+  draftTexts = null,
   picked = false,
 }) {
   const question = item?.question;
@@ -489,13 +593,16 @@ export function buildQuestionCardSurface({
   const singleClick = !twoStep;
   const isInteractive = mode === "live_interactive" && !sending && !waiting;
   const isMultiForm = mode === "live_interactive" && twoStep;
-  const canSubmit = isMultiForm && isInteractive && isDraftComplete(question, draftPicks);
+  const textForm = picked && ["pi", "claude"].includes(question.harness) && Array.isArray(draftTexts);
+  const canSubmit = isMultiForm && isInteractive && Boolean(submitQuestionAction({
+    item, draftPicks, draftTexts: textForm ? draftTexts : null,
+  }));
   const rawError = mode === "live_stopped"
     ? (typeof errorText === "string" && errorText.trim() ? errorText : STOPPED_MID_SEQUENCE_LINE)
     : errorText;
   const cleanError = typeof rawError === "string" && rawError.trim() ? clip(rawError, 260) : null;
   const showError = Boolean(
-    cleanError && (mode === "live_interactive" || mode === "live_stopped" || (picked && mode === "live_terminal")),
+    cleanError && (mode === "live_interactive" || mode === "live_stopped" || mode === "live_terminal"),
   );
 
   const components = [];
@@ -688,6 +795,22 @@ export function buildQuestionCardSurface({
       bodyChildren.push(freeNoteId);
     }
 
+    if (textForm && isInteractive) {
+      const id = `q${qi}-text`;
+      const label = questionFieldLabel(q);
+      const message = questionTextError(draftTexts[qi]);
+      const field = { id, component: "TextField", variant: "longText", label, placeholder: label, value: { "@path": `/q${qi}/text` } };
+      // The native editor owns the draft, including invalid and oversized input. Do not copy it
+      // into the bounded surface frame (which would replace the whole card on a long paste).
+      qData.text = "";
+      if (message) {
+        qData.valid = false;
+        field["@checks"] = [{ condition: { "@path": `/q${qi}/valid` }, message }];
+      }
+      components.push(field);
+      bodyChildren.push(id);
+    }
+
     if (mode === "answered" && ans?.notes) {
       const noteId = `q${qi}-note`;
       components.push({ id: noteId, component: "Text", variant: "caption", text: `Note: ${clip(ans.notes, 320)}` });
@@ -723,7 +846,10 @@ export function buildQuestionCardSurface({
       id: "status-wait",
       component: "Text",
       variant: "caption",
-      text: sending
+      text: textForm && draftTexts.some(Boolean)
+        ? question.harness === "claude" ? "Waiting for Claude Code to confirm the answer…"
+          : (sending ? "Sending answer to Pi…" : "Accepted by Pi. Waiting for the transcript…")
+        : sending
         ? (rawSingleClick ? "Sending key to terminal…" : "Sending answers to terminal…")
         : (rawSingleClick ? "Key sent — waiting for transcript…" : "Answers sent — waiting for transcript…"),
     });
@@ -741,7 +867,7 @@ export function buildQuestionCardSurface({
     if (!canSubmit) {
       submitBtn["@checks"] = [{
         condition: { "@path": "/canSubmit" },
-        message: picked ? "Select an option to send." : "Select an answer for each question to submit.",
+        message: textForm ? "Answer each question." : picked ? "Select an option to send." : "Select an answer for each question to submit.",
       }];
     }
     components.push(submitBtn);

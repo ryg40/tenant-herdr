@@ -782,6 +782,31 @@ test("a stream of a Pi terminal on another machine that is no coordinator ends a
   }
 });
 
+test("a remote Pi coordinator offers a hook for a question after a final reply", { timeout: 20_000 }, async (t) => {
+  const run = layout(t, null);
+  const rec = JSON.parse(fs.readFileSync(path.join(REPO, "docs/fixtures/chat-requests/question-record-pi.json"), "utf8"));
+  const piPath = path.join(fs.realpathSync(run.home), `.pi/agent/sessions/--work--/2026-12-07T09-00-00-000Z_${rec.session}.jsonl`);
+  fs.mkdirSync(path.dirname(piPath), { recursive: true });
+  fs.copyFileSync(path.join(MODS, "_lib/test/fixtures/pi-question-after-reply.jsonl"), piPath);
+  const pi = terminal(`otherhost/${rec.terminal}`, "pi", {
+    status: { app: "pi", state: "blocked", kind: "question" },
+    labels: { "skill.role": "coordinator" },
+    records: { "desktop-chat": { app: "pi", state: "blocked", title: rec.session, msg: piPath } },
+  });
+  fs.writeFileSync(path.join(run.bin, "hc"), `#!/bin/sh\n${FAKE_HC_EXEC}\n${events([pi])}\n`, { mode: 0o755 });
+  const spool = makeSpool(run);
+  const now = Date.now();
+  rec.created_at = new Date(now).toISOString();
+  rec.expires_at = new Date(now + 20_000).toISOString();
+  fs.writeFileSync(path.join(spool, `${rec.id}.json`), JSON.stringify(rec), { mode: 0o600 });
+
+  const { until } = runStream(t, run, pi.address, { HERDR_CHAT_REQUESTS_DIR: spool });
+  const request = await until((line) => line.type === "request.open");
+  assert.equal(request.method, "hook");
+  assert.equal(request.id, rec.id);
+  assert.equal(request.item, `tool:${rec.tool_call_id}`);
+});
+
 test("a remote Pi stream whose terminal loses the coordinator role ends with other_machine and gives no session line after the loss", { timeout: 20_000 }, async (t) => {
   const run = layout(t, null);
   const home = fs.realpathSync(run.home);
@@ -1041,6 +1066,39 @@ test("a failed or timed-out spool read gives requests_state unknown or unavailab
   const timedOut = JSON.parse(runList(remoteRun).stdout).terminals[0];
   assert.equal(timedOut.requests_state, "unknown");
   assert.deepEqual(timedOut.requests, []);
+});
+
+test("list and stream offer the same Claude question hook and keep keys after its lease", { timeout: 15000 }, async (t) => {
+  const fixture = (name) => JSON.parse(fs.readFileSync(path.join(REPO, "docs/fixtures/chat-requests", name + "-claude.json")));
+  const input = fixture("question-input");
+  const rec = fixture("question-record");
+  const term = terminal(rec.terminal, "claude", { status: { app: "claude-code", state: "blocked", kind: "question" }, records: record(SID) });
+  const run = layout(t, events([term]));
+  addToSession(run, SID, [["user", "Choose"], ["assistant", [
+    { type: "tool_use", name: input.tool_name, id: rec.tool_call_id, input: input.tool_input },
+  ]]]);
+  const spool = makeSpool(run);
+  const env = { HERDR_CHAT_REQUESTS_DIR: spool };
+  const file = path.join(spool, rec.id + ".json");
+  const list = () => JSON.parse(runList(run, env).stdout).terminals[0].requests[0];
+  rec.created_at = new Date().toISOString();
+  rec.expires_at = new Date(Date.now() + 60000).toISOString();
+  fs.writeFileSync(file, JSON.stringify(rec), { mode: 0o600 });
+  const { until, child, ended } = runStream(t, run, rec.terminal, env);
+  const line = await until((l) => l.type === "request.open");
+  const row = list();
+  assert.equal(line.method, "hook");
+  assert.equal(row.id, rec.id);
+  assert.deepEqual([row.id, row.method, row.respond], [line.id, line.method, line.respond]);
+  rec.expires_at = new Date(Date.now() - 100).toISOString();
+  fs.writeFileSync(file, JSON.stringify(rec));
+  const after = await until((l) => l.type === "request.open" && l.seq > line.seq);
+  const expired = list();
+  assert.equal(after.method, "keys");
+  assert.equal(after.respond.free_text, false);
+  assert.deepEqual([expired.id, expired.method, expired.respond], [after.id, after.method, after.respond]);
+  child.stdin.end();
+  await ended;
 });
 
 test("the remote reader returns no field outside the bounded set", (t) => {

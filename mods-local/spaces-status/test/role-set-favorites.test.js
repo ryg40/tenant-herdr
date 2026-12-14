@@ -4,17 +4,19 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import {
   ROLES,
-  spaceKey,
   readSpaceRoles,
   writeSpaceRoles,
   setRoleModel,
   setRoleThinking,
   isModelUnavailable,
+  thinkingLevelsFor,
+  spaceKey,
 } from "../../_lib/role-set-runner.js";
 import {
   FAVORITES_KEY,
   MAX_FAVORITES,
   readFavorites,
+  toggleFavorite,
   applyFavoriteToSpace,
   roleSetKey,
 } from "../role-set-favorites.js";
@@ -255,8 +257,8 @@ test("selecting a favorite changes only the active space's role set and starts n
   let favoriteCombo = {};
   favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "coordinator", "claude/fable"), "coordinator", "medium");
   favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "researcher", "claude/sonnet"), "researcher", "medium");
-  favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "worker", "google/neon"), "worker", "xhigh");
-  favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "reviewer", "google/neon"), "reviewer", "low");
+  favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "worker", "agy/neon"), "worker", "xhigh");
+  favoriteCombo = setRoleThinking(setRoleModel(favoriteCombo, "reviewer", "agy/neon"), "reviewer", "low");
 
   let activeBeforeSelect = {};
   activeBeforeSelect = setRoleThinking(setRoleModel(activeBeforeSelect, "worker", "codex/astra"), "worker", "high");
@@ -330,9 +332,9 @@ test("selecting a favorite changes only the active space's role set and starts n
 });
 
 test("a damaged or oversized favorites value does not break the panel and never writes a damaged entry as a space's set", async () => {
-  const validA = { roles: { coordinator: { model: "claude/fable", thinking: "medium" }, worker: { model: "google/neon", thinking: "xhigh" } } };
+  const validA = { roles: { coordinator: { model: "claude/fable", thinking: "medium" }, worker: { model: "agy/neon", thinking: "xhigh" } } };
   const validCopilotUnavailable = { roles: { worker: { model: "copilot/removed-model", thinking: "high" } } };
-  const protoPoison = JSON.parse('{"roles":{"__proto__":{"model":"google/neon"},"worker":{"model":"google/neon"}}}');
+  const protoPoison = JSON.parse('{"roles":{"__proto__":{"model":"agy/neon"},"worker":{"model":"agy/neon"}}}');
 
   const damagedEntries = [
     null,
@@ -345,29 +347,30 @@ test("a damaged or oversized favorites value does not break the panel and never 
     { roles: {} },
     { roles: { coordinator: { model: "Any" } } },
     { roles: { coordinator: { model: "Any", thinking: "high" } } },
-    { roles: { unknownRole: { model: "claude/opus" }, worker: { model: "google/neon" } } },
-    { roles: { researcher: { model: "google/neon" } } }, // google/neon is not valid for researcher
+    { roles: { unknownRole: { model: "claude/opus" }, worker: { model: "agy/neon" } } },
+    { roles: { researcher: { model: "agy/neon" } } }, // agy/neon is not valid for researcher
     { roles: { coordinator: { model: "claude/opus", thinking: "minimal" } } }, // minimal is not valid for claude
     { roles: { worker: { model: "evil/cmd;rm" } } },
-    { roles: { worker: { model: "google/neon", thinking: "turbo" } } },
-    { roles: { worker: { model: "google/neon", extra: "bad" } } },
-    { roles: { worker: { model: "google/neon" } }, extraTop: 1 },
+    { roles: { worker: { model: "agy/neon", thinking: "turbo" } } },
+    { roles: { worker: { model: "agy/opus", thinking: "xhigh" } } },
+    { roles: { researcher: { model: "agy/sonnet", thinking: "max" } } },
+    { roles: { worker: { model: "agy/neon", extra: "bad" } } },
+    { roles: { worker: { model: "agy/neon" } }, extraTop: 1 },
     { roles: { worker: { model: "copilot/bad model!" } } },
     { roles: { worker: { model: `copilot/${"a".repeat(80)}` } } },
     protoPoison,
   ];
 
   // Build an oversized list with >MAX_FAVORITES valid distinct entries interleaved with damaged ones.
+  // The valid entries come from the role catalog, so a change of the catalog keeps the list valid.
   const allValidDistinct = [];
-  const levels = ["low", "medium", "high", "xhigh", "max"];
-  for (const coord of ["claude/opus", "claude/fable", "codex/sol", "codex/astra"]) {
-    for (const lvl of levels) {
+  for (const coord of ROLES.find((r) => r.id === "coordinator").models.filter((m) => m !== "Any")) {
+    for (const lvl of thinkingLevelsFor(coord).filter((l) => l !== "Any")) {
       allValidDistinct.push({ roles: { coordinator: { model: coord, thinking: lvl } } });
     }
   }
-  for (const lvl of ["low", "medium", "high", "xhigh"]) {
-    allValidDistinct.push({ roles: { coordinator: { model: "google/neon", thinking: lvl } } });
-  }
+  // The cap check below means something only when the valid favorites exceed the cap.
+  assert.ok(allValidDistinct.length > MAX_FAVORITES, `${allValidDistinct.length} valid favorites do not exceed the cap ${MAX_FAVORITES}`);
   const oversizedFavorites = [
     ...damagedEntries,
     ...allValidDistinct,
@@ -440,37 +443,69 @@ test("a damaged or oversized favorites value does not break the panel and never 
   });
 });
 
-test("saved agy/neon space sets and favorites map to google/neon on read, clamp max to xhigh, and collapse duplicates", () => {
+// Saved user data holds both Neon labels: google/neon (Pi) and agy/neon (the agy harness).
+// A read must keep each label, its thinking level and every reviewer slot.
+test("saved space sets and favorites with google/neon and agy/neon keep each label, thinking level and reviewer slot on read", () => {
+  const bothNeon = {
+    coordinator: { model: "google/neon", thinking: "xhigh" },
+    worker: { model: "agy/neon", thinking: "max" },
+    reviewer: { model: "google/neon", thinking: "high" },
+    reviewer2: { model: "agy/neon", thinking: "max" },
+  };
+  const googleOnly = { worker: { model: "google/neon", thinking: "low" } };
   const store = new Map([
-    [spaceKey("s1"), {
-      version: 1,
-      roles: {
-        worker: { model: "agy/neon", thinking: "max" },
-        reviewer: { model: "agy/neon", thinking: "high" },
-        reviewer2: { model: "google/neon", thinking: "low" },
-        reviewer3: { model: "claude/opus" },
-      },
-    }],
-    [FAVORITES_KEY, {
-      version: 1,
-      favorites: [
-        { roles: { worker: { model: "agy/neon", thinking: "max" }, reviewer: { model: "agy/neon", thinking: "low" }, reviewer2: { model: "google/neon", thinking: "high" } } },
-        { roles: { worker: { model: "google/neon", thinking: "xhigh" }, reviewer: { model: "google/neon", thinking: "low" } } },
-      ],
-    }],
+    [spaceKey("s-neon"), { version: 1, roles: structuredClone(bothNeon) }],
+    [FAVORITES_KEY, { version: 1, favorites: [{ roles: structuredClone(bothNeon) }, { roles: structuredClone(googleOnly) }] }],
   ]);
   const shared = (key) => store.get(key);
 
-  assert.deepEqual(readSpaceRoles(shared, "s1"), {
-    worker: { model: "google/neon", thinking: "xhigh" },
-    reviewer: { model: "google/neon", thinking: "high" },
-    reviewer2: { model: "claude/opus" },
-  });
+  assert.deepEqual(readSpaceRoles(shared, "s-neon"), bothNeon);
 
   const favorites = readFavorites(shared);
-  assert.equal(favorites.length, 1);
-  assert.deepEqual(favorites[0].roles, {
-    worker: { model: "google/neon", thinking: "xhigh" },
-    reviewer: { model: "google/neon", thinking: "low" },
-  });
+  assert.equal(favorites.length, 2);
+  assert.deepEqual(favorites[0].roles, bothNeon);
+  assert.deepEqual(favorites[1].roles, googleOnly);
+
+  // The role lists offer google/neon directly before agy/neon wherever they offer both.
+  for (const role of ROLES) {
+    const g = role.models.indexOf("google/neon");
+    const a = role.models.indexOf("agy/neon");
+    if (g === -1 && a === -1) continue;
+    assert.ok(g !== -1 && a === g + 1, `${role.id}: google/neon must come directly before agy/neon`);
+  }
+});
+
+test("a saved favorite with codex/astra minimal migrates the worker to Any and survives starring another set", () => {
+  const legacyAstra = {
+    coordinator: { model: "codex/astra", thinking: "high" },
+    worker: { model: "codex/astra", thinking: "minimal" },
+  };
+  const migratedAstra = {
+    coordinator: { model: "codex/astra", thinking: "high" },
+    worker: { model: "codex/astra" },
+  };
+  const otherSet = {
+    worker: { model: "codex/astra", thinking: "low" },
+  };
+  const store = new Map([
+    [FAVORITES_KEY, { version: 1, favorites: [{ roles: structuredClone(legacyAstra) }] }],
+  ]);
+  const shared = (key) => store.get(key);
+  const setShared = (key, value) => store.set(key, value);
+
+  const firstRead = readFavorites(shared);
+  assert.deepEqual(firstRead.map((f) => f.roles), [migratedAstra]);
+
+  toggleFavorite(shared, setShared, otherSet);
+
+  const secondRead = readFavorites(shared);
+  assert.deepEqual(secondRead.map((f) => f.roles), [otherSet, migratedAstra]);
+});
+
+test("a JSON-parsed favorite with codex/astra minimal and an unknown __proto__ role is rejected whole", () => {
+  const damaged = JSON.parse(
+    '{"roles":{"worker":{"model":"codex/astra","thinking":"minimal"},"__proto__":null}}',
+  );
+  const store = new Map([[FAVORITES_KEY, { version: 1, favorites: [damaged] }]]);
+  assert.deepEqual(readFavorites((key) => store.get(key)), []);
 });

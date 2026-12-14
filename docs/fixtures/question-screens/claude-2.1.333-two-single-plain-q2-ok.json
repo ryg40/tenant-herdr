@@ -1,0 +1,62 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.333",
+  "columns": null,
+  "origin": "A short copy of the dialog part of a real Claude Code 2.1.333 screen of the sandbox qguard (2026-11-30), with a rule of 60 cells; the width of the terminal is not recorded. The options have no descriptions.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red"
+          },
+          {
+            "label": "Blue"
+          }
+        ]
+      },
+      {
+        "question": "Pick a size?",
+        "header": "Size",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Small"
+          },
+          {
+            "label": "Medium"
+          },
+          {
+            "label": "Large"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    2
+  ],
+  "keys": [
+    "2",
+    "3",
+    "enter"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 1
+  },
+  "form": null,
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────\n←  ☒ Color  ☐ Size  ✔ Submit  →\n\nPick a size?\n\n❯ 1. Small\n  2. Medium\n  3. Large\n  4. Type something.\n────────────────────────────────────────────────────────────\n  5. Chat about this\n\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel"
+  }
+}

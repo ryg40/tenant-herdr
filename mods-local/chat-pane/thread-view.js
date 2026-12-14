@@ -20,7 +20,7 @@ import {
   renderThreadImages,
   splitSentImages,
 } from "./folded-view.js";
-import { classifyPickedQuestionCard, questionAnswerSummary } from "./question-card.js";
+import { cardOutcomeLabel, cardQuestion, classifyPickedQuestionCard, questionAnswerSummary } from "./question-card.js";
 import { formatToolToggleLabel } from "./render.js";
 import {
   DIFF_PREVIEW_LINES,
@@ -1200,14 +1200,15 @@ export function renderPickedThreadRow(t, mono, fm, row, {
       if (mode === "answered") {
         const disclosureKey = row.disclosureKey || row.item.itemKey;
         const isOpen = Boolean(openQuestions?.has(disclosureKey));
-        const summaryText = questionAnswerSummary(row.item.question);
+        const question = cardQuestion(row.item.question);
+        const summaryText = questionAnswerSummary(question);
         const hm = formatHm(row.item.endedAt ?? row.item.startedAt);
         const qCard = isOpen ? renderQuestionCard(t, fm, row.item, { generation, questionCtx, mono }) : null;
         let summaryRow = h_flex().id(`fh-q-ans-head-${disclosureKey}`).min_w(0)
           .min_h(28).ml(-8).px(8).py(2).gap(8).items_center()
           .rounded(9)
           .tooltip(isOpen ? "Click to fold answered question" : "Click to inspect options and answer")
-          .child(div().flex_none().text_size(13).font_semibold().text_color(c.strong).child("You answered"))
+          .child(div().flex_none().text_size(13).font_semibold().text_color(c.strong).child(cardOutcomeLabel(question) ?? "You answered"))
           .when(Boolean(summaryText), (el) => el.child(
             div().flex_1().min_w(0).truncate().text_size(13).text_color(c.mutedForeground).child(summaryText),
           ))

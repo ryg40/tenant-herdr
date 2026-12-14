@@ -4,6 +4,34 @@
 // Start / coordinator runner. No herdr or gpui-kit imports so Node tests can run it directly.
 // Each mod gets its own instance of this module: the mods share the run lock through shared storage.
 
+import {
+  CLAUDE_OFFERED_LEVELS,
+  OFFERED_LEVELS,
+  accountsLine,
+  emptyTable,
+  familyProvider,
+  followedRowOf,
+  isTableLabel,
+  parseTableField,
+  rowMeta,
+  rowTooltip,
+  tableAnswered,
+  tableChoiceMarks,
+  tableChoiceName,
+  tableChoiceRow,
+  tableChoiceTooltip,
+  tableGroups,
+  tableLabelParts,
+  tableRowOf,
+  tableStatusLine,
+  usableTable,
+  startRefusalOf,
+  tableRolesOf,
+  tableLookupLine,
+} from "./role-set-table.js";
+
+export { isTableLabel, followedRowOf, tableRowOf, usableTable, tableStatusLine, startRefusalOf, tableRolesOf, tableLookupLine, OFFERED_LEVELS, CLAUDE_OFFERED_LEVELS } from "./role-set-table.js";
+
 export const DEFAULT_HELPER = "herdr-role-set";
 export const FALLBACK_HELPER = ".local/bin/herdr-role-set";
 export const MODELS_TIMEOUT_MS = 10000;
@@ -29,6 +57,8 @@ export const COORDINATOR_TOKEN_MAX = 300000;
 export const COORDINATOR_TOKEN_WARN = 240000;
 export const COORDINATOR_TOKEN_CRIT = 300000;
 export const RUN_IN_PROGRESS_MESSAGE = "a run is still in progress";
+export const OTHER_SPACE_MESSAGE = "The dry run answered for another space";
+export const NO_KNOWN_REFUSAL_MESSAGE = "Start is off: the dry run gave no known start check";
 export const COORDINATOR_BUSY_MESSAGE = "A role-set run is already in progress";
 export const MAX_ERROR_LINE_LEN = 140;
 export const MAX_CLEARED_TERMINALS = 64;
@@ -72,31 +102,41 @@ export const ROLES = [
   {
     id: "coordinator",
     label: "Coordinator",
-    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon"],
+    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon", "agy/neon", "agy/opus"],
   },
   {
     id: "researcher",
     label: "Researcher / Scout",
-    models: ["Any", "claude/sonnet", "claude/haiku", "codex/luna", "codex/terra"],
+    models: ["Any", "claude/sonnet", "claude/haiku", "codex/luna", "codex/terra", "agy/sonnet"],
   },
   {
     id: "worker",
     label: "Worker",
-    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon"],
+    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon", "agy/neon", "agy/opus"],
   },
   {
     id: "reviewer",
     label: "Reviewer",
-    models: ["Any", "claude/sonnet", "claude/opus", "codex/sol", "codex/astra", "codex/terra", "codex/luna", "google/neon"],
+    models: ["Any", "claude/sonnet", "claude/opus", "codex/sol", "codex/astra", "codex/terra", "codex/luna", "google/neon", "agy/neon", "agy/opus", "agy/sonnet"],
   },
 ];
 
 export const THINKING = {
   claude: ["Any", "low", "medium", "high", "xhigh", "max"],
   codex: ["Any", "minimal", "low", "medium", "high", "xhigh", "max"],
+  agy: ["Any", "low", "medium", "high", "xhigh", "max"],
   // Pi offers only these levels for google-ai-ultra/gemini-4-neon (the same list as the helper herdr-role-set).
   google: ["Any", "low", "medium", "high", "xhigh"],
   copilot: ["Any", ...KNOWN_THINKING_LEVELS],
+};
+
+// Per-model overrides where a model offers fewer levels than its provider (agy Claude slugs end at high).
+// codex/astra is gpt-6.3-astra since Pi 1.10.0: it rejects reasoning effort none and minimal,
+// so it starts at low (the same list as the helper herdr-role-set).
+export const MODEL_THINKING = {
+  "codex/astra": ["Any", "low", "medium", "high", "xhigh", "max"],
+  "agy/opus": ["Any", "low", "medium", "high"],
+  "agy/sonnet": ["Any", "low", "medium", "high"],
 };
 
 export const PALETTE = {
@@ -158,6 +198,16 @@ export const PALETTE = {
       swatchBg: "#2f4a37",
       swatchBorder: "#5ca674",
     },
+    agy: {
+      bg: "#2c394c",
+      border: "#557cb3",
+      activeBorder: "#6b93cc",
+      name: "#e4ecf6",
+      val: "#9ec0f2",
+      dot: "#6a9be0",
+      swatchBg: "#2f425c",
+      swatchBorder: "#6591cf",
+    },
     google: {
       bg: "#263f3d",
       border: "#4a9690",
@@ -189,6 +239,17 @@ export const PALETTE = {
 };
 
 const ROLE_BY_ID = new Map(ROLES.map((r) => [r.id, r]));
+
+/** Every fixed model label of the window (the old labels), each one time: the keys of `table.labels`. */
+export const FIXED_LABELS = [...new Set(ROLES.flatMap((r) => r.models).filter((m) => m !== "Any"))];
+const FIXED_LABEL_SET = new Set(FIXED_LABELS);
+// The harness that the helper starts for the provider of a fixed label (`map_label` of tenant-pi).
+const PROVIDER_HARNESS = { claude: "claude", codex: "pi", google: "pi", agy: "agy" };
+/**
+ * The harness of each fixed label. A `table.labels` entry must name this harness, and its row too: an entry
+ * that does not fit its label is ignored (the label then keeps its exact model).
+ */
+export const FIXED_LABEL_HARNESS = Object.fromEntries(FIXED_LABELS.map((label) => [label, PROVIDER_HARNESS[providerOf(label)] ?? null]));
 
 export function roleById(id) {
   return ROLE_BY_ID.get(id) ?? null;
@@ -227,13 +288,148 @@ export function providerOf(model) {
   const slash = model.indexOf("/");
   if (slash <= 0) return "any";
   const prefix = model.slice(0, slash);
-  return prefix === "claude" || prefix === "codex" || prefix === "google" || prefix === "copilot" ? prefix : "any";
+  return prefix === "claude" || prefix === "codex" || prefix === "agy" || prefix === "google" || prefix === "copilot" ? prefix : "any";
 }
 
 export function displayModelName(model) {
   if (typeof model !== "string" || !model) return "Any";
   if (model.startsWith(COPILOT_PREFIX)) return model.slice(COPILOT_PREFIX.length);
+  const table = tableLabelParts(model);
+  if (table) return table.name;
   return model;
+}
+
+/**
+ * The name that the window shows for a saved choice: the row name of a table label, or of an old fixed label
+ * that follows a row of this machine's table (`table.labels` of the helper); else `displayModelName`.
+ */
+export function choiceName(entry, machineModels = null) {
+  if (!entry?.model) return "Any";
+  return tableChoiceName(entry, machineModels) ?? displayModelName(entry.model);
+}
+
+/** The tooltip of a saved choice with a table meaning (`role-set-table.js`), or null for the present text. */
+export function choiceTooltip(entry, machineModels = null, { rowProblem = true } = {}) {
+  return tableChoiceTooltip(entry, machineModels, { fixed: FIXED_LABEL_SET.has(entry?.model), rowProblem });
+}
+
+/** The marks of a saved choice on its tile: `{ account, problem, fixed }` (`tableChoiceMarks`). */
+export function choiceMarks(entry, machineModels = null) {
+  return tableChoiceMarks(entry, machineModels, { fixed: FIXED_LABEL_SET.has(entry?.model) });
+}
+
+/** The provider key of the color of a saved choice: the family of its row, else the provider of its label. */
+export function choiceProvider(entry, machineModels = null) {
+  const row = tableChoiceRow(entry, machineModels, { fixed: FIXED_LABEL_SET.has(entry?.model) });
+  return row ? familyProvider(row.family) : providerOf(entry?.model);
+}
+
+/** The families of the rows of a usable table, in the order of the popover, each with its color key; else `[]`. */
+export function tableFamilies(machineModels = null) {
+  return tableGroups(machineModels).map((group) => ({ family: group.family, provider: familyProvider(group.family) }));
+}
+
+/** The row label that a saved choice shows as in a popover: its own model, or the row that an old label follows. */
+export function choiceListModel(entry, machineModels = null) {
+  if (!entry?.model) return "Any";
+  if (!FIXED_LABEL_SET.has(entry.model)) return entry.model;
+  return followedRowOf(entry.model, entry.thinking, machineModels)?.label ?? entry.model;
+}
+
+/**
+ * The saved choice that each listed model stands for, as `Map<list model, slot index>` over `choices` in slot
+ * order: each choice at its own model, then a saved old label at the row that it follows, unless another choice
+ * holds that row already (the row saved as a table label, or an earlier old label that follows it). Such an old
+ * label keeps a line of its own, so each saved choice has one line and a click removes that choice and no other
+ * (`toggleReviewer` finds the same one).
+ */
+export function reviewerRowOwners(choices, machineModels = null) {
+  const list = Array.isArray(choices) ? choices : [];
+  const owners = new Map();
+  list.forEach((c, i) => {
+    if (typeof c?.model === "string") owners.set(c.model, i);
+  });
+  list.forEach((c, i) => {
+    const listed = choiceListModel(c, machineModels);
+    if (!owners.has(listed)) owners.set(listed, i);
+  });
+  return owners;
+}
+
+/**
+ * The model list of a role popover, as data for both looks. `choices`: the saved entries of the role (each
+ * reviewer slot for the reviewer). `machine`: the machine name of the space, null for this computer.
+ * Returns `{ notice, loading, accounts, items }`:
+ * - `notice`: the status line of the table (`tableStatusLine`), or null.
+ * - `loading`: the first `--models` answer still runs; the popover shows the notice and no list.
+ * - `accounts`: the read-only accounts line of a usable table, or null.
+ * - `items`, in order: `Any`; each saved choice that the list does not hold (a table label with no row on this
+ *   machine, marked `not available` once the helper answered; an old label that follows no row of a usable table,
+ *   marked `fixed`; an old label whose row stands for another saved choice, `reviewerRowOwners`); with a usable
+ *   table a heading per family and its rows in table order, else the fixed models of
+ *   the role; then the Copilot heading, a saved Copilot key that the machine no longer offers, and the live models.
+ * An item is `{ type: "model" | "saved" | "heading", model, name, meta, family, provider, tip, problem, pickable,
+ * mark, error, copilot }`; `saved` items are selected choices, `heading` items have only `family` and `provider`.
+ */
+export function roleModelList(roleOrId, choices = [], machineModels = null, { machine = null } = {}) {
+  const role = typeof roleOrId === "string" ? roleById(roleOrId) : roleOrId;
+  const notice = tableStatusLine(machineModels, machine);
+  if (!role || notice?.loading) return { notice, loading: Boolean(notice?.loading), accounts: null, items: [] };
+  const table = usableTable(machineModels);
+  const saved = (Array.isArray(choices) ? choices : []).filter((c) => typeof c?.model === "string" && c.model !== "Any");
+  const items = [{ type: "model", model: "Any", name: "Any", provider: "any", pickable: true }];
+  const owners = reviewerRowOwners(saved, machineModels);
+  saved.forEach((c, i) => {
+    if (isTableLabel(c.model) && !tableRowOf(c.model, machineModels)) {
+      const lost = isModelUnavailable(c.model, machineModels);
+      items.push({ type: "saved", model: c.model, name: displayModelName(c.model), provider: "any", mark: lost ? "not available" : null, error: lost, tip: choiceTooltip(c, machineModels) ?? c.model });
+    } else if (table && FIXED_LABEL_SET.has(c.model)) {
+      const row = followedRowOf(c.model, c.thinking, machineModels);
+      if (!row) {
+        items.push({ type: "saved", model: c.model, name: c.model, provider: providerOf(c.model), mark: "fixed", error: false, tip: choiceTooltip(c, machineModels) });
+      } else if (owners.get(row.label) !== i) {
+        // The row stands for another saved choice: this old label keeps its own line, with the look of its row.
+        items.push({ type: "saved", model: c.model, name: c.model, meta: rowMeta(row), family: row.family, provider: familyProvider(row.family), problem: row.problem, error: false, tip: choiceTooltip(c, machineModels) });
+      }
+    }
+  });
+  if (table) {
+    for (const group of tableGroups(machineModels)) {
+      const provider = familyProvider(group.family);
+      items.push({ type: "heading", family: group.family, provider });
+      for (const row of group.rows) {
+        // A row that needs a level and lists none that the window offers cannot be picked.
+        const pickable = offeredLevelsFor(row.label, machineModels).length > 0;
+        items.push({
+          type: "model",
+          model: row.label,
+          name: row.name,
+          meta: rowMeta(row),
+          family: row.family,
+          provider,
+          problem: row.problem,
+          pickable,
+          tip: pickable ? rowTooltip(row) : `No level of the window list. ${rowTooltip(row)}`,
+        });
+      }
+    }
+  } else {
+    for (const model of role.models) {
+      if (model !== "Any") items.push({ type: "model", model, name: model, provider: providerOf(model), pickable: true });
+    }
+  }
+  const copilot = copilotModelsOf(machineModels);
+  const lostCopilot = saved.filter((c) => isValidCopilotModel(c.model) && isModelUnavailable(c.model, machineModels));
+  if (copilot.length || lostCopilot.length) {
+    items.push({ type: "heading", family: "copilot", provider: "copilot" });
+    for (const c of lostCopilot) {
+      items.push({ type: "saved", model: c.model, name: displayModelName(c.model), provider: "copilot", mark: "not available", error: true, tip: `${c.model} — not available on this machine`, copilot: true });
+    }
+    for (const model of copilot) {
+      items.push({ type: "model", model, name: displayModelName(model), provider: "copilot", pickable: true, tip: model, copilot: true });
+    }
+  }
+  return { notice, loading: false, accounts: accountsLine(machineModels), items };
 }
 
 export function copilotModelsOf(machineModels) {
@@ -241,20 +437,58 @@ export function copilotModelsOf(machineModels) {
   return machineModels.models;
 }
 
+/**
+ * The models that a role offers for a new pick: with a usable model table on the machine, `Any`, every row
+ * of the table (for every role, in table order) and the Copilot models; else the fixed list and the Copilot
+ * models, as before the table.
+ */
 export function modelsForRole(roleOrId, machineModels = null) {
   const role = typeof roleOrId === "string" ? roleById(roleOrId) : roleOrId;
   if (!role) return [];
   const copilot = copilotModelsOf(machineModels);
-  return copilot.length ? [...role.models, ...copilot] : [...role.models];
+  const table = usableTable(machineModels);
+  const base = table ? ["Any", ...table.rows.map((row) => row.label)] : role.models;
+  return copilot.length ? [...base, ...copilot] : [...base];
 }
 
+/**
+ * True when a pick of `model` for `role` is allowed: a fixed label of the role (a saved one keeps working,
+ * and the helper accepts it), a row of the machine's usable table, or a Copilot model of the machine.
+ */
+export function isAllowedModel(roleOrId, model, machineModels = null) {
+  const role = typeof roleOrId === "string" ? roleById(roleOrId) : roleOrId;
+  if (!role || typeof model !== "string") return false;
+  if (role.models.includes(model)) return true;
+  if (isTableLabel(model)) return Boolean(tableRowOf(model, machineModels));
+  return copilotModelsOf(machineModels).includes(model);
+}
+
+/**
+ * A saved Copilot key that the machine no longer offers, or a saved table label that the machine's answer
+ * does not list (no row, no table file, a table that is not valid, or a helper with no table). Before the
+ * machine's `--models` answer, nothing is unavailable.
+ */
 export function isModelUnavailable(model, machineModels = null) {
+  if (isTableLabel(model)) return tableAnswered(machineModels) && !tableRowOf(model, machineModels);
   if (!isValidCopilotModel(model)) return false;
   if (!machineModels || !machineModels.known) return false;
   return !copilotModelsOf(machineModels).includes(model);
 }
 
+/**
+ * The thinking list of a model. A table label: the levels of its row that the window knows (`Any` first,
+ * unless the row needs a level); with no row, every known level, so a saved level stays.
+ */
 export function thinkingLevelsFor(model, machineModels = null) {
+  if (typeof model === "string" && Object.prototype.hasOwnProperty.call(MODEL_THINKING, model)) {
+    return MODEL_THINKING[model];
+  }
+  if (isTableLabel(model)) {
+    const row = tableRowOf(model, machineModels);
+    if (!row) return THINKING.copilot;
+    const levels = row.levels.filter((level) => KNOWN_THINKING_SET.has(level));
+    return row.needsLevel ? levels : ["Any", ...levels];
+  }
   const provider = providerOf(model);
   if (provider === "copilot") {
     if (machineModels && machineModels.known && Array.isArray(machineModels.thinking)) {
@@ -263,6 +497,57 @@ export function thinkingLevelsFor(model, machineModels = null) {
     return THINKING.copilot;
   }
   return THINKING[provider] ?? ["Any"];
+}
+
+const OFFERED_SET = new Set(OFFERED_LEVELS);
+const CLAUDE_OFFERED_SET = new Set(CLAUDE_OFFERED_LEVELS);
+
+function offeredSetFor(model, machineModels) {
+  if (typeof model !== "string") return OFFERED_SET;
+  if (model.startsWith("claude/")) return CLAUDE_OFFERED_SET;
+  return isTableLabel(model) && tableRowOf(model, machineModels)?.family === "claude" ? CLAUDE_OFFERED_SET : OFFERED_SET;
+}
+
+/** The levels of a model that the window offers: `thinkingLevelsFor` cut to `OFFERED_LEVELS` (Claude: and `max`). */
+export function offeredLevelsFor(model, machineModels = null) {
+  const offered = offeredSetFor(model, machineModels);
+  return thinkingLevelsFor(model, machineModels).filter((level) => level === "Any" || offered.has(level));
+}
+
+/**
+ * True when the window offers `level` for this choice: one of `offeredLevelsFor` (the levels that this model,
+ * row or Copilot list takes, cut to the offered words). `Any` is never marked.
+ */
+export function isOfferedLevel(model, level, machineModels = null) {
+  return level === "Any" || offeredLevelsFor(model, machineModels).includes(level);
+}
+
+/**
+ * The thinking list of a saved choice in a popover: the offered levels, then a saved level outside them,
+ * which stays selected and shows marked (`levelText`) so a person sees it; it is never dropped.
+ */
+export function thinkingChoicesFor(entry, machineModels = null) {
+  const levels = offeredLevelsFor(entry?.model, machineModels);
+  const saved = entry?.thinking;
+  return typeof saved === "string" && saved !== "Any" && !levels.includes(saved) ? [...levels, saved] : levels;
+}
+
+/** The text of a level: a saved level that the window does not offer for this model ends with `*`. */
+export function levelText(model, level, machineModels = null) {
+  return isOfferedLevel(model, level, machineModels) ? level : `${level}*`;
+}
+
+/** The note of a saved level outside the offered list of this choice, or null. It names the offered levels. */
+export function levelNote(entry, machineModels = null) {
+  const level = entry?.thinking;
+  if (typeof level !== "string" || isOfferedLevel(entry.model, level, machineModels)) return null;
+  const row = isTableLabel(entry.model) ? tableRowOf(entry.model, machineModels) : null;
+  if (row && !row.levels.includes(level)) {
+    return `Saved level ${level}: not in the row ${row.name}. The helper refuses it; pick a level of the row.`;
+  }
+  const offered = offeredLevelsFor(entry.model, machineModels).filter((l) => l !== "Any");
+  const list = offered.length ? offered.join(", ") : "no level";
+  return `Saved level ${level}: the window offers ${list} for this choice. The saved level stays and still starts when the model takes it.`;
 }
 
 /** Shared-state key for one space, preserving the app's space id (with remote machine prefix). */
@@ -376,22 +661,18 @@ export function sanitizeRoles(raw, machineModels = null) {
 
 function cleanRoleEntry(role, entry, machineModels) {
   if (!role || !entry || typeof entry !== "object") return null;
-  let model = entry.model;
+  const model = entry.model;
   if (typeof model !== "string" || model === "Any") return null;
-  let thinking = entry.thinking;
-  // Saved agy/neon entries map to google/neon on read; max becomes xhigh (google ends at xhigh).
-  if (model === "agy/neon") {
-    model = "google/neon";
-    if (thinking === "max") thinking = "xhigh";
-  }
   const isFixed = role.models.includes(model);
   const isCopilot = !isFixed && isValidCopilotModel(model);
-  if (!isFixed && !isCopilot) return null;
+  const isTable = !isFixed && !isCopilot && isTableLabel(model);
+  if (!isFixed && !isCopilot && !isTable) return null;
   const item = { model };
-  const unavailable = isCopilot && isModelUnavailable(model, machineModels);
-  const levels = unavailable ? THINKING.copilot : thinkingLevelsFor(model, machineModels);
-  if (typeof thinking === "string" && thinking !== "Any" && levels.includes(thinking)) {
-    item.thinking = thinking;
+  // A table label and a Copilot key keep each known level word, whatever the machine lists now: the live
+  // lists (the row, the Copilot levels of `--models`) decide only what is offered for a new pick.
+  const levels = isCopilot || isTable ? THINKING.copilot : thinkingLevelsFor(model, machineModels);
+  if (typeof entry.thinking === "string" && entry.thinking !== "Any" && levels.includes(entry.thinking)) {
+    item.thinking = entry.thinking;
   }
   return item;
 }
@@ -415,15 +696,23 @@ function withReviewerChoices(clean, choices, machineModels = null) {
  * Multiselect of the Reviewer row: "Any" clears every reviewer slot; a chosen model is removed
  * (the later slots move up); a new model takes the next free slot, with no thinking level.
  * With four slots filled, a new model changes nothing.
+ * `owner` binds the click to what its line showed at render: the saved model that held the line (a removal of that
+ * choice only, while it still holds the line), or `null` (an add only). Without it, the click toggles as it finds.
  */
-export function toggleReviewer(roles, model, machineModels = null) {
+export function toggleReviewer(roles, model, machineModels = null, { owner } = {}) {
   const clean = sanitizeRoles(roles, machineModels);
   const choices = REVIEWER_SLOTS.map((key) => clean[key]).filter(Boolean);
   if (typeof model !== "string" || model === "Any") return withReviewerChoices(clean, [], machineModels);
-  const at = choices.findIndex((c) => c.model === model);
+  // A click removes the choice of its line (`reviewerRowOwners`): the choice saved as `model`, else the first saved
+  // old label that follows the row `model` and shows as it, unless another choice holds that row.
+  const at = reviewerRowOwners(choices, machineModels).get(model) ?? -1;
+  if (owner !== undefined) {
+    // The line changed its owner since render (a newer models answer maps the labels in another way): nothing.
+    if (owner !== null ? (at === -1 || choices[at].model !== owner) : at !== -1) return clean;
+  }
   if (at !== -1) return withReviewerChoices(clean, choices.filter((_c, i) => i !== at), machineModels);
   if (choices.length >= MAX_REVIEWERS) return clean;
-  if (!modelsForRole("reviewer", machineModels).includes(model)) return clean;
+  if (!isAllowedModel("reviewer", model, machineModels)) return clean;
   return withReviewerChoices(clean, [...choices, { model }], machineModels);
 }
 
@@ -443,17 +732,22 @@ export function writeSpaceRoles(setSharedFn, spaceId, roles, machineModels = nul
 
 /**
  * Sets the model of one role. For `reviewer` it sets slot 1; "Any" empties slot 1 and the later
- * slots move up. Slots 2 to 4 change only through `toggleReviewer`.
+ * slots move up. Slots 2 to 4 change only through `toggleReviewer`. A pick that the list of
+ * `machineModels` does not offer (a click on a list drawn from an older answer) changes nothing.
  */
 export function setRoleModel(roles, roleId, model, machineModels = null) {
   const next = sanitizeRoles(roles, machineModels);
   const role = roleById(roleId);
   if (!role) return next;
-  const allowed = modelsForRole(role, machineModels);
-  if (typeof model !== "string" || model === "Any" || !allowed.includes(model)) {
+  if (typeof model !== "string" || model === "Any") {
     delete next[roleId];
     return sanitizeRoles(next, machineModels);
   }
+  if (!isAllowedModel(role, model, machineModels)) return next;
+  // A click on the model that is set now changes nothing: its saved level stays, also one outside the lists. A
+  // saved old label shows as the row that it follows, so a click on that row keeps the old label too.
+  if (next[roleId]?.model === model) return next;
+  if (next[roleId] && choiceListModel(next[roleId], machineModels) === model) return next;
   const prevThinking = next[roleId]?.thinking;
   const levels = thinkingLevelsFor(model, machineModels);
   const entry = { model };
@@ -468,27 +762,30 @@ export function setRoleThinking(roles, roleId, thinking, machineModels = null) {
   const next = sanitizeRoles(roles, machineModels);
   const current = next[roleId];
   if (!current?.model) return next;
+  // A click on the level that is set now changes nothing: a saved level outside the list stays saved, and a
+  // row that needs a level keeps it.
+  if (thinking === current.thinking) return next;
   if (isModelUnavailable(current.model, machineModels)) return next;
   const levels = thinkingLevelsFor(current.model, machineModels);
-  if (typeof thinking !== "string" || thinking === "Any" || !levels.includes(thinking)) {
-    next[roleId] = { model: current.model };
-    return next;
-  }
-  next[roleId] = { model: current.model, thinking };
+  // Only a level that the newest list offers is set. A level that it no longer offers (a click on a list drawn from
+  // an older answer) changes nothing; only an `Any` that it offers clears the level. A row that needs a level (agy)
+  // offers no Any, so Any keeps the level that is set.
+  if (typeof thinking !== "string" || !levels.includes(thinking)) return next;
+  next[roleId] = thinking === "Any" ? { model: current.model } : { model: current.model, thinking };
   return next;
 }
 
-export function formatRoleValue(entry) {
+export function formatRoleValue(entry, machineModels = null) {
   if (!entry?.model) return "Any";
-  const name = displayModelName(entry.model);
-  return entry.thinking ? `${name} · ${entry.thinking}` : name;
+  const name = choiceName(entry, machineModels);
+  return entry.thinking ? `${name} · ${levelText(entry.model, entry.thinking, machineModels)}` : name;
 }
 
 /** One line for the Reviewer row: slot 1, and "+N" for the other filled slots. */
 export function formatReviewerValue(roles, machineModels = null) {
   const choices = reviewerChoices(roles, machineModels);
   if (!choices.length) return "Any";
-  const first = formatRoleValue(choices[0]);
+  const first = formatRoleValue(choices[0], machineModels);
   return choices.length > 1 ? `${first} +${choices.length - 1}` : first;
 }
 
@@ -661,9 +958,9 @@ function formatHandoffFailure(result) {
 export const MAX_HANDOFF_COMMAND_LEN = 1000;
 
 // The whole form that `handoff_command()` of the helper builds. A coordinator follows any text after
-// the arguments as a note of the owner, so nothing else may stand there. The names of the harnesses
-// and of the roles are the helper's: a new one must not stop the copy, so only their shape is checked.
-// The level is a known word, so no one-word note passes as it.
+// the arguments as a note of the owner, so nothing else may stand there. An agy target holds its level
+// in the model. The names of the harnesses and of the roles are the helper's: a new one must not stop
+// the copy, so only their shape is checked. The level is a known word, so no one-word note passes as it.
 const HANDOFF_COMMAND = (() => {
   const name = "[a-z][a-z0-9-]*";
   const model = "[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*";
@@ -1095,13 +1392,32 @@ export function formatCoordinatorNotification(outcome, { machine = null } = {}) 
 
 /**
  * Parses the untrusted stdout and exit result of `herdr-role-set --models`.
- * Returns `{ ok, status, known, models, thinking, error }`.
+ * Returns `{ ok, status, known, models, thinking, error, table }`.
  * Unknown providers in `providers` are ignored; model ids are validated against
  * `copilot/[A-Za-z0-9._-]{1,64}`, deduplicated and capped at 64; thinking levels
  * are filtered to known panel level names (excluding `off`).
+ * `table` is the model table of the machine (`role-set-table.js`, `parseTableField`): it is read from
+ * the one JSON line also when the Copilot listing failed (exit 1), and it is `unsupported` for a helper
+ * whose answer has no `table` field.
  */
 export function parseModelsOutput(result) {
   const parsed = parseSingleJsonLine(result?.stdout);
+  return { ...parseCopilotModels(result, parsed), table: modelsTableOf(result, parsed) };
+}
+
+// The table is read only from an answer that the contract names: exit 0 with `ok: true`, or exit 1 with
+// `ok: false` (a failed Copilot listing). Exit 2 (bad input) and an envelope that contradicts itself are not read.
+function modelsTableOf(result, parsed) {
+  if (parsed.ok && parsed.value.version === 1) {
+    const listed = result?.code === 0 && parsed.value.ok === true;
+    const copilotFailed = result?.code === 1 && parsed.value.ok === false;
+    if (listed || copilotFailed) return parseTableField(parsed.value.table, FIXED_LABEL_HARNESS);
+  }
+  if (isUnknownOptionResult(result, parsed)) return emptyTable("unsupported");
+  return emptyTable("error", "Could not read the model table");
+}
+
+function parseCopilotModels(result, parsed) {
   if (!result || result.code !== 0) {
     if (isUnknownOptionResult(result, parsed)) {
       return { ok: false, status: "unsupported", known: true, models: [], thinking: [], error: null };
@@ -1227,6 +1543,14 @@ export function parseCoordinatorTokensOutput(result) {
 
 let sharedRunner = null;
 let nextRunnerId = 0;
+
+// A dry-run answer without its raw `table_roles` and `start_refusal`: the runner keeps only their checked values.
+function withoutTableFields(value) {
+  const out = { ...value };
+  delete out.table_roles;
+  delete out.start_refusal;
+  return out;
+}
 
 function emptySync() {
   return { open: false, needsRefresh: false, spaceId: null, key: null, helper: null, reachable: true, owner: null, previewEpoch: 0 };
@@ -1366,12 +1690,9 @@ export function sharedRoleSetRunner(options) {
 
 /**
  * Single-flight controller for helper dry-run previews and Start executions.
- * Operations belong to the runner (module scope) rather than any single view task:
- * the lock is held until the helper finishes (or expires past `timeout + grace` on a
- * monotonic clock if a view close or hot reload stranded its JS settlement), an
- * active-run record is mirrored into shared storage so reloaded instances honor
- * in-flight runs, queued previews stay bound to their requesting view and never
- * dispatch after shared ownership is lost, and state is strictly isolated per space id.
+ * Each operation holds the local and shared locks until it settles or its monotonic
+ * timeout + grace expires. A reload can keep this runner without closing the old view
+ * or settling its exec promise. Closing a view cancels its queued work, not its lock.
  */
 function defaultSleep(ms) {
   if (typeof globalThis.setTimeout === "function") {
@@ -1401,6 +1722,7 @@ export class RoleSetRunner {
     this.pendingModels = null;
     this.pendingCoordinatorTokens = [];
     this._lastCoordinatorTokensAt = new Map();
+    this._recovering = new Set();
     this.states = new Map();
     this.coordinatorTokens = new Map();
     this._localPreviewEpochs = new Map();
@@ -1409,6 +1731,11 @@ export class RoleSetRunner {
     this._handoffCopied = null; // { spaceId, key, kind } of the last press that copied text
     this._spaceStartTokens = new Map();
     this.modelsByMachine = new Map();
+    // Per machine key: `{ sig, turn, status, error }` of the last answered model table; `turn` grows when an answer
+    // differs. A failed read does not change it: the Start gate keeps the last table that the helper answered.
+    this._tableTurns = new Map();
+    // Each `<machine key>\n<helper>` whose helper gave a table field (`--models`) or a refusal field (dry run).
+    this._tableFieldHelpers = new Set();
     this.lastSync = emptySync();
     this.lastModelsSync = emptyModelsSync();
     this.version = 0;
@@ -1547,6 +1874,10 @@ export class RoleSetRunner {
     return current !== null && current.token === token && this._isLiveRecord(current);
   }
 
+  _ownsRun(token) {
+    return this._liveInFlight()?.token === token && this._ownsSharedRun(token);
+  }
+
   _renewRunForFallback(token) {
     const live = this._liveInFlight();
     if (!live || live.token !== token) return false;
@@ -1559,11 +1890,7 @@ export class RoleSetRunner {
   }
 
   _liveInFlight() {
-    if (!this.inFlight) return null;
-    if (this.inFlight.ownerClosed && !this._isLiveRecord(this.inFlight)) {
-      return null;
-    }
-    return this.inFlight;
+    return this._isLiveRecord(this.inFlight) ? this.inFlight : null;
   }
 
   _liveExternalRun() {
@@ -1575,45 +1902,39 @@ export class RoleSetRunner {
   }
 
   _pruneStaleLocal() {
-    if (this.inFlight && this.inFlight.ownerClosed && !this._isLiveRecord(this.inFlight)) {
-      const staleToken = this.inFlight.token;
-      const staleSpaceId = this.inFlight.spaceId;
-      const staleKind = this.inFlight.kind;
-      const staleMachine = this.inFlight.machine;
-      this.inFlight = null;
-      this.pendingDryRun = null;
-      this.pendingModels = null;
-      this.pendingCoordinatorTokens = [];
-      if (staleKind === "dry-run" && staleSpaceId && this.states.get(staleSpaceId)?.status === "checking") {
-        this.states.delete(staleSpaceId);
-      }
-      if (staleKind === "models") {
-        const mKey = machineKey(staleMachine);
-        const entry = this.modelsByMachine.get(mKey);
-        if (entry?.loading) {
-          this.modelsByMachine.set(mKey, { ...entry, loading: false });
-        }
-      }
-      return staleToken;
+    if (!this.inFlight || this._liveInFlight()) return false;
+    const { token, kind, spaceId, machine, requestKey, panelSync } = this.inFlight;
+    this.inFlight = null;
+    this._clearSharedRun(token);
+    if (kind === "dry-run" && this.states.get(spaceId)?.status === "checking") {
+      this.states.delete(spaceId);
+    } else if (kind === "models") {
+      const key = machineKey(machine);
+      const entry = this.modelsByMachine.get(key);
+      if (entry?.loading) this.modelsByMachine.set(key, { ...entry, loading: false });
     }
-    return null;
+    // Allow one recovery per kind, machine and helper until a call settles. After that,
+    // keep the normal poll interval and the same panel change triggers as a failed reply.
+    if (requestKey && !this._recovering.has(requestKey)) {
+      this._recovering.add(requestKey);
+      if (kind === "coordinator-tokens") this._lastCoordinatorTokensAt.delete(requestKey);
+      if (panelSync) panelSync.expired = true; // a replacement view can refresh the lost request
+    }
+
+    // The old promise may never drain the queue. Resume current requests under a new
+    // token, but never take the lock from another runner or replay a closed panel.
+    if (this._liveExternalRun()) {
+      this._discardPending();
+      return true;
+    }
+    const next = this._takeNextPending();
+    if (next) this._drainQueue(next, { deferFirstEmit: true });
+    return true;
   }
 
-  /**
-   * Clears any expired, future-dated, absurdly old, or malformed shared-storage run record
-   * (e.g. left behind by a hot reload or earlier process) or an orphaned in-flight lock whose
-   * dispatching view closed and whose `timeout + grace` elapsed.
-   * Returns true if a stale lock was cleared.
-   */
+  /** Clears expired local runs even without close(), and stale or malformed shared records. */
   pruneStale() {
-    let cleared = false;
-    const staleLocalToken = this._pruneStaleLocal();
-    if (staleLocalToken !== null) {
-      this.lastSync = emptySync();
-      this.lastModelsSync = emptyModelsSync();
-      this._clearSharedRun(staleLocalToken);
-      cleared = true;
-    }
+    let cleared = this._pruneStaleLocal();
     if (typeof this.shared === "function") {
       const raw = this.shared(ACTIVE_RUN_KEY);
       if (raw !== null && raw !== undefined) {
@@ -1642,7 +1963,6 @@ export class RoleSetRunner {
     let changed = false;
     if (this.inFlight && this.inFlight.owner === owner) {
       this.inFlight.owner = null;
-      this.inFlight.ownerClosed = true;
     }
     if (this.pendingDryRun && this.pendingDryRun.owner === owner) {
       this.pendingDryRun = null;
@@ -1670,10 +1990,36 @@ export class RoleSetRunner {
     if (changed) this._emitChange();
   }
 
+  /** How often the model table of a machine changed in this runner: a preview of an older turn is run again. */
+  _tableTurn(machine) {
+    return this._tableTurns.get(machineKey(machine))?.turn ?? 0;
+  }
+
+  // Notes the table of a `--models` answer. A failed read says nothing about the table, so only an answered table
+  // counts; the first answer of a machine starts at turn 0.
+  _noteTable(mKey, table) {
+    if (!table || table.status === "error" || table.status === "idle") return;
+    const sig = JSON.stringify(table);
+    const prev = this._tableTurns.get(mKey);
+    const fact = { sig, status: table.status, error: table.error ?? null };
+    if (!prev) this._tableTurns.set(mKey, { ...fact, turn: 0 });
+    else if (prev.sig !== sig) this._tableTurns.set(mKey, { ...fact, turn: prev.turn + 1 });
+  }
+
+  // A helper that gave a table field or a refusal field once is held to the Start gate of the table: its dry run
+  // must give a known `start_refusal` of this space. A helper that never gave one keeps the Start of before.
+  _noteTableFields(machine, helper) {
+    this._tableFieldHelpers.add(`${machineKey(machine)}\n${helper}`);
+  }
+
+  _gaveTableFields(machine, helper) {
+    return this._tableFieldHelpers.has(`${machineKey(machine)}\n${helper}`);
+  }
+
   modelsForMachine(machine) {
     const entry = this.modelsByMachine.get(machineKey(machine));
     if (!entry) {
-      return { status: "idle", known: false, loading: false, models: [], thinking: [], error: null };
+      return { status: "idle", known: false, loading: false, models: [], thinking: [], error: null, table: emptyTable("idle") };
     }
     return entry;
   }
@@ -1888,6 +2234,8 @@ export class RoleSetRunner {
   stateFor(space, roles, { reachable = true } = {}) {
     let base = this._previewStateFor(space, roles, { reachable });
     if (!space || !reachable) return base;
+    const current = base.status === "ok" && !base.stale;
+    base = { ...base, startRefusal: this._startRefusal(space, base), tableRoles: current ? (base.tableRoles ?? null) : null };
     const copied = this._handoffCopied;
     if (copied?.spaceId === space.id && !base.stale && copied.key === buildSetJson(space, roles)) {
       if (copied.kind === "role-models") {
@@ -1917,7 +2265,40 @@ export class RoleSetRunner {
     if (this.isBusy()) return false;
     const st = this._previewStateFor(space, roles, { reachable });
     if (st.status === "error" || st.status === "checking" || st.status === "busy" || st.stale || st.missingHelper || st.unreachable) return false;
+    if (this._startRefusal(space, st)) return false;
     return true;
+  }
+
+  /**
+   * Why Start is off for this set, or null. The gate fails closed on what is known:
+   * - While the last answered model table of the machine is not valid, the helper refuses each Start, also of old
+   *   labels: Start is off whatever a preview says. A failed `--models` read is no answer and keeps that table; so
+   *   does an answer with no table field of a helper that gave table fields before.
+   * - Else the `start_refusal` of the current preview of this space and set. A helper that gave a table or refusal
+   *   field must give a known one: with no known `null`, Start is off.
+   * Null is no promise: a real Start can still fail. Copy does not read this.
+   */
+  _startRefusal(space, st) {
+    const table = this._tableTurns.get(machineKey(space?.machine ?? null));
+    if (table?.status === "invalid") return `Start is off: the model table is not valid: ${table.error || "the helper gives no cause"}`;
+    if (st?.status !== "ok" || st.stale) return null;
+    if (st.refusalKnown) return st.refusal ?? null;
+    return st.refusalRequired ? NO_KNOWN_REFUSAL_MESSAGE : null;
+  }
+
+  _discardPending() {
+    this._discardModels();
+    this._discardPreview();
+    this.pendingCoordinatorTokens = [];
+  }
+
+  // A discarded request must not prevent the next sync. Keep records of completed requests.
+  _discardModels() {
+    if (this._takeCurrentPendingModels()?.fromPanel) this.lastModelsSync = emptyModelsSync();
+  }
+
+  _discardPreview() {
+    if (this._takeCurrentPendingDryRun()?.fromPanel) this.lastSync = emptySync();
   }
 
   _isPendingCurrent(queued) {
@@ -1953,12 +2334,28 @@ export class RoleSetRunner {
     return this._isPendingModelsCurrent(queued) ? queued : null;
   }
 
-  _coordinatorTokensDueKey(machine, helper) {
-    return `${machineKey(machine)}\0${helper}`;
+  _requestKey(kind, machine, helper) {
+    return `${kind}\0${machineKey(machine)}\0${helper}`;
+  }
+
+  _takeNextPending(previous = null) {
+    // A repeat panel read must not pass a poll that waited for the first one.
+    const panel = this._isPendingModelsCurrent(this.pendingModels) ? this.pendingModels : this.pendingDryRun;
+    if (panel?.fromPanel && this._recovering.has(this._requestKey(panel.kind, panel.space.machine, panel.helper))) {
+      const poll = this._takeCurrentPendingCoordinatorTokens();
+      if (poll) return poll;
+    }
+    const models = this._takeCurrentPendingModels();
+    if (models && (previous?.kind !== "models" || models.space.id !== previous.space.id
+      || models.helper !== previous.helper || !models.fromPanel)) return models;
+    const preview = this._takeCurrentPendingDryRun();
+    if (preview && (previous?.kind !== "dry-run" || preview.space.id !== previous.space.id
+      || preview.key !== previous.key || preview.helper !== previous.helper)) return preview;
+    return this._takeCurrentPendingCoordinatorTokens();
   }
 
   _isCoordinatorTokensDue(machine, helper, intervalMs) {
-    const key = this._coordinatorTokensDueKey(machine, helper);
+    const key = this._requestKey("coordinator-tokens", machine, helper);
     const last = this._lastCoordinatorTokensAt.get(key);
     if (last === undefined) return true;
     const now = this.now();
@@ -2003,7 +2400,7 @@ export class RoleSetRunner {
   /**
    * Periodic all-spaces coordinator token refresh (called on a timer while the sidebar shows
    * full rows, never in the compact rail under 160 px). Runs one `--coordinator-tokens` call per
-   * ready machine through the single-flight runner, at most once per `intervalMs` per
+   * ready machine through the single-flight runner, normally once per `intervalMs` per
    * `(machine, helper)`, and never concurrently with Start, dry-run, `--models`, or `--coordinator`.
    * When `isReady(machine)` is given, eligibility is checked before queueing/dispatch, again
    * before dispatching queued work, and again before applying a reply.
@@ -2016,16 +2413,13 @@ export class RoleSetRunner {
     intervalMs = COORDINATOR_TOKENS_INTERVAL_MS,
     isReady = null,
   }) {
-    if (this._pruneStaleLocal() !== null) {
-      this.lastSync = emptySync();
-      this.lastModelsSync = emptyModelsSync();
-    }
     if (!enabled) {
       if (this.pendingCoordinatorTokens.length) {
         this.pendingCoordinatorTokens = owner === null
           ? []
           : this.pendingCoordinatorTokens.filter((entry) => entry.owner !== owner);
       }
+      this._pruneStaleLocal();
       return null;
     }
     const resolvedHelper = helper || DEFAULT_HELPER;
@@ -2035,6 +2429,7 @@ export class RoleSetRunner {
           || this._isCoordinatorTokensTargetReady(entry.machine, isReady),
       );
     }
+    this._pruneStaleLocal();
     if (this._liveExternalRun()) return null;
     const due = [];
     const seen = new Set();
@@ -2063,10 +2458,7 @@ export class RoleSetRunner {
 
   requestCoordinatorTokens({ machines = [null], helper = DEFAULT_HELPER, owner = null, isReady = null }) {
     if (this._liveExternalRun()) return null;
-    if (this._pruneStaleLocal() !== null) {
-      this.lastSync = emptySync();
-      this.lastModelsSync = emptyModelsSync();
-    }
+    this._pruneStaleLocal();
     const resolvedHelper = helper || DEFAULT_HELPER;
     const tasks = [];
     const seen = new Set();
@@ -2087,6 +2479,20 @@ export class RoleSetRunner {
     return this._drainQueue(first);
   }
 
+  _pruneForPanel(open, space, reachable, helper, target) {
+    // Either sync can be the first call at expiry. Drop obsolete panel work before draining.
+    if (!this.inFlight || this._liveInFlight()) return;
+    const stale = (task) => !reachable || task.helper !== helper || (space && task.space.id !== space.id);
+    if (this.pendingModels?.fromPanel && (!open || !space || stale(this.pendingModels))) this._discardModels();
+    const preview = this.pendingDryRun;
+    if (preview?.fromPanel) {
+      // With the panel closed syncModels has no space or roles. Check the queued set itself.
+      const wanted = target ?? this._previewTarget(preview.space, preview.roles, open, reachable);
+      if (stale(preview) || preview.key !== wanted.key || (!open && !wanted.needsRefresh)) this._discardPreview();
+    }
+    this._pruneStaleLocal();
+  }
+
   /**
    * Called from render when panel visibility or active space may have changed.
    * Triggers `--models` ONLY when the panel opens for a space or when the space /
@@ -2095,10 +2501,7 @@ export class RoleSetRunner {
    */
   syncModels({ open, space, helper, reachable = true, owner = null }) {
     const resolvedHelper = helper || DEFAULT_HELPER;
-    if (this._pruneStaleLocal() !== null) {
-      this.lastSync = emptySync();
-      this.lastModelsSync = emptyModelsSync();
-    }
+    this._pruneForPanel(open, space, reachable, resolvedHelper);
     const external = this._liveExternalRun();
     if (!open || !space) {
       this.lastModelsSync = { open: false, spaceId: space?.id ?? null, helper: resolvedHelper, reachable, owner };
@@ -2109,6 +2512,7 @@ export class RoleSetRunner {
       return null;
     }
     const changed = !this.lastModelsSync.open
+      || (this.lastModelsSync.expired && this.lastModelsSync.owner !== owner)
       || this.lastModelsSync.spaceId !== space.id
       || this.lastModelsSync.helper !== resolvedHelper
       || this.lastModelsSync.reachable !== reachable;
@@ -2124,10 +2528,7 @@ export class RoleSetRunner {
   requestModels({ space, helper = DEFAULT_HELPER, owner = null }, { fromPanel = false } = {}) {
     if (!space) return null;
     if (this._liveExternalRun()) return null;
-    if (this._pruneStaleLocal() !== null && !fromPanel) {
-      this.lastSync = emptySync();
-      this.lastModelsSync = emptyModelsSync();
-    }
+    this._pruneStaleLocal();
     const resolvedHelper = helper || DEFAULT_HELPER;
     const task = { kind: "models", space, helper: resolvedHelper, fromPanel, owner };
     if (this.inFlight !== null) {
@@ -2137,56 +2538,54 @@ export class RoleSetRunner {
     return this._drainQueue(task, { deferFirstEmit: fromPanel });
   }
 
-  /**
-   * Called from render when panel state or active space/set may have changed.
-   * Triggers a dry run ONLY when the panel opens or when the space/set/helper changes
-   * while open — never on unchanged re-renders.
-   */
-  syncPanel({ open, space, roles, helper, reachable = true, owner = null }) {
-    const resolvedHelper = helper || DEFAULT_HELPER;
-    if (this._pruneStaleLocal() !== null) {
-      this.lastSync = emptySync();
-      this.lastModelsSync = emptyModelsSync();
-    }
-    const external = this._liveExternalRun();
-    if (!space) {
-      this.lastSync = { open: false, needsRefresh: false, spaceId: null, key: null, helper: resolvedHelper, reachable, owner, previewEpoch: 0 };
-      this.pendingDryRun = null;
-      return null;
-    }
+  _previewTarget(space, roles, open, reachable) {
+    if (!space) return { key: null, previewEpoch: 0, needsRefresh: false, refreshTable: false };
     const previewEpoch = this._previewEpoch(space.id);
     const st = this.states.get(space.id);
-    const key = previewEpoch > 0 || open ? buildSetJson(space, roles) : null;
-    if (key !== null) {
-      this._cancelHandoffWatchIfKeyChanged(space.id, key);
-      this._clearHandoffFailureIfKeyChanged(space.id, key);
-    }
-    const needsRefresh = previewEpoch > 0 && (
+    // A preview made before the model table of its machine changed (a break or a repair seen through another
+    // space) runs again, also with the panel closed: its refusal and lookup are those of the older table.
+    const tableMoved = st?.status === "ok" && typeof st.tableTurn === "number" && st.tableTurn !== this._tableTurn(space.machine);
+    const key = previewEpoch > 0 || open || tableMoved ? buildSetJson(space, roles) : null;
+    const refreshTable = tableMoved && st.key === key;
+    const needsRefresh = refreshTable || (previewEpoch > 0 && (
       !st
       || (st.previewEpoch ?? 0) !== previewEpoch
       || st.key !== key
       || st.status === "checking"
       || Boolean(st.refreshFailed)
       || (reachable && st.unreachable)
-    );
-    if (!open && !needsRefresh) {
-      this.lastSync = { open: false, needsRefresh: false, spaceId: space.id, key: null, helper: resolvedHelper, reachable, owner, previewEpoch };
+    ));
+    return { key, previewEpoch, refreshTable, needsRefresh };
+  }
+
+  /** Refresh on panel changes and when the coordinator or model table invalidates a closed preview. */
+  syncPanel({ open, space, roles, helper, reachable = true, owner = null }) {
+    const resolvedHelper = helper || DEFAULT_HELPER;
+    const target = this._previewTarget(space, roles, open, reachable);
+    this._pruneForPanel(open, space, reachable, resolvedHelper, target);
+    const { key, previewEpoch, refreshTable, needsRefresh } = target;
+    if (key !== null) {
+      this._cancelHandoffWatchIfKeyChanged(space.id, key);
+      this._clearHandoffFailureIfKeyChanged(space.id, key);
+    }
+    if (!space || (!open && !needsRefresh)) {
+      this.lastSync = { open: false, needsRefresh: false, spaceId: space?.id ?? null, key: null, helper: resolvedHelper, reachable, owner, previewEpoch };
       this.pendingDryRun = null;
       return null;
     }
-    if (external) {
-      return null;
-    }
+    if (this._liveExternalRun()) return null;
     const sameTarget = this.lastSync.spaceId === space.id
+      && !(this.lastSync.expired && this.lastSync.owner !== owner)
       && this.lastSync.key === key
       && this.lastSync.helper === resolvedHelper
       && this.lastSync.reachable === reachable
       && this.lastSync.previewEpoch === previewEpoch;
-    if (!open && this.lastSync.open && sameTarget) {
+    if (!open && this.lastSync.open && sameTarget && !refreshTable) {
       this.lastSync = { open: false, needsRefresh: true, spaceId: space.id, key, helper: resolvedHelper, reachable, owner, previewEpoch };
       return null;
     }
-    const changed = (open ? !this.lastSync.open : !this.lastSync.needsRefresh) || !sameTarget;
+    // A moved preview runs once: the run sets it `checking`, and its answer carries the turn of now.
+    const changed = (open ? !this.lastSync.open : !this.lastSync.needsRefresh) || !sameTarget || refreshTable;
     if (!changed) return null;
     this.lastSync = { open: Boolean(open), needsRefresh: Boolean(!open && needsRefresh), spaceId: space.id, key, helper: resolvedHelper, reachable, owner, previewEpoch };
     if (!reachable) {
@@ -2210,10 +2609,7 @@ export class RoleSetRunner {
   requestDryRun({ space, roles, helper = DEFAULT_HELPER, owner = null }, { force = false, fromPanel = false } = {}) {
     if (!space) return null;
     if (this._liveExternalRun()) return null;
-    if (this._pruneStaleLocal() !== null && !fromPanel) {
-      this.lastSync = emptySync();
-      this.lastModelsSync = emptyModelsSync();
-    }
+    this._pruneStaleLocal();
     const cleanRoles = sanitizeRoles(roles);
     const resolvedHelper = helper || DEFAULT_HELPER;
     const key = buildSetJson(space, cleanRoles);
@@ -2238,7 +2634,7 @@ export class RoleSetRunner {
     return this._drainQueue(task, { deferFirstEmit: fromPanel });
   }
 
-  async _drainQueue(first, { deferFirstEmit = false } = {}) {
+  async _drainQueue(first, { deferFirstEmit = false, onSettled = null } = {}) {
     let current = first;
     let activeToken = null;
     let deferEmit = deferFirstEmit;
@@ -2248,23 +2644,23 @@ export class RoleSetRunner {
         const isCoordinatorTokens = current.kind === "coordinator-tokens";
         const targetMachine = isCoordinatorTokens ? (current.machine ?? null) : (current.space?.machine ?? null);
         if (isCoordinatorTokens && !this._isCoordinatorTokensTargetReady(targetMachine, current.isReady)) {
-          current = this._takeCurrentPendingModels()
-            ?? this._takeCurrentPendingDryRun()
-            ?? this._takeCurrentPendingCoordinatorTokens();
+          current = this._takeNextPending();
           continue;
         }
         const token = this._nextToken();
         activeToken = token;
         const startedAt = this.now();
+        const requestKey = this._requestKey(current.kind, targetMachine, current.helper);
         this.inFlight = {
           token,
-          kind: isCoordinatorTokens ? "coordinator-tokens" : (isModels ? "models" : "dry-run"),
+          kind: current.kind,
+          requestKey,
           spaceId: isCoordinatorTokens ? null : current.space.id,
           machine: targetMachine,
           helper: current.helper,
           key: isModels || isCoordinatorTokens ? null : current.key,
           owner: current.owner ?? null,
-          ownerClosed: false,
+          panelSync: current.fromPanel ? (isModels ? this.lastModelsSync : this.lastSync) : null,
           startedAt,
           timeout: isCoordinatorTokens
             ? COORDINATOR_TOKENS_TIMEOUT_MS
@@ -2272,7 +2668,7 @@ export class RoleSetRunner {
           grace: lockGraceFor(targetMachine),
         };
         if (isCoordinatorTokens) {
-          this._lastCoordinatorTokensAt.set(this._coordinatorTokensDueKey(targetMachine, current.helper), startedAt);
+          this._lastCoordinatorTokensAt.set(requestKey, startedAt);
         }
         this._writeSharedRun(this.inFlight);
         if (isModels) {
@@ -2281,11 +2677,11 @@ export class RoleSetRunner {
           if (prev) {
             this.modelsByMachine.set(mKey, { ...prev, loading: true });
           } else {
-            this.modelsByMachine.set(mKey, { status: "idle", known: false, loading: true, models: [], thinking: [], error: null });
+            this.modelsByMachine.set(mKey, { status: "idle", known: false, loading: true, models: [], thinking: [], error: null, table: emptyTable("idle") });
           }
         } else if (!isCoordinatorTokens) {
           const previewEpoch = this._previewEpoch(current.space.id);
-          current = { ...current, previewEpoch };
+          current = { ...current, previewEpoch, tableTurn: this._tableTurn(current.space.machine) };
           if (this._handoffCopied?.spaceId === current.space.id) this._handoffCopied = null;
           this.states.set(current.space.id, {
             key: current.key,
@@ -2307,40 +2703,14 @@ export class RoleSetRunner {
         } else {
           await this._executeDryRun(current, token);
         }
-        if (this.inFlight?.token !== token) return;
+        if (!this._ownsRun(token)) return;
+        this._recovering.delete(requestKey);
         this._emitChange();
-        if (!this._ownsSharedRun(token)) {
-          this.pendingDryRun = null;
-          this.pendingModels = null;
-          this.pendingCoordinatorTokens = [];
-          current = null;
-          break;
-        }
-        const nextModels = this._takeCurrentPendingModels();
-        if (nextModels && (!isModels || nextModels.space.id !== current.space.id || nextModels.helper !== current.helper || !nextModels.fromPanel)) {
-          current = nextModels;
-          continue;
-        }
-        const nextDryRun = this._takeCurrentPendingDryRun();
-        if (nextDryRun && (isModels || isCoordinatorTokens || nextDryRun.space.id !== current.space.id || nextDryRun.key !== current.key || nextDryRun.helper !== current.helper)) {
-          current = nextDryRun;
-          continue;
-        }
-        const nextTokens = this._takeCurrentPendingCoordinatorTokens();
-        if (nextTokens) {
-          current = nextTokens;
-          continue;
-        }
-        current = null;
+        if (!this._ownsRun(token)) return;
+        current = this._takeNextPending(current);
       }
     } finally {
-      if (activeToken !== null && this.inFlight?.token === activeToken) {
-        this.inFlight = null;
-        this._clearSharedRun(activeToken);
-        this._emitChange();
-      } else if (activeToken !== null) {
-        this._clearSharedRun(activeToken);
-      }
+      if (activeToken !== null) this._finishRun(activeToken, onSettled);
     }
   }
 
@@ -2356,6 +2726,11 @@ export class RoleSetRunner {
       );
       if (this.inFlight?.token !== token) return;
       const parsed = parseModelsOutput(result);
+      const answeredTable = ["ok", "none", "invalid"].includes(parsed.table?.status);
+      // An answer with no table field (`unsupported`) of a helper that gave table fields before proves no repair:
+      // like a failed read, it keeps the last answered table. Only an answered table replaces it.
+      if (answeredTable || !this._gaveTableFields(space?.machine ?? null, helper)) this._noteTable(mKey, parsed.table);
+      if (answeredTable) this._noteTableFields(space?.machine ?? null, helper);
       this.modelsByMachine.set(mKey, {
         status: parsed.status,
         known: parsed.known,
@@ -2363,6 +2738,7 @@ export class RoleSetRunner {
         models: parsed.models,
         thinking: parsed.thinking,
         error: parsed.error,
+        table: parsed.table,
       });
     } catch (err) {
       if (this.inFlight?.token !== token) return;
@@ -2374,6 +2750,7 @@ export class RoleSetRunner {
         models: [],
         thinking: [],
         error: missing ? `${helper} not found` : errorText(err),
+        table: emptyTable("error", "Could not read the model table"),
       });
     }
   }
@@ -2400,7 +2777,7 @@ export class RoleSetRunner {
     }
   }
 
-  async _executeDryRun({ space, helper, key, previewEpoch = 0 }, token) {
+  async _executeDryRun({ space, helper, key, previewEpoch = 0, tableTurn = 0 }, token) {
     try {
       const result = await execHelper(
         this.exec,
@@ -2412,14 +2789,41 @@ export class RoleSetRunner {
       if (this.inFlight?.token !== token) return;
       const parsed = parseLastJsonLine(result.stdout);
       if (result.code === 0 && parsed.ok && parsed.value.ok === true) {
+        const hasField = (name) => Object.prototype.hasOwnProperty.call(parsed.value, name);
+        if (hasField("start_refusal") || hasField("table_roles")) this._noteTableFields(space.machine ?? null, helper);
+        const tableAware = this._gaveTableFields(space.machine ?? null, helper);
+        // An answer is a preview of this set only when its `space` is the sent space. A helper of the table must give
+        // it: no `space`, another space or a `space` that is no string is no match. A helper from before the table
+        // keeps the rule of before: only a `space` that it gives can name another space.
+        const sentSpace = JSON.parse(key).space;
+        const otherSpace = tableAware ? parsed.value.space !== sentSpace : hasField("space") && parsed.value.space !== sentSpace;
+        if (otherSpace && tableAware) {
+          // With a helper of the table, such an answer (also one with no `space`) gives this space nothing: no text,
+          // no readiness, no token count, and no refusal or `null`. Start stays off until a matching preview.
+          this.states.set(space.id, {
+            key,
+            previewEpoch,
+            status: "error",
+            preview: "",
+            ready: false,
+            error: OTHER_SPACE_MESSAGE,
+            unreachable: false,
+            missingHelper: false,
+            refreshFailed: previewEpoch > 0,
+          });
+          return;
+        }
         const preview = typeof parsed.value.preview === "string" ? parsed.value.preview.trim() : "";
         const launchCount = Array.isArray(parsed.value.launch) ? parsed.value.launch.length : 0;
         // A set whose only effect is the role models notice to the live coordinator is a real action too.
         // So is a handoff command: the press copies it.
-        // An answer that names another space gives no command.
-        const otherSpace = typeof parsed.value.space === "string" && parsed.value.space !== JSON.parse(key).space;
+        // A helper from before the table keeps its answer as before; one for another space still gives no command,
+        // no role models text, no refusal and no lookup.
         const handoffCommand = otherSpace ? null : handoffCommandOf(parsed.value);
         const roleModelsText = otherSpace ? null : roleModelsTextOf(parsed.value);
+        // The table fields of a helper that has them.
+        const refusal = otherSpace ? { known: false, text: null } : startRefusalOf(parsed.value);
+        const tableRoles = otherSpace ? null : tableRolesOf(parsed.value, JSON.parse(key).roles, FIXED_LABEL_HARNESS);
         const ready = Boolean(parsed.value.handoff || launchCount > 0 || parsed.value.role_models === true || handoffCommand);
         if (Object.prototype.hasOwnProperty.call(parsed.value, "coordinator_tokens")) {
           const rawTokens = parsed.value.coordinator_tokens;
@@ -2442,10 +2846,17 @@ export class RoleSetRunner {
           error: null,
           unreachable: false,
           missingHelper: false,
-          dryRun: parsed.value,
+          // The answer as before the table; its table fields are read above and not kept raw.
+          dryRun: withoutTableFields(parsed.value),
           handoffCommand,
           previewHandoffCommand: handoffCommand,
           roleModelsText,
+          refusalKnown: refusal.known,
+          refusal: refusal.text,
+          // A helper of the table must give a known `start_refusal`: with none (or a bad shape), Start is off.
+          refusalRequired: tableAware,
+          tableRoles,
+          tableTurn,
         });
       } else {
         this.states.set(space.id, {
@@ -2488,7 +2899,6 @@ export class RoleSetRunner {
       machine,
       key,
       owner,
-      ownerClosed: false,
       startedAt: this.now(),
       timeout,
       grace: lockGraceFor(machine),
@@ -2496,24 +2906,26 @@ export class RoleSetRunner {
     return token;
   }
 
-  async _settleExclusiveRun(token) {
-    if (this.inFlight?.token === token) {
-      const next = this._ownsSharedRun(token)
-        ? (this._takeCurrentPendingModels() ?? this._takeCurrentPendingDryRun() ?? this._takeCurrentPendingCoordinatorTokens())
-        : null;
-      if (next) {
-        await this._drainQueue(next);
-      } else {
-        this.pendingDryRun = null;
-        this.pendingModels = null;
-        this.pendingCoordinatorTokens = [];
-        this.inFlight = null;
-        this._clearSharedRun(token);
-        this._emitChange();
-      }
-    } else {
-      this._clearSharedRun(token);
+  // Publish Start only from the final live owner, synchronously after releasing its lock.
+  _finishRun(token, onSettled) {
+    if (this.inFlight?.token !== token) return;
+    const owned = this._ownsRun(token);
+    this.inFlight = null;
+    if (!owned) {
+      this._discardPending();
+      return;
     }
+    this._clearSharedRun(token);
+    this._emitChange();
+    if (onSettled && !this.isBusy()) onSettled();
+  }
+
+  _settleExclusiveRun(token, onSettled = null) {
+    if (this._ownsRun(token)) {
+      const next = this._takeNextPending();
+      if (next) return this._drainQueue(next, { onSettled });
+    }
+    this._finishRun(token, onSettled);
   }
 
   _rejectCoordinator(status, machine, extra) {
@@ -2588,10 +3000,7 @@ export class RoleSetRunner {
    * command of the Start answer after it only when it differs and this runner still owns the run.
    */
   start({ space, roles, helper = DEFAULT_HELPER, reachable = true, owner = null, copy = null }) {
-    if (this._pruneStaleLocal() !== null) {
-      this.lastSync = emptySync();
-      this.lastModelsSync = emptyModelsSync();
-    }
+    this._pruneStaleLocal();
     if (!this.canStart(space, roles, { reachable })) return null;
     const cleanRoles = sanitizeRoles(roles);
     const resolvedHelper = helper || DEFAULT_HELPER;
@@ -2603,8 +3012,7 @@ export class RoleSetRunner {
     this._clearHandoffFailure(space.id);
     this._spaceStartTokens.set(space.id, token);
     this._handoffCopied = null;
-    const copied = this._copyHandoffCommand(space, key, previewCommand, copy) ? previewCommand : null;
-    return this._runStart({ space, helper: resolvedHelper, key, token, clickedAt, copy, copied });
+    return this._runStart({ space, helper: resolvedHelper, key, token, clickedAt, copy, previewCommand });
   }
 
   _cancelHandoffWatch(spaceId) {
@@ -2766,14 +3174,13 @@ export class RoleSetRunner {
     }
   }
 
-  async _runStart({ space, helper, key, token, clickedAt = null, copy = null, copied = null }) {
+  async _runStart({ space, helper, key, token, clickedAt = null, copy = null, previewCommand = null }) {
     const choices = () => (typeof this.shared === "function" ? buildSetJson(space, readSpaceRoles(this.shared, space.id)) : null);
     const choicesAtPress = choices();
     const epochAtPress = this._previewEpoch(space.id);
     let lateCommand = null;
     let outcome = null;
     let handoffWatch = null;
-    let startOwned = false;
     const times = { at: this.wallNow(), spaceId: space.id, machine: space.machine ?? null, retried: false, helperMs: null, settleMs: null, ok: null };
     let execStartedAt = null;
     let execEndedAt = null;
@@ -2781,6 +3188,7 @@ export class RoleSetRunner {
     let helperTimes = null;
     try {
       this._writeSharedRun(this.inFlight);
+      const copied = this._copyHandoffCommand(space, key, previewCommand, copy) ? previewCommand : null;
       this._emitChange();
       execStartedAt = this.now();
       times.beforeHelperMs = clickedAt === null ? null : Math.round(execStartedAt - clickedAt);
@@ -2797,7 +3205,7 @@ export class RoleSetRunner {
         },
       );
       execEndedAt = this.now();
-      if (this.inFlight?.token !== token) return null;
+      if (!this._ownsRun(token)) return null;
       const parsed = parseLastJsonLine(result.stdout);
       const reported = parsed.ok ? parsed.value.times : null;
       if (reported && typeof reported === "object" && !Array.isArray(reported)) helperTimes = reported;
@@ -2866,6 +3274,7 @@ export class RoleSetRunner {
       const missing = isMissingConfiguredHelper(err, helper);
       const unreachable = isUnreachableError(err);
       const error = missing ? `${helper} not found` : errorText(err);
+      if (!this._ownsRun(token)) return { ok: false, error };
       this.states.set(space.id, {
         key,
         previewEpoch: this._previewEpoch(space.id),
@@ -2880,21 +3289,17 @@ export class RoleSetRunner {
       outcome = { ok: false, error };
     } finally {
       const helperEndedAt = execEndedAt ?? this.now();
-      // A runner that lost the run to a newer one writes nothing.
-      const owned = this.inFlight?.token === token && this._ownsSharedRun(token);
-      startOwned = owned;
-      if (owned && outcome?.ok) this._copyHandoffCommand(space, key, lateCommand, copy);
-      await this._settleExclusiveRun(token);
-      if (owned && execStartedAt !== null && typeof this.setShared === "function") {
-        times.helperMs = Math.round(helperEndedAt - execStartedAt);
-        times.settleMs = Math.round(this.now() - helperEndedAt);
-        times.ok = outcome ? outcome.ok === true : null;
-        if (helperTimes) times.times = helperTimes;
-        this.setShared(LAST_START_KEY, times);
-      }
-    }
-    if (startOwned && handoffWatch) {
-      this._startHandoffWatch(handoffWatch);
+      if (outcome?.ok && this._ownsRun(token)) this._copyHandoffCommand(space, key, lateCommand, copy);
+      await this._settleExclusiveRun(token, () => {
+        if (execStartedAt !== null && typeof this.setShared === "function") {
+          times.helperMs = Math.round(helperEndedAt - execStartedAt);
+          times.settleMs = Math.round(this.now() - helperEndedAt);
+          times.ok = outcome ? outcome.ok === true : null;
+          if (helperTimes) times.times = helperTimes;
+          this.setShared(LAST_START_KEY, times);
+        }
+        if (handoffWatch) this._startHandoffWatch(handoffWatch);
+      });
     }
     return outcome;
   }

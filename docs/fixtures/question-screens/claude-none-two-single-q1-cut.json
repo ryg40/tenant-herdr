@@ -1,0 +1,68 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": null,
+  "columns": null,
+  "origin": "Made up: a cut Claude Code screen with no top rule and no tab bar.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red",
+            "description": "Warm primary"
+          },
+          {
+            "label": "Blue",
+            "description": "Cool primary"
+          }
+        ]
+      },
+      {
+        "question": "Pick a size?",
+        "header": "Size",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Small",
+            "description": "Compact"
+          },
+          {
+            "label": "Medium",
+            "description": "Standard"
+          },
+          {
+            "label": "Large",
+            "description": "Spacious"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    2
+  ],
+  "keys": [
+    "2",
+    "3",
+    "enter"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": null,
+  "expect": {
+    "ok": false,
+    "code": "screen_unrecognized"
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "Pick a color?\n\n❯ 1. Red\n  2. Blue\n  3. Type something.\n────────────────────────────────────────────────────────────\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel"
+  }
+}

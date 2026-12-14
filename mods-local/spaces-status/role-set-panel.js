@@ -219,6 +219,7 @@ export function renderRoleSetPanel({
   scrollHandle = null,
   onNaturalHeightChange = null,
   onTitleHeightChange = null,
+  tableRoles = null,
   api,
 }) {
   const {
@@ -230,26 +231,65 @@ export function renderRoleSetPanel({
     copilotModelsOf,
     isModelUnavailable,
     REVIEWER_SLOTS,
+    choiceName,
+    choiceTooltip,
+    choiceMarks,
+    choiceProvider,
+    tableFamilies,
+    tableStatusLine,
+    tableLookupLine,
+    levelText,
+    levelNote,
   } = api;
+  // A table label, or an old label that follows a row of the machine's table, shows as its row.
+  const nameOf = (e) => (typeof choiceName === "function" ? choiceName(e, machineModels) : displayModelName(e.model));
+  // A saved level that the window does not offer shows marked (`max*`), and the tooltip says why.
+  const levelOf = (e) => (typeof levelText === "function" ? levelText(e.model, e.thinking, machineModels) : e.thinking);
+  const noteOf = (e) => (typeof levelNote === "function" ? levelNote(e, machineModels) : null);
+  // The account of the row (`2`), `fixed` for an old label that keeps its fixed model, and the account problem.
+  const marksOf = (e) => (e && typeof choiceMarks === "function" ? choiceMarks(e, machineModels) : { account: null, problem: null, fixed: false });
+  const providerOfChoice = (e) => (typeof choiceProvider === "function" ? choiceProvider(e, machineModels) : providerOf(e?.model));
+  // The table lookup of the current dry run for one payload key (`table_roles`), or null.
+  const lookupOf = (key) => (tableRoles && typeof tableRoles === "object" ? (tableRoles[key] ?? null) : null);
   const reviewerInfo = (role) => {
     const choices = role.id === "reviewer" ? REVIEWER_SLOTS.map((key) => roles[key]).filter(Boolean) : null;
     const entry = choices ? (choices[0] ?? null) : (roles[role.id] ?? null);
     const all = choices ?? (entry ? [entry] : []);
+    // The reviewer slots stay dense, so choice i is the payload key REVIEWER_SLOTS[i].
+    const keys = choices ? REVIEWER_SLOTS.slice(0, choices.length) : [role.id];
     const unavailable = all.some((e) => isModelUnavailable(e?.model, machineModels));
-    const tipOf = (e) => (isModelUnavailable(e.model, machineModels)
-      ? `${e.model} — not available on this machine`
-      : (e.thinking ? `${e.model} · ${e.thinking}` : e.model));
+    // With a lookup of the dry run, its problem (or its `null`) replaces the older row problem in the tooltip too.
+    const tipOf = (e, key) => [
+      (typeof choiceTooltip === "function" ? choiceTooltip(e, machineModels, { rowProblem: !lookupOf(key) }) : null)
+        ?? (isModelUnavailable(e.model, machineModels)
+          ? `${e.model} — not available on this machine`
+          : (e.thinking ? `${e.model} · ${e.thinking}` : e.model)),
+      noteOf(e),
+      typeof tableLookupLine === "function" ? tableLookupLine(lookupOf(key)) : null,
+    ].filter(Boolean).join(" ");
     const tip = !all.length
       ? null
       : choices && choices.length > 1
-        ? choices.map((e, i) => `${i + 1}${i === 0 ? " (main)" : ""}: ${tipOf(e)}`).join(" | ") + " — council: all"
-        : tipOf(all[0]);
-    return { entry, extra: choices ? Math.max(0, choices.length - 1) : 0, unavailable, tip };
+        ? choices.map((e, i) => `${i + 1}${i === 0 ? " (main)" : ""}: ${tipOf(e, keys[i])}`).join(" | ") + " — council: all"
+        : tipOf(all[0], keys[0]);
+    const marks = marksOf(entry);
+    // The first account problem of a choice of the tile (each reviewer slot counts). The lookup of the dry run is
+    // newer: its `null` is no problem, and the row of the models answer counts only with no lookup.
+    const problem = all.map((e, i) => {
+      const lookup = lookupOf(keys[i]);
+      return lookup ? lookup.problem : marksOf(e).problem;
+    }).find(Boolean) ?? null;
+    return { entry, extra: choices ? Math.max(0, choices.length - 1) : 0, unavailable, tip, marks, problem };
   };
   const scopeText = space.machine ? `${space.machine} / ${space.name}` : space.name;
   const showLegend = hasAnyRoleSet(roles, machineModels);
   const showCopilotLegend = copilotModelsOf(machineModels).length > 0
     || Object.values(roles).some((entry) => providerOf(entry?.model) === "copilot");
+  // With a usable model table, the legend names the families of its rows.
+  const families = typeof tableFamilies === "function" ? tableFamilies(machineModels) : [];
+  // A table that is not valid shows its fault below the tiles too.
+  const tableNotice = typeof tableStatusLine === "function" ? tableStatusLine(machineModels, space.machine ?? null) : null;
+  const tableFault = tableNotice?.error ? tableNotice.text : null;
   const favList = Array.isArray(favorites)
     ? favorites
     : (!sample && typeof shared === "function" ? readFavorites(shared) : []);
@@ -294,11 +334,12 @@ export function renderRoleSetPanel({
     const dividerColor = t?.border ?? PALETTE.legendDivider;
 
     const tile = (role) => {
-      const { entry, extra, unavailable, tip } = reviewerInfo(role);
+      const { entry, extra, unavailable, tip, marks, problem } = reviewerInfo(role);
       const isOpen = openRole === role.id;
       const valColor = isOpen ? titleColor : unavailable ? errorColor : entry?.model ? mutedColor : dimColor;
       const bg = isOpen ? openBg : unavailable ? (alpha(errorColor, "14") ?? tileBg) : tileBg;
       const border = isOpen ? openBorder : unavailable ? (alpha(errorColor, "66") ?? errorColor) : tileBorder;
+      const markText = marks.account ?? (marks.fixed ? "fixed" : null);
       return v_flex()
         .id(`role-tile-${role.id}`)
         .flex_1()
@@ -319,13 +360,21 @@ export function renderRoleSetPanel({
           if (!sample && onTileMouseDown) onTileMouseDown(space, role, e, cx);
         })
         .child(
-          div()
+          h_flex()
             .min_w(0)
-            .text_size(HAIRLINE_SHAPES.fontSize.small)
-            .line_height(1.25)
-            .font_semibold()
-            .text_color(titleColor)
-            .child(role.label),
+            .items_start()
+            .justify_between()
+            .child(
+              div()
+                .min_w(0)
+                .text_size(HAIRLINE_SHAPES.fontSize.small)
+                .line_height(1.25)
+                .font_semibold()
+                .text_color(titleColor)
+                .child(role.label),
+            )
+            // The account of the row, or `fixed`: on the title line, so the value line keeps its room for the name.
+            .when(Boolean(markText) && Boolean(entry?.model), (el) => el.child(div().id(`role-tile-mark-${role.id}`).flex_none().ml(4).px(3).rounded(HAIRLINE_SHAPES.radius.chip).border_1().border_color(tileBorder).font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.label).text_color(dimColor).child(markText))),
         )
         .child(
           entry?.model
@@ -336,13 +385,16 @@ export function renderRoleSetPanel({
               .font_family(mono)
               .text_size(HAIRLINE_SHAPES.fontSize.small)
               .text_color(valColor)
-              .child(div().flex_initial().min_w(0).truncate().child(displayModelName(entry.model)))
-              .when(Boolean(entry.thinking), (el) => el.child(div().flex_none().child(` · ${entry.thinking}`)))
+              .child(div().flex_initial().min_w(0).truncate().child(nameOf(entry)))
+              .when(Boolean(entry.thinking), (el) => el.child(div().flex_none().child(` · ${levelOf(entry)}`)))
               .when(extra > 0, (el) => el.child(div().flex_none().pl(4).font_semibold().text_color(isOpen ? titleColor : mutedColor).child(`+${extra}`)))
             : div().min_w(0).truncate().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.small).text_color(valColor).child("Any"),
         )
         .when(unavailable, (el) =>
           el.child(div().min_w(0).truncate().text_size(HAIRLINE_SHAPES.fontSize.label).line_height("12px").font_medium().text_color(isOpen ? titleColor : errorColor).child("Not available")),
+        )
+        .when(!unavailable && Boolean(problem), (el) =>
+          el.child(div().id(`role-tile-problem-${role.id}`).min_w(0).truncate().text_size(HAIRLINE_SHAPES.fontSize.label).line_height("12px").font_medium().text_color(isOpen ? titleColor : errorColor).child(problem)),
         );
     };
 
@@ -519,7 +571,26 @@ export function renderRoleSetPanel({
           .child(h_flex().gap(5).items_stretch().child(tile(ROLES[0])).child(tile(ROLES[1])))
           .child(h_flex().gap(5).items_stretch().child(tile(ROLES[2])).child(tile(ROLES[3]))),
       )
-      .when(showLegend, (el) =>
+      .when(Boolean(tableFault), (el) =>
+        el.child(div().id("role-table-fault").min_w(0).px(2).text_size(HAIRLINE_SHAPES.fontSize.small).text_color(errorColor).tooltip(tableFault).child(tableFault)),
+      )
+      .when(showLegend && families.length > 0, (el) =>
+        el.child(
+          h_flex()
+            .id("role-legend-families")
+            .items_center()
+            .flex_wrap()
+            .gap(8)
+            .pt(6)
+            .px(2)
+            .border_t_1()
+            .border_color(dividerColor)
+            .children(families.map((f) => legendItem(f.family)))
+            .when(showCopilotLegend, (row) => row.child(legendItem("Copilot")))
+            .child(legendItem("Any")),
+        ),
+      )
+      .when(showLegend && families.length === 0, (el) =>
         el.child(
           h_flex()
             .items_center()
@@ -532,6 +603,7 @@ export function renderRoleSetPanel({
             .child(legendItem("Claude"))
             .child(legendItem("Codex"))
             .child(legendItem("Google"))
+            .child(legendItem("agy"))
             .when(showCopilotLegend, (row) => row.child(legendItem("Copilot")))
             .child(legendItem("Any")),
         ),
@@ -573,7 +645,7 @@ export function renderRoleSetPanel({
   const panelBorder = t?.input ?? PALETTE.panelBorder;
   const tileBg = t?.chrome ?? t?.background ?? PALETTE.providers.any.bg;
   const tileBorder = t?.input ?? PALETTE.providers.any.border;
-  const focusBorder = t?.accent ?? PALETTE.providers.google.activeBorder;
+  const focusBorder = t?.accent ?? PALETTE.providers.agy.activeBorder;
   const errorColor = t?.ansi1 ?? PALETTE.errorText;
   const titleColor = t?.foreground ?? PALETTE.panelTitle;
   const scopeColor = t?.accent ?? PALETTE.panelScope;
@@ -581,8 +653,9 @@ export function renderRoleSetPanel({
   const dividerColor = t?.border ?? PALETTE.legendDivider;
 
   const tile = (role) => {
-    const { entry, extra, unavailable, tip } = reviewerInfo(role);
-    const provider = providerOf(entry?.model);
+    const { entry, extra, unavailable, tip, marks, problem } = reviewerInfo(role);
+    const provider = providerOfChoice(entry);
+    const markText = marks.account ?? (marks.fixed ? "fixed" : null);
     const isOpen = openRole === role.id;
     const valColor = isOpen ? titleColor : unavailable ? errorColor : providerAccent(t, PALETTE, provider);
     const bg = isOpen ? (t?.selected ?? tileBg) : unavailable ? (alpha(errorColor, "1a") ?? tileBg) : tileBg;
@@ -613,10 +686,18 @@ export function renderRoleSetPanel({
           .gap(2)
           .child(div().min_w(0).truncate().text_size(10.5).font_semibold().text_color(titleColor).child(role.label))
           .child(
-            svg(isOpen ? "mods/spaces-status/chevron-up.svg" : "mods/workspace-chrome/chevron-down.svg")
-              .size(10)
+            h_flex()
               .flex_none()
-              .text_color(isOpen ? focusBorder : mutedColor),
+              .items_center()
+              .gap(3)
+              // The account of the row, or `fixed`: on the title line, so the value line keeps its room for the name.
+              .when(Boolean(markText) && Boolean(entry?.model), (el) => el.child(div().id(`role-tile-mark-${role.id}`).flex_none().px(4).rounded_full().border_1().border_color(tileBorder).font_family(mono).text_size(9).text_color(mutedColor).child(markText)))
+              .child(
+                svg(isOpen ? "mods/spaces-status/chevron-up.svg" : "mods/workspace-chrome/chevron-down.svg")
+                  .size(10)
+                  .flex_none()
+                  .text_color(isOpen ? focusBorder : mutedColor),
+              ),
           ),
       )
       .child(
@@ -628,13 +709,16 @@ export function renderRoleSetPanel({
             .font_family(mono)
             .text_size(10)
             .text_color(valColor)
-            .child(div().flex_initial().min_w(0).truncate().child(displayModelName(entry.model)))
-            .when(Boolean(entry.thinking), (el) => el.child(div().flex_none().child(` · ${entry.thinking}`)))
+            .child(div().flex_initial().min_w(0).truncate().child(nameOf(entry)))
+            .when(Boolean(entry.thinking), (el) => el.child(div().flex_none().child(` · ${levelOf(entry)}`)))
             .when(extra > 0, (el) => el.child(div().flex_none().pl(4).font_semibold().text_color(isOpen ? titleColor : mutedColor).child(`+${extra}`)))
           : div().min_w(0).truncate().font_family(mono).text_size(10).text_color(valColor).child("Any"),
       )
       .when(unavailable, (el) =>
         el.child(div().min_w(0).truncate().text_size(9.5).line_height("11px").font_medium().text_color(isOpen ? titleColor : errorColor).child("Not available")),
+      )
+      .when(!unavailable && Boolean(problem), (el) =>
+        el.child(div().id(`role-tile-problem-${role.id}`).min_w(0).truncate().text_size(9.5).line_height("11px").font_medium().text_color(isOpen ? titleColor : errorColor).child(problem)),
       );
   };
 
@@ -822,7 +906,26 @@ export function renderRoleSetPanel({
         .child(h_flex().gap(5).child(tile(ROLES[0])).child(tile(ROLES[1])))
         .child(h_flex().gap(5).child(tile(ROLES[2])).child(tile(ROLES[3]))),
     )
-    .when(showLegend, (el) =>
+    .when(Boolean(tableFault), (el) =>
+      el.child(div().id("role-table-fault").min_w(0).px(2).text_size(10.5).text_color(errorColor).tooltip(tableFault).child(tableFault)),
+    )
+    .when(showLegend && families.length > 0, (el) =>
+      el.child(
+        h_flex()
+          .id("role-legend-families")
+          .items_center()
+          .flex_wrap()
+          .gap(8)
+          .pt(4)
+          .px(2)
+          .border_t_1()
+          .border_color(dividerColor)
+          .children(families.map((f) => legendItem(f.family, f.provider)))
+          .when(showCopilotLegend, (row) => row.child(legendItem("Copilot", "copilot")))
+          .child(legendItem("Any", "any")),
+      ),
+    )
+    .when(showLegend && families.length === 0, (el) =>
       el.child(
         h_flex()
           .items_center()
@@ -835,6 +938,7 @@ export function renderRoleSetPanel({
           .child(legendItem("Claude", "claude"))
           .child(legendItem("Codex", "codex"))
           .child(legendItem("Google", "google"))
+          .child(legendItem("agy", "agy"))
           .when(showCopilotLegend, (row) => row.child(legendItem("Copilot", "copilot")))
           .child(legendItem("Any", "any")),
       ),
@@ -886,21 +990,63 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
     displayModelName,
     copilotModelsOf,
     isModelUnavailable,
+    thinkingChoicesFor,
+    levelText,
+    levelNote,
+    roleModelList,
+    choiceListModel,
+    choiceProvider,
   } = api;
   const entry = roles[role.id] ?? null;
   const selectedModel = entry?.model ?? "Any";
   const selectedUnavailable = isModelUnavailable(selectedModel, machineModels);
   const provider = providerOf(selectedModel);
   const errorColor = t?.ansi1 ?? PALETTE.errorText;
-  const selectedValColor = selectedUnavailable ? errorColor : providerAccent(t, PALETTE, provider);
+  const selectedValColor = selectedUnavailable
+    ? errorColor
+    : providerAccent(t, PALETTE, typeof choiceProvider === "function" ? choiceProvider(entry, machineModels) : provider);
+  // The list: the rows of the model table by family (or the fixed models), the saved choice that it does not hold,
+  // then Copilot. A saved old label is selected as the row that it follows.
+  const list = roleModelList(role, entry ? [entry] : [], machineModels, { machine: spaceMachine ?? null });
+  const listModel = typeof choiceListModel === "function" ? choiceListModel(entry, machineModels) : selectedModel;
+  // A click acts on what its row showed at render: a click on the selected row changes nothing, also when a newer
+  // models answer maps the saved old label to another row.
+  // A level click and the `Any` pick edit the saved choice that the popover drew: when the saved choice changed
+  // since the draw (another window), the click does nothing.
+  const isDrawnChoice = (current) => (current?.model ?? null) === (entry?.model ?? null) && (current?.thinking ?? null) === (entry?.thinking ?? null);
+  const pick = (model, shownSelected = false) => (_e, cx) => {
+    if (sample) return;
+    if (shownSelected) {
+      cx.notify();
+      return;
+    }
+    const latestModels = roleSet.modelsForMachine(spaceMachine);
+    const current = readSpaceRoles(shared, spaceId, latestModels);
+    const next = model === "Any" && !isDrawnChoice(current[role.id]) ? current : setRoleModel(current, role.id, model, latestModels);
+    // A click that changes nothing (the selected row, a row that the newer answer does not offer) writes nothing.
+    if (JSON.stringify(next) !== JSON.stringify(current)) writeSpaceRoles(setShared, spaceId, next, latestModels);
+    cx.notify();
+  };
+  const pickLevel = (level) => (_e, cx) => {
+    if (sample) return;
+    const latestModels = roleSet.modelsForMachine(spaceMachine);
+    const current = readSpaceRoles(shared, spaceId, latestModels);
+    const next = isDrawnChoice(current[role.id]) ? setRoleThinking(current, role.id, level, latestModels) : current;
+    // A level that the newest list does not offer, or a choice that changed since the draw, writes nothing.
+    if (JSON.stringify(next) !== JSON.stringify(current)) writeSpaceRoles(setShared, spaceId, next, latestModels);
+    cx.notify();
+  };
   const selectedThinking = entry?.thinking ?? "Any";
-  const thinkingLevels = provider === "any"
+  // No model: only Any. The levels offered (`thinkingChoicesFor`: low to xhigh, Claude also max), then a saved
+  // level outside them, marked. A table label has no provider color, so the check is on the model itself.
+  const noModel = selectedModel === "Any";
+  const thinkingLevels = noModel
     ? ["Any"]
     : selectedUnavailable
       ? [selectedThinking]
-      : thinkingLevelsFor(selectedModel, machineModels);
-  const copilotModels = copilotModelsOf(machineModels);
-  const hasCopilotSection = copilotModels.length > 0 || selectedUnavailable;
+      : (typeof thinkingChoicesFor === "function" ? thinkingChoicesFor(entry, machineModels) : thinkingLevelsFor(selectedModel, machineModels));
+  const levelLabel = (level) => (typeof levelText === "function" ? levelText(selectedModel, level, machineModels) : level);
+  const levelTip = (level) => (typeof levelNote === "function" ? levelNote({ model: selectedModel, thinking: level }, machineModels) : null);
   const showModelsError = machineModels?.status === "error";
 
   const popBg = t?.popover ?? PALETTE.popoverBg;
@@ -914,60 +1060,10 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
   const dimColor = t?.dim ?? PALETTE.panelScope;
 
   if (isHairline()) {
-    const modelRow = (model, i, isCopilot) => {
-      const selected = model === selectedModel;
-      const dot = providerAccent(t, PALETTE, providerOf(model));
-      const label = isCopilot ? displayModelName(model) : model;
-      return h_flex()
-        .id(`role-model-${role.id}-${i}`)
-        .h(HAIRLINE_SHAPES.rowHeight)
-        .flex_none()
-        .px(8)
-        .gap(HAIRLINE_SHAPES.gap)
-        .items_center()
-        .rounded(HAIRLINE_SHAPES.radius.panel)
-        .text_size(HAIRLINE_SHAPES.fontSize.body)
-        .cursor_pointer()
-        .when(isCopilot, (el) => el.tooltip(model))
-        .when(selected, (el) => el.bg(popSelected).text_color(fgColor).font_semibold())
-        .when(!selected, (el) => el.text_color(fgColor).hover((s) => s.bg(popHover)))
-        .on_click((_e, cx) => {
-          if (sample) return;
-          const latestModels = roleSet.modelsForMachine(spaceMachine);
-          const next = setRoleModel(readSpaceRoles(shared, spaceId, latestModels), role.id, model, latestModels);
-          writeSpaceRoles(setShared, spaceId, next, latestModels);
-          cx.notify();
-        })
-        .child(div().size(HAIRLINE_SHAPES.dot).flex_none().rounded(HAIRLINE_SHAPES.radius.dot).bg(dot))
-        .child(div().flex_1().min_w(0).truncate().child(label))
-        .when(selected, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(fgColor)));
-    };
-
-    const unavailableRow = () =>
-      h_flex()
-        .id(`role-model-${role.id}-unavailable`)
-        .h(HAIRLINE_SHAPES.rowHeight)
-        .flex_none()
-        .px(8)
-        .gap(HAIRLINE_SHAPES.gap)
-        .items_center()
-        .rounded(HAIRLINE_SHAPES.radius.card)
-        .text_size(HAIRLINE_SHAPES.fontSize.body)
-        .bg(alpha(errorColor, "14") ?? PALETTE.unavailable.bg)
-        .border_1()
-        .border_color(alpha(errorColor, "66") ?? errorColor)
-        .text_color(errorColor)
-        .font_medium()
-        .tooltip(`${selectedModel} — not available on this machine`)
-        .child(div().size(HAIRLINE_SHAPES.dot).flex_none().rounded(HAIRLINE_SHAPES.radius.dot).bg(errorColor))
-        .child(div().flex_1().min_w(0).truncate().child(displayModelName(selectedModel)))
-        .child(div().flex_none().text_size(HAIRLINE_SHAPES.fontSize.label).text_color(errorColor).child("not available"));
-
-    const modelItems = [...role.models.map((m, i) => modelRow(m, i, false))];
-    if (hasCopilotSection) {
-      modelItems.push(
-        h_flex()
-          .id(`role-copilot-heading-${role.id}`)
+    const itemRow = (item, i) => {
+      if (item.type === "heading") {
+        return h_flex()
+          .id(`role-heading-${role.id}-${item.family}`)
           .flex_none()
           .mt(3)
           .pt(3)
@@ -977,23 +1073,52 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
           .border_color(popDivider)
           .items_center()
           .justify_between()
-          .child(div().text_size(HAIRLINE_SHAPES.fontSize.label).font_semibold().text_color(dimColor).child("COPILOT")),
-      );
-      if (selectedUnavailable) {
-        modelItems.push(unavailableRow());
+          .child(div().text_size(HAIRLINE_SHAPES.fontSize.label).font_semibold().text_color(dimColor).child(item.family.toUpperCase()));
       }
-      copilotModels.forEach((m, i) => {
-        modelItems.push(modelRow(m, role.models.length + i, true));
-      });
-    }
+      const saved = item.type === "saved";
+      const selected = saved || item.model === listModel;
+      const disabled = !saved && item.pickable === false;
+      const dot = item.error ? errorColor : providerAccent(t, PALETTE, item.provider);
+      const right = item.mark ?? (item.problem ? `! ${item.meta ?? ""}`.trim() : item.meta ?? null);
+      const rightColor = item.error || item.problem ? errorColor : dimColor;
+      return h_flex()
+        .id(`role-model-${role.id}-${i}`)
+        .h(HAIRLINE_SHAPES.rowHeight)
+        .flex_none()
+        .px(8)
+        .gap(HAIRLINE_SHAPES.gap)
+        .items_center()
+        .rounded(item.error ? HAIRLINE_SHAPES.radius.card : HAIRLINE_SHAPES.radius.panel)
+        .text_size(HAIRLINE_SHAPES.fontSize.body)
+        .when(Boolean(item.tip), (el) => el.tooltip(item.tip))
+        .when(item.error, (el) => el.bg(alpha(errorColor, "14") ?? PALETTE.unavailable.bg).border_1().border_color(alpha(errorColor, "66") ?? errorColor).text_color(errorColor).font_medium())
+        .when(!item.error && selected, (el) => el.bg(popSelected).text_color(fgColor).font_semibold())
+        .when(disabled, (el) => el.opacity(0.5).text_color(mutedColor).cursor_not_allowed())
+        .when(!item.error && !selected && !disabled, (el) => el.cursor_pointer().text_color(fgColor).hover((s) => s.bg(popHover)))
+        .when(!saved && !disabled, (el) => el.on_click(pick(item.model, selected)))
+        .child(div().size(HAIRLINE_SHAPES.dot).flex_none().rounded(HAIRLINE_SHAPES.radius.dot).bg(dot))
+        .child(div().flex_1().min_w(0).truncate().child(item.name))
+        .when(Boolean(right), (el) => el.child(div().flex_none().max_w(96).truncate().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.label).font_normal().text_color(rightColor).child(right)))
+        .when(selected && !item.error, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(fgColor)));
+    };
 
-    const rowCount = role.models.length + (selectedUnavailable ? 1 : 0) + copilotModels.length;
-    const naturalHeight = rowCount * (HAIRLINE_SHAPES.rowHeight + 1) + (hasCopilotSection ? 24 : 0);
+    const modelItems = list.items.map(itemRow);
+    const headingCount = list.items.filter((item) => item.type === "heading").length;
+    const naturalHeight = (list.items.length - headingCount) * (HAIRLINE_SHAPES.rowHeight + 1) + headingCount * 24;
     const needsScroll = naturalHeight > MODEL_LIST_MAX_HEIGHT;
+    const noticeLine = (notice) =>
+      div()
+        .id(`role-table-notice-${role.id}`)
+        .px(8)
+        .pb(3)
+        .text_size(HAIRLINE_SHAPES.fontSize.small)
+        .text_color(notice.error ? errorColor : dimColor)
+        .tooltip(notice.text)
+        .child(notice.text);
 
     const thinkingRow = (level, i) => {
       const selected = level === selectedThinking;
-      const disabled = provider === "any" || selectedUnavailable;
+      const disabled = noModel || selectedUnavailable;
       return h_flex()
         .id(`role-thinking-${role.id}-${i}`)
         .h(HAIRLINE_SHAPES.rowHeight)
@@ -1008,16 +1133,9 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
         .when(selected, (el) => el.bg(popSelected).text_color(fgColor).font_semibold())
         .when(!selected && !disabled, (el) => el.text_color(fgColor).hover((s) => s.bg(popHover)))
         .when(!selected && disabled, (el) => el.text_color(mutedColor))
-        .when(!disabled, (el) =>
-          el.on_click((_e, cx) => {
-            if (sample) return;
-            const latestModels = roleSet.modelsForMachine(spaceMachine);
-            const next = setRoleThinking(readSpaceRoles(shared, spaceId, latestModels), role.id, level, latestModels);
-            writeSpaceRoles(setShared, spaceId, next, latestModels);
-            cx.notify();
-          }),
-        )
-        .child(div().flex_1().min_w(0).truncate().child(level))
+        .when(!disabled, (el) => el.on_click(pickLevel(level)))
+        .when(Boolean(levelTip(level)), (el) => el.tooltip(levelTip(level)))
+        .child(div().flex_1().min_w(0).truncate().child(levelLabel(level)))
         .when(selected, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(fgColor)));
     };
 
@@ -1041,13 +1159,15 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
           .border_b_1()
           .border_color(popDivider)
           .child(div().flex_none().text_size(HAIRLINE_SHAPES.fontSize.body).font_semibold().text_color(fgColor).child(role.label))
-          .child(div().min_w(0).truncate().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.small).text_color(selectedUnavailable ? errorColor : mutedColor).child(formatRoleValue(entry))),
+          .child(div().min_w(0).truncate().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.small).text_color(selectedUnavailable ? errorColor : mutedColor).child(formatRoleValue(entry, machineModels))),
       )
       .child(
         v_flex()
           .pt(4)
           .child(div().px(8).pb(2).text_size(HAIRLINE_SHAPES.fontSize.label).font_semibold().text_color(dimColor).child("MODEL"))
-          .child(
+          .when(Boolean(list.accounts), (el) => el.child(div().id(`role-table-accounts-${role.id}`).px(8).pb(3).font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.small).text_color(mutedColor).child(list.accounts)))
+          .when(Boolean(list.notice), (el) => el.child(noticeLine(list.notice)))
+          .when(!list.loading, (el) => el.child(
             needsScroll
               ? v_flex()
                 .w_full()
@@ -1065,7 +1185,7 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
                     .children(modelItems),
                 )
               : v_flex().gap(1).children(modelItems),
-          )
+          ))
           .when(showModelsError, (el) =>
             el.child(
               div()
@@ -1101,10 +1221,27 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
       );
   }
 
-  const modelRow = (model, i, isCopilot) => {
-    const selected = model === selectedModel;
-    const dot = providerAccent(t, PALETTE, providerOf(model));
-    const label = isCopilot ? displayModelName(model) : model;
+  const itemRow = (item, i) => {
+    if (item.type === "heading") {
+      return h_flex()
+        .id(`role-heading-${role.id}-${item.family}`)
+        .flex_none()
+        .mt(3)
+        .pt(3)
+        .px(6)
+        .pb(1)
+        .border_t_1()
+        .border_color(popDivider)
+        .items_center()
+        .justify_between()
+        .child(div().text_size(10.5).font_semibold().text_color(mutedColor).child(item.family === "copilot" ? "Copilot" : item.family));
+    }
+    const saved = item.type === "saved";
+    const selected = saved || item.model === listModel;
+    const disabled = !saved && item.pickable === false;
+    const dot = item.error ? errorColor : providerAccent(t, PALETTE, item.provider);
+    const right = item.mark ?? (item.problem ? `! ${item.meta ?? ""}`.trim() : item.meta ?? null);
+    const rightColor = item.error || item.problem ? errorColor : mutedColor;
     return h_flex()
       .id(`role-model-${role.id}-${i}`)
       .h(22)
@@ -1115,73 +1252,26 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
       .rounded_full()
       .border_1()
       .text_size(11.5)
-      .cursor_pointer()
-      .when(isCopilot, (el) => el.tooltip(model))
-      .when(selected, (el) => el.bg(popSelected).border_color(popAccent).text_color(fgColor).font_semibold())
-      .when(!selected, (el) => el.border_color(popBg).text_color(fgColor).hover((s) => s.bg(popHover)))
-      .on_click((_e, cx) => {
-        if (sample) return;
-        const latestModels = roleSet.modelsForMachine(spaceMachine);
-        const next = setRoleModel(readSpaceRoles(shared, spaceId, latestModels), role.id, model, latestModels);
-        writeSpaceRoles(setShared, spaceId, next, latestModels);
-        cx.notify();
-      })
+      .when(Boolean(item.tip), (el) => el.tooltip(item.tip))
+      .when(item.error, (el) => el.bg(alpha(errorColor, "1f") ?? PALETTE.unavailable.bg).border_color(errorColor).text_color(errorColor).font_medium())
+      .when(!item.error && selected, (el) => el.bg(popSelected).border_color(popAccent).text_color(fgColor).font_semibold())
+      .when(disabled, (el) => el.opacity(0.5).border_color(popBg).text_color(mutedColor).cursor_not_allowed())
+      .when(!item.error && !selected && !disabled, (el) => el.cursor_pointer().border_color(popBg).text_color(fgColor).hover((s) => s.bg(popHover)))
+      .when(!saved && !disabled, (el) => el.on_click(pick(item.model, selected)))
       .child(div().size(6).flex_none().rounded_full().bg(dot))
-      .child(div().flex_1().min_w(0).truncate().child(label))
-      .when(selected, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(popAccent)));
+      .child(div().flex_1().min_w(0).truncate().child(item.name))
+      .when(Boolean(right), (el) => el.child(div().flex_none().max_w(96).truncate().font_family(mono).text_size(10).font_normal().text_color(rightColor).child(right)))
+      .when(selected && !item.error, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(popAccent)));
   };
 
-  const unavailableRow = () =>
-    h_flex()
-      .id(`role-model-${role.id}-unavailable`)
-      .h(22)
-      .flex_none()
-      .px(8)
-      .gap(7)
-      .items_center()
-      .rounded_full()
-      .text_size(11.5)
-      .bg(alpha(errorColor, "1f") ?? PALETTE.unavailable.bg)
-      .border_1()
-      .border_color(errorColor)
-      .text_color(errorColor)
-      .font_medium()
-      .tooltip(`${selectedModel} — not available on this machine`)
-      .child(div().size(6).flex_none().rounded_full().bg(errorColor))
-      .child(div().flex_1().min_w(0).truncate().child(displayModelName(selectedModel)))
-      .child(div().flex_none().text_size(10).text_color(errorColor).child("not available"));
-
-  const modelItems = [...role.models.map((m, i) => modelRow(m, i, false))];
-  if (hasCopilotSection) {
-    modelItems.push(
-      h_flex()
-        .id(`role-copilot-heading-${role.id}`)
-        .flex_none()
-        .mt(3)
-        .pt(3)
-        .px(6)
-        .pb(1)
-        .border_t_1()
-        .border_color(popDivider)
-        .items_center()
-        .justify_between()
-        .child(div().text_size(10.5).font_semibold().text_color(mutedColor).child("Copilot")),
-    );
-    if (selectedUnavailable) {
-      modelItems.push(unavailableRow());
-    }
-    copilotModels.forEach((m, i) => {
-      modelItems.push(modelRow(m, role.models.length + i, true));
-    });
-  }
-
-  const rowCount = role.models.length + (selectedUnavailable ? 1 : 0) + copilotModels.length;
-  const naturalHeight = rowCount * 23 + (hasCopilotSection ? 24 : 0);
+  const modelItems = list.items.map(itemRow);
+  const headingCount = list.items.filter((item) => item.type === "heading").length;
+  const naturalHeight = (list.items.length - headingCount) * 23 + headingCount * 24;
   const needsScroll = naturalHeight > MODEL_LIST_MAX_HEIGHT;
 
   const thinkingRow = (level, i) => {
     const selected = level === selectedThinking;
-    const disabled = provider === "any" || selectedUnavailable;
+    const disabled = noModel || selectedUnavailable;
     return h_flex()
       .id(`role-thinking-${role.id}-${i}`)
       .h(22)
@@ -1197,16 +1287,9 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
       .when(selected, (el) => el.bg(popSelected).border_color(popAccent).text_color(fgColor).font_semibold())
       .when(!selected && !disabled, (el) => el.border_color(popBg).text_color(fgColor).hover((s) => s.bg(popHover)))
       .when(!selected && disabled, (el) => el.border_color(popBg).text_color(mutedColor))
-      .when(!disabled, (el) =>
-        el.on_click((_e, cx) => {
-          if (sample) return;
-          const latestModels = roleSet.modelsForMachine(spaceMachine);
-          const next = setRoleThinking(readSpaceRoles(shared, spaceId, latestModels), role.id, level, latestModels);
-          writeSpaceRoles(setShared, spaceId, next, latestModels);
-          cx.notify();
-        }),
-      )
-      .child(div().flex_1().min_w(0).truncate().child(level))
+      .when(!disabled, (el) => el.on_click(pickLevel(level)))
+      .when(Boolean(levelTip(level)), (el) => el.tooltip(levelTip(level)))
+      .child(div().flex_1().min_w(0).truncate().child(levelLabel(level)))
       .when(selected, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(popAccent)));
   };
 
@@ -1230,13 +1313,17 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
         .border_b_1()
         .border_color(popDivider)
         .child(div().flex_none().text_size(11.5).font_semibold().text_color(fgColor).child(role.label))
-        .child(div().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(selectedValColor).child(formatRoleValue(entry))),
+        .child(div().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(selectedValColor).child(formatRoleValue(entry, machineModels))),
     )
     .child(
       v_flex()
         .pt(3)
         .child(div().px(6).pb(2).text_size(10.5).font_semibold().text_color(mutedColor).child("Model"))
-        .child(
+        .when(Boolean(list.accounts), (el) => el.child(div().id(`role-table-accounts-${role.id}`).px(6).pb(3).font_family(mono).text_size(10.5).text_color(mutedColor).child(list.accounts)))
+        .when(Boolean(list.notice), (el) =>
+          el.child(div().id(`role-table-notice-${role.id}`).px(6).pb(3).text_size(10.5).text_color(list.notice.error ? errorColor : dimColor).tooltip(list.notice.text).child(list.notice.text)),
+        )
+        .when(!list.loading, (el) => el.child(
           needsScroll
             ? v_flex()
               .w_full()
@@ -1254,7 +1341,7 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
                   .children(modelItems),
               )
             : v_flex().gap(2).children(modelItems),
-        )
+        ))
         .when(showModelsError, (el) =>
           el.child(
             div()
@@ -1293,7 +1380,7 @@ function renderSingleRolePopoverBody({ t = null, mono = "JetBrains Mono", spaceI
 /**
  * The Reviewer popover: a multiselect of up to `MAX_REVIEWERS` models. The order of selection is the slot
  * order: slot 1 is the main reviewer for every review, and with two or more choices all of them are the
- * council members. Each choice has its own thinking level. "Any" clears every choice.
+ * council members. Each choice has its own thinking level. "Any" clears every choice that the popover drew.
  */
 function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId, spaceMachine, role, roles, machineModels, sample, roleSet, shared, setShared, api }) {
   const {
@@ -1310,7 +1397,15 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
     isModelUnavailable,
     REVIEWER_SLOTS,
     MAX_REVIEWERS,
+    choiceName,
+    thinkingChoicesFor,
+    levelText,
+    levelNote,
+    roleModelList,
+    choiceProvider,
+    reviewerRowOwners,
   } = api;
+  const nameOf = (e) => (typeof choiceName === "function" ? choiceName(e, machineModels) : displayModelName(e.model));
   const hair = isHairline();
   const S = hair
     ? {
@@ -1321,14 +1416,15 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
     : { rowH: 22, body: 11.5, small: 10.5, label: 10, dot: 6, px: 6, gap: 2, pad: 6, radius: 10, model: "Model", thinking: "Thinking", copilot: "Copilot" };
 
   const choices = REVIEWER_SLOTS.map((key) => roles[key]).filter(Boolean);
-  const slotOf = new Map(choices.map((c, i) => [c.model, i]));
+  // The slot of each listed model: each choice at its own line, and a saved old label at the row that it follows
+  // when no other choice holds that row (then it has a line of its own). A click removes that choice.
+  const slotOf = typeof reviewerRowOwners === "function" ? reviewerRowOwners(choices, machineModels) : new Map(choices.map((c, i) => [c.model, i]));
   const full = choices.length >= MAX_REVIEWERS;
   const errorColor = t?.ansi1 ?? PALETTE.errorText;
   const anyUnavailable = choices.some((c) => isModelUnavailable(c.model, machineModels));
-  const headerValColor = anyUnavailable ? errorColor : providerAccent(t, PALETTE, providerOf(choices[0]?.model));
-  const unavailableChoices = choices.filter((c) => isModelUnavailable(c.model, machineModels));
-  const copilotModels = copilotModelsOf(machineModels);
-  const hasCopilotSection = copilotModels.length > 0 || unavailableChoices.length > 0;
+  const firstProvider = typeof choiceProvider === "function" ? choiceProvider(choices[0], machineModels) : providerOf(choices[0]?.model);
+  const headerValColor = anyUnavailable ? errorColor : providerAccent(t, PALETTE, firstProvider);
+  const list = roleModelList(role, choices, machineModels, { machine: spaceMachine ?? null });
   const showModelsError = machineModels?.status === "error";
 
   const popBg = t?.popover ?? PALETTE.popoverBg;
@@ -1342,11 +1438,19 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
   const dimColor = t?.dim ?? PALETTE.panelScope;
   const sectionColor = hair ? dimColor : mutedColor;
 
+  // `Any` clears the Reviewer list that the popover drew: when another window changed that list since the draw (a
+  // choice added, removed, moved or given another level), the click does nothing.
+  const listKey = (list) => JSON.stringify(list.map((c) => [c.model, c.thinking ?? null]));
+  const drawnList = listKey(choices);
+  const isDrawnList = (cur) => listKey(REVIEWER_SLOTS.map((key) => cur[key]).filter(Boolean)) === drawnList;
+
   const write = (change, cx) => {
     if (sample) return;
     const latestModels = roleSet.modelsForMachine(spaceMachine);
-    const next = change(readSpaceRoles(shared, spaceId, latestModels), latestModels);
-    writeSpaceRoles(setShared, spaceId, next, latestModels);
+    const current = readSpaceRoles(shared, spaceId, latestModels);
+    const next = change(current, latestModels);
+    // A click that changes nothing (four chosen, a row that the newer answer does not offer) writes nothing.
+    if (JSON.stringify(next) !== JSON.stringify(current)) writeSpaceRoles(setShared, spaceId, next, latestModels);
     cx.notify();
   };
 
@@ -1359,13 +1463,32 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
       .text_color(popAccent)
       .child(i === 0 ? "1 main" : String(i + 1));
 
-  const modelRow = (model, i, isCopilot) => {
-    const isAny = model === "Any";
-    const slot = isAny ? -1 : (slotOf.get(model) ?? -1);
+  const itemRow = (item, i) => {
+    if (item.type === "heading") {
+      const text = hair ? item.family.toUpperCase() : (item.family === "copilot" ? S.copilot : item.family);
+      return h_flex()
+        .id(`role-heading-${role.id}-${item.family}`)
+        .flex_none()
+        .mt(3)
+        .pt(3)
+        .px(S.px)
+        .pb(1)
+        .border_t_1()
+        .border_color(popDivider)
+        .child(div().text_size(hair ? S.label : S.small).font_semibold().text_color(sectionColor).child(text));
+    }
+    const isAny = item.model === "Any";
+    const saved = item.type === "saved";
+    const slot = isAny ? -1 : (slotOf.get(item.model) ?? -1);
     const selected = isAny ? choices.length === 0 : slot !== -1;
-    const disabled = !isAny && !selected && full;
-    const dot = providerAccent(t, PALETTE, providerOf(model));
-    const label = isCopilot ? displayModelName(model) : model;
+    // The click acts on what this line shows at render: the removal of the saved model that holds it, or an add.
+    const bound = isAny ? {} : { owner: slot !== -1 ? choices[slot].model : null };
+    // A full list or a row that cannot be picked blocks an add; a selected row stays a removal target.
+    const disabled = !saved && !selected && ((!isAny && full) || item.pickable === false);
+    const dot = item.error ? errorColor : providerAccent(t, PALETTE, item.provider);
+    const right = item.mark ?? (item.problem ? `! ${item.meta ?? ""}`.trim() : item.meta ?? null);
+    const rightColor = item.error || item.problem ? errorColor : (hair ? dimColor : mutedColor);
+    const tip = disabled && item.pickable !== false ? `Up to ${MAX_REVIEWERS} reviewers` : (saved && item.error ? `${item.tip} (click to remove)` : item.tip);
     return h_flex()
       .id(`role-model-${role.id}-${i}`)
       .h(S.rowH)
@@ -1374,70 +1497,35 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
       .gap(hair ? HAIRLINE_SHAPES.gap : 7)
       .items_center()
       .text_size(S.body)
-      .when(hair, (el) => el.rounded(HAIRLINE_SHAPES.radius.panel))
+      .when(hair, (el) => el.rounded(item.error ? HAIRLINE_SHAPES.radius.card : HAIRLINE_SHAPES.radius.panel))
       .when(!hair, (el) => el.rounded_full().border_1())
-      .when(isCopilot, (el) => el.tooltip(model))
-      .when(disabled, (el) => el.opacity(0.5).text_color(mutedColor).when(!hair, (b) => b.border_color(popBg)).tooltip(`Up to ${MAX_REVIEWERS} reviewers`))
-      .when(selected, (el) => el.bg(popSelected).text_color(fgColor).font_semibold().when(!hair, (b) => b.border_color(popAccent)))
-      .when(selected && !disabled, (el) => el.cursor_pointer())
-      .when(!selected && !disabled, (el) => el.cursor_pointer().text_color(fgColor).when(!hair, (b) => b.border_color(popBg)).hover((st) => st.bg(popHover)))
-      .when(!disabled, (el) => el.on_click((_e, cx) => write((cur, mm) => toggleReviewer(cur, model, mm), cx)))
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .when(item.error, (el) => el.bg(alpha(errorColor, hair ? "14" : "1f") ?? PALETTE.unavailable.bg).when(hair, (b) => b.border_1()).border_color(hair ? (alpha(errorColor, "66") ?? errorColor) : errorColor).text_color(errorColor).font_medium().cursor_pointer())
+      .when(disabled, (el) => el.opacity(0.5).text_color(mutedColor).when(!hair, (b) => b.border_color(popBg)))
+      .when(!item.error && selected, (el) => el.bg(popSelected).text_color(fgColor).font_semibold().when(!hair, (b) => b.border_color(popAccent)))
+      .when(!item.error && selected && !disabled, (el) => el.cursor_pointer())
+      .when(!item.error && !selected && !disabled, (el) => el.cursor_pointer().text_color(fgColor).when(!hair, (b) => b.border_color(popBg)).hover((st) => st.bg(popHover)))
+      .when(!disabled, (el) => el.on_click((_e, cx) => write((cur, mm) => (isAny && !isDrawnList(cur) ? cur : toggleReviewer(cur, item.model, mm, bound)), cx)))
       .child(div().size(S.dot).flex_none().when(hair, (d) => d.rounded(HAIRLINE_SHAPES.radius.dot)).when(!hair, (d) => d.rounded_full()).bg(dot))
-      .child(div().flex_1().min_w(0).truncate().child(label))
+      .child(div().flex_1().min_w(0).truncate().child(item.name))
+      .when(Boolean(right), (el) => el.child(div().flex_none().max_w(96).truncate().font_family(mono).text_size(S.label).font_normal().text_color(rightColor).child(right)))
       .when(selected && !isAny, (el) => el.child(slotBadge(slot)))
       .when(selected && isAny, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(hair ? fgColor : popAccent)));
   };
 
-  const unavailableRow = (model) =>
-    h_flex()
-      .id(`role-model-${role.id}-unavailable-${slotOf.get(model)}`)
-      .h(S.rowH)
-      .flex_none()
-      .px(8)
-      .gap(hair ? HAIRLINE_SHAPES.gap : 7)
-      .items_center()
-      .when(hair, (el) => el.rounded(HAIRLINE_SHAPES.radius.card))
-      .when(!hair, (el) => el.rounded_full())
-      .text_size(S.body)
-      .bg(alpha(errorColor, hair ? "14" : "1f") ?? PALETTE.unavailable.bg)
-      .border_1()
-      .border_color(hair ? (alpha(errorColor, "66") ?? errorColor) : errorColor)
-      .text_color(errorColor)
-      .font_medium()
-      .cursor_pointer()
-      .tooltip(`${model} — not available on this machine (click to remove)`)
-      .on_click((_e, cx) => write((cur, mm) => toggleReviewer(cur, model, mm), cx))
-      .child(div().size(S.dot).flex_none().rounded_full().bg(errorColor))
-      .child(div().flex_1().min_w(0).truncate().child(displayModelName(model)))
-      .child(div().flex_none().text_size(S.label).text_color(errorColor).child("not available"))
-      .child(slotBadge(slotOf.get(model)));
-
-  const modelItems = role.models.map((m, i) => modelRow(m, i, false));
-  if (hasCopilotSection) {
-    modelItems.push(
-      h_flex()
-        .id(`role-copilot-heading-${role.id}`)
-        .flex_none()
-        .mt(3)
-        .pt(3)
-        .px(S.px)
-        .pb(1)
-        .border_t_1()
-        .border_color(popDivider)
-        .child(div().text_size(hair ? S.label : S.small).font_semibold().text_color(sectionColor).child(S.copilot)),
-    );
-    for (const c of unavailableChoices) modelItems.push(unavailableRow(c.model));
-    copilotModels.forEach((m, i) => modelItems.push(modelRow(m, role.models.length + i, true)));
-  }
-  const rowCount = role.models.length + unavailableChoices.length + copilotModels.length;
-  const needsScroll = rowCount * (S.rowH + 1) + (hasCopilotSection ? 24 : 0) > MODEL_LIST_MAX_HEIGHT;
+  const modelItems = list.items.map(itemRow);
+  const headingCount = list.items.filter((item) => item.type === "heading").length;
+  const needsScroll = (list.items.length - headingCount) * (S.rowH + 1) + headingCount * 24 > MODEL_LIST_MAX_HEIGHT;
 
   // One group per choice: its slot, its model, and the thinking levels as chips.
   const thinkingGroup = (choice, i) => {
     const provider = providerOf(choice.model);
     const unavailable = isModelUnavailable(choice.model, machineModels);
     const selectedThinking = choice.thinking ?? "Any";
-    const levels = unavailable ? [selectedThinking] : thinkingLevelsFor(choice.model, machineModels);
+    const levels = unavailable
+      ? [selectedThinking]
+      : (typeof thinkingChoicesFor === "function" ? thinkingChoicesFor(choice, machineModels) : thinkingLevelsFor(choice.model, machineModels));
+    const chipTip = (level) => (typeof levelNote === "function" ? levelNote({ model: choice.model, thinking: level }, machineModels) : null);
     const chip = (level, j) => {
       const selected = level === selectedThinking;
       return div()
@@ -1461,7 +1549,8 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
             }, cx),
           ),
         )
-        .child(level);
+        .when(Boolean(chipTip(level)), (el) => el.tooltip(chipTip(level)))
+        .child(typeof levelText === "function" ? levelText(choice.model, level, machineModels) : level);
     };
     return v_flex()
       .id(`role-thinking-group-${role.id}-${i}`)
@@ -1475,7 +1564,7 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
           .gap(6)
           .items_center()
           .child(slotBadge(i))
-          .child(div().min_w(0).truncate().font_family(mono).text_size(S.small).text_color(unavailable ? errorColor : mutedColor).child(displayModelName(choice.model)))
+          .child(div().min_w(0).truncate().font_family(mono).text_size(S.small).text_color(unavailable ? errorColor : mutedColor).child(nameOf(choice)))
           .when(provider !== "any", (el) => el.child(div().flex_none().font_family(mono).text_size(S.label).text_color(dimColor).child(provider))),
       )
       .child(h_flex().flex_wrap().gap(3).children(levels.map(chip)));
@@ -1522,7 +1611,11 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
       v_flex()
         .pt(hair ? 4 : 3)
         .child(div().px(S.px).pb(2).text_size(hair ? S.label : S.small).font_semibold().text_color(sectionColor).child(S.model))
-        .child(
+        .when(Boolean(list.accounts), (el) => el.child(div().id(`role-table-accounts-${role.id}`).px(S.px).pb(3).font_family(mono).text_size(S.small).text_color(mutedColor).child(list.accounts)))
+        .when(Boolean(list.notice), (el) =>
+          el.child(div().id(`role-table-notice-${role.id}`).px(S.px).pb(3).text_size(S.small).text_color(list.notice.error ? errorColor : dimColor).tooltip(list.notice.text).child(list.notice.text)),
+        )
+        .when(!list.loading, (el) => el.child(
           needsScroll
             ? v_flex()
               .w_full()
@@ -1540,7 +1633,7 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
                   .children(modelItems),
               )
             : v_flex().gap(S.gap).children(modelItems),
-        )
+        ))
         .when(showModelsError, (el) =>
           el.child(
             div()

@@ -1,0 +1,53 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.346",
+  "columns": 70,
+  "origin": "The dialog part of a real Claude Code 2.1.346 screen (hc read --json --lines 0), 70 columns, 2026-12-12. The question text is wider than 80 cells, so it has the bar.",
+  "question": {
+    "questions": [
+      {
+        "question": "The test card needs a theme for its first screen. Pick the theme that the card shows when it opens for the first time, before any other choice?",
+        "header": "Theme",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Light",
+            "description": "A white background with dark text."
+          },
+          {
+            "label": "Dark",
+            "description": "A black background with light text."
+          },
+          {
+            "label": "System",
+            "description": "The theme follows the setting of the system."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0
+  ],
+  "keys": [
+    "1"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": {
+    "name": "claude-2.1.346-one-single-c70",
+    "index": 0,
+    "count": 1
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────────────────────────────\n  Ask · Theme\n\n  │ The test card needs a theme for its first screen. Pick the theme\n  │ that the card shows when it opens for the first time, before\n  │ any other choice?\n  ❯ 1. Light\n       A white background with dark text.\n    2. Dark\n       A black background with light text.\n    3. System\n       The theme follows the setting of the system.\n    4. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel"
+  }
+}

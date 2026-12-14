@@ -148,6 +148,7 @@ export function baseName(filePath) {
 
 function defaultMissingReason(agent) {
   if (agent === "pi") return "no_pi_session";
+  if (agent === "agy") return "no_agy_session";
   return "no_claude_session";
 }
 
@@ -162,7 +163,7 @@ export function resolveTimelineTarget({
 } = {}) {
   const file = typeof propFile === "string" ? propFile.trim() : "";
   if (file) {
-    const agent = sessionAgentKind(propAgent) ?? "claude";
+    const agent = sessionAgentKind(propAgent, { allowAgy: true }) ?? "claude";
     return {
       mode: "file",
       file,
@@ -184,7 +185,7 @@ export function resolveTimelineTarget({
   let focusedAddr = null;
   if (focusedCandidate) {
     const candTerm = findTerminal(focusedCandidate);
-    const candKind = isLiveTerminal(candTerm) ? liveTerminalKind(candTerm) : null;
+    const candKind = isLiveTerminal(candTerm) ? liveTerminalKind(candTerm, { allowAgy: true }) : null;
     if (candKind || findAgent(focusedCandidate)) {
       focusedAddr = focusedCandidate;
     }
@@ -202,7 +203,7 @@ export function resolveTimelineTarget({
     return {
       mode: "none",
       address: null,
-      note: "Focus a Claude Code or Pi agent terminal, or set props.file.",
+      note: "Focus a Claude Code, Pi, or agy agent terminal, or set props.file.",
       key: "none",
     };
   }
@@ -216,21 +217,21 @@ export function resolveTimelineTarget({
     return {
       mode: "none",
       address: null,
-      note: "Focus a Claude Code or Pi agent terminal, or set props.file.",
+      note: "Focus a Claude Code, Pi, or agy agent terminal, or set props.file.",
       key: "none",
     };
   }
 
   const kind = terminal
-    ? liveTerminalKind(terminal)
-    : sessionAgentKind(agentObj?.app || agentObj?.program?.key || "");
+    ? liveTerminalKind(terminal, { allowAgy: true })
+    : sessionAgentKind(agentObj?.app || agentObj?.program?.key || "", { allowAgy: true });
 
   if (!kind) {
     return {
       mode: "unsupported",
       address,
       label,
-      note: "Timeline follows Claude Code and Pi agents.",
+      note: "Timeline follows Claude Code, Pi, and agy agents.",
       key: `unsupported:${address}`,
     };
   }

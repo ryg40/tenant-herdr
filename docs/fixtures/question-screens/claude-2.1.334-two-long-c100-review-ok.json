@@ -1,0 +1,74 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.334",
+  "columns": 100,
+  "origin": "The dialog part of a real Claude Code 2.1.334 screen (hc read --json --lines 0) of the sandbox qbar, 100 columns. Claude Code draws `│ ` before each line of a question text over 80 cells.",
+  "question": {
+    "questions": [
+      {
+        "question": "[A] The nightly build of the demo project finished, but the new report page is not live yet. An install replaces the report folder in the config directory of the app and needs a closed main window (all panes of the window close for some seconds; a backup is made; the reverse step is the rollback command of the tool). Install the new page now?",
+        "header": "Install",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Install now",
+            "description": "The window closes and opens again."
+          },
+          {
+            "label": "Not now",
+            "description": "The report page stays as it is."
+          },
+          {
+            "label": "I close it myself",
+            "description": "You close the window, then the install runs."
+          }
+        ]
+      },
+      {
+        "question": "[B] The release of the sample library waits for one more check. The check reads each test file of the library again and writes a short record of the result (it takes about two minutes; nothing is sent to another computer; the old record stays in place; a failed check stops the release). Run the check before the release?",
+        "header": "Check",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Run the check",
+            "description": "About two minutes."
+          },
+          {
+            "label": "Skip it",
+            "description": "The release goes on without it."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    0
+  ],
+  "keys": [
+    "2",
+    "1",
+    "enter"
+  ],
+  "step": {
+    "kind": "review",
+    "picks": [
+      1,
+      0
+    ]
+  },
+  "form": {
+    "name": "claude-2.1.334-two-long-c100",
+    "index": 2,
+    "count": 3
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────────────────────────────────────────────\n←  ☒ Install  ☒ Check  ✔ Submit  →\n\nReview your answers\n\n │ ● [A] The nightly build of the demo project finished, but the new report page is not live yet. An\n │   install replaces the report folder in the config directory of the app and needs a closed main\n │   window (all panes of the window close for some seconds; a backup is made; the reverse step is\n │   the rollback command of the tool). Install the new page now?\n   → Not now\n │ ● [B] The release of the sample library waits for one more check. The check reads each test file\n │   of the library again and writes a short record of the result (it takes about two minutes;\n │   nothing is sent to another computer; the old record stays in place; a failed check stops the\n │   release). Run the check before the release?\n   → Run the check\n\n❯ 1. Submit answers\n  2. Cancel"
+  }
+}

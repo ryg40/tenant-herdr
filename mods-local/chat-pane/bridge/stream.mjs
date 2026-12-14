@@ -90,7 +90,8 @@ class Chat {
     this.#noteStatus();
     // A Pi question `hook` line goes back to `method: "terminal"` as soon as the stream stops offering it (the live
     // record no longer names the session), with no wait for a read of the session or of the spool.
-    if (!this.#offersPiHook(this.#session)) this.#requests.dropHooks(this.#output);
+    if (!this.#offersPiHook(this.#session)) this.#requests.dropHooks(this.#output, "pi");
+    if (!this.#offersClaudeHook(this.#session)) this.#requests.dropHooks(this.#output, "claude");
   }
 
   #agent() {
@@ -282,12 +283,13 @@ class Chat {
     }
     if (part.more) return true;
     let spool = null;
-    // The spool holds permission records (Claude Code hook) and question records (Pi, pi-requests.js).
     const { state, kind } = this.#status;
-    const spoolKind = state !== "blocked" ? null : kind === "permission" ? kind : kind === "question" && this.#target?.agent === "pi" ? kind : null;
+    const agent = this.#target?.agent;
+    const spoolKind = state === "blocked" && (kind === "permission"
+      || (kind === "question" && (agent === "pi" || agent === "claude"))) ? kind : null;
     if (!last && spoolKind && session.verified && session.id !== null) {
       const { machine, bare } = splitAddress(this.#terminal.address);
-      spool = await readPermissionSpool({ machine, terminal: bare, session: session.id, kind: spoolKind, timeoutMs: 3_000 });
+      spool = await readPermissionSpool({ machine, terminal: bare, session: session.id, kind: spoolKind, agent, timeoutMs: 3_000 });
       if (signal.aborted || session !== this.#session || last !== this.#ended) return false;
     }
     const { turns } = session.reader.parser;
@@ -301,7 +303,7 @@ class Chat {
       const piHook = this.#offersPiHook(session);
       this.#requests.sync({
         terminal: this.#terminal, session, status: this.#status, turns, thread: this.#thread,
-        canKeys: canAnswer, canHook: canAnswer, piHook, spool, output: this.#output,
+        canKeys: canAnswer, canHook: this.#offersClaudeHook(session), piHook, spool, output: this.#output,
       });
     }
     if (!session.live) {
@@ -326,6 +328,10 @@ class Chat {
     if (!session || this.#target?.agent !== "pi" || !this.#recordNames(session)) return false;
     if (!this.#remote) return this.#canSend;
     return !this.#ended && session.verified && remotePiCoordinator(this.#terminal, this.#target);
+  }
+
+  #offersClaudeHook(session) {
+    return this.#canSend && this.#target?.agent === "claude" && this.#recordNames(session) && !this.#remoteReadOnly();
   }
 
   #remoteReadOnly() {

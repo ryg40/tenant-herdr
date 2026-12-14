@@ -32,6 +32,19 @@ import {
   MAX_REVIEWERS,
   toggleReviewer,
   formatReviewerValue,
+  choiceName,
+  choiceTooltip,
+  choiceMarks,
+  choiceProvider,
+  choiceListModel,
+  reviewerRowOwners,
+  roleModelList,
+  tableFamilies,
+  tableStatusLine,
+  tableLookupLine,
+  thinkingChoicesFor,
+  levelText,
+  levelNote,
   sharedRoleSetRunner,
   helperCommandFromLayout,
   isSpaceReachable,
@@ -84,6 +97,19 @@ const ROLE_SET_PANEL_API = {
   MAX_REVIEWERS,
   toggleReviewer,
   formatReviewerValue,
+  choiceName,
+  choiceTooltip,
+  choiceMarks,
+  choiceProvider,
+  choiceListModel,
+  reviewerRowOwners,
+  roleModelList,
+  tableFamilies,
+  tableStatusLine,
+  tableLookupLine,
+  thinkingChoicesFor,
+  levelText,
+  levelNote,
 };
 
 // Derived from an asset path prefix, which `mod.clone` rewrites: a clone reads props.helper of its own block.
@@ -1128,6 +1154,9 @@ export default class Spaces extends View {
       if (rs.error) {
         footerText = rs.error;
         footerIsError = true;
+      } else if (rs.startRefusal) {
+        footerText = rs.startRefusal;
+        footerIsError = true;
       } else if (rs.busy && rs.preview) {
         footerText = rs.preview;
       } else if (rolePanelOpen && rs.preview) {
@@ -1288,7 +1317,7 @@ export default class Spaces extends View {
                       .when(!startEnabled, (b) =>
                         b.bg(t.raised).border_1().border_color(t.border).text_color(t.dim).opacity(0.45).cursor_not_allowed(),
                       )
-                      .tooltip(withCopied(rs, rs?.busy && rs?.preview ? rs.preview : running ? "Starting roles…" : rs?.error ? rs.error : rs?.preview ? rs.preview : "Start set roles in this space"))
+                      .tooltip(withCopied(rs, rs?.busy && rs?.preview ? rs.preview : running ? "Starting roles…" : rs?.error ? rs.error : rs?.startRefusal ? rs.startRefusal : rs?.preview ? rs.preview : "Start set roles in this space"))
                       .on_mouse_down("left", stop)
                       .on_mouse_up("left", stop)
                       .when(startEnabled, (b) =>
@@ -1465,7 +1494,7 @@ export default class Spaces extends View {
                     .when(!startEnabled, (b) =>
                       b.text_color(t.dim).opacity(0.45).cursor_not_allowed(),
                     )
-                    .tooltip(withCopied(rs, rs?.busy && rs?.preview ? rs.preview : running ? "Starting roles…" : rs?.error ? rs.error : rs?.preview ? rs.preview : "Start set roles in this space"))
+                    .tooltip(withCopied(rs, rs?.busy && rs?.preview ? rs.preview : running ? "Starting roles…" : rs?.error ? rs.error : rs?.startRefusal ? rs.startRefusal : rs?.preview ? rs.preview : "Start set roles in this space"))
                     .on_mouse_down("left", stop)
                     .on_mouse_up("left", stop)
                     .when(startEnabled, (b) =>
@@ -1791,6 +1820,7 @@ export default class Spaces extends View {
         favorites: activeFavorites,
         favoritesOpen,
         machineModels: activeMachineModels,
+        tableRoles: activeRoleState?.tableRoles ?? null,
         sample: false,
         shared,
         onTileMouseDown: (spTarget, role, e, evCx) => roleSetPopover.openPopover(spTarget, role, e, evCx),

@@ -32,11 +32,24 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
   reader and the file is not in `mods/_lib/`, the chat shows `"chat_read.py is missing from
   mods/_lib: install the local mods again (scripts/mods-local install)."` For another machine,
   the chat keeps the loaded program text until the mods reload.
+- The agy reader, in `chat_read.py` too: `--agent agy --pid <foreground process> --shell-pid
+  <terminal process>` reads the conversation of an agy (Antigravity CLI) terminal. It runs the
+  same two ways. The foreground process must be `agy` and a descendant of the terminal's process;
+  else there is no session (`no_agy_session`), never another conversation of the folder. The
+  conversation comes from the files that the process holds open (one `presence/<id>.lock`, or
+  with no lock one `conversations/<id>.db`), else from the last `Streaming conversation <id>`
+  line of its log, and the reader returns the lines of
+  `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`.
+  Right after `/fork`, before a prompt, the new conversation has no log yet
+  (`no_agy_transcript`). A forked log holds only the prompts after the fork. Linux only: it
+  reads `/proc`, and on another system it gives `agy_unsupported_system` and no session. Tested
+  with agy 1.5.20. Chat mode reads agy terminals read-only; Desktop Chat (`Boxes`/`Classic`) stays
+  Claude Code and Pi.
 - `chat-mode.js`: pure helpers shared with `pane-local` and `flat-tabs` for chat-mode pair
   tracking (`chat-pane.mode-pairs`), metadata (`chat-pane.mode-meta`), state cleanup, zoom-preserving
   flip back (`exitChatModeCommands`), and `flat-tabs.toggle-chat` target selection.
 - `chat-read.js`: the host bridge (`readTranscript`) that runs `chat_read.py` locally or as
-  program text on another machine, including `--pid` and `--shell-pid` for the
+  program text on another machine, including `--pid` and `--shell-pid` for agy and for the
   Claude Code no-record fallback.
 - `chat-target.js`: terminal address splitting, live agent classification, `desktop-chat` record
   reading, and terminal session metadata shared with `timeline-panel`. `foregroundAgentKind` (the
@@ -44,7 +57,7 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
   command line, never by the agent's report.
 - `markdown.js`: theme hex color normalization, link filtering (`openExternalUrl`), and converting
   Markdown images to links (`imagesAsLinks`) for `TextView.markdown`.
-- `transcript.js`: the parser of Claude Code and Pi transcripts, including the
+- `transcript.js`: the parser of Claude Code and Pi transcripts and of agy logs, including the
   shared context-token formula (`contextTokensOf`, `contextPercent`), incremental context-source
   estimates (`sys`, `prompt`, `assistant`, `think`, `tools`), thinking blocks (shown in chat mode
   only), and per-turn changed files, commands, and output tokens. `piRawQuestions(item.question)`
@@ -55,8 +68,8 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
 - `ops-footer.js` and `ops-footer-read.js`: pure ops-footer layout v4 math (context bar Hamilton
   allocation, settings validation, quota row budget, model/location/state formatting) and host
   readers for ops-footer settings, `anthropic-usage/settings.json` (`pollSeconds`), Git facts
-  (`--no-optional-locks`), and Claude Code session metadata cache.
-- `harness-colors.js`: terminal text color table per harness (`pi`, `claude`) used for chat
+  (`--no-optional-locks`), and optional agy session metadata cache.
+- `harness-colors.js`: terminal text color table per harness (`pi`, `claude`, `agy`) used for chat
   mode conversation content on dark themes (falling back to app theme tokens on light themes).
 - `send.js`: `hc send` with the conditions `--if`, `--if-app` and `--if-record`, and the
   refusal lines.
@@ -94,7 +107,8 @@ the shared composer key rules (`composer-keys.js`), the target binding (`target.
 The icons `arrow-up.svg`, `arrow-down.svg`, `copy.svg`, and `image.svg` use Lucide shapes (ISC License).
 The tests of the shared modules are in `mods-local/_lib/test/` (`chat-read.test.js`,
 `chat-readers.test.js`, `transcript.test.js`, `send-safety.test.js`, `question-keys.test.js`,
-`stop.test.js`).
+`agy-reader.test.js`, `stop.test.js`). The recorded question screens of `question-keys.test.js`
+are files in `docs/fixtures/question-screens/` (see "Screen checks" in `docs/chat-stream.md`).
 `scripts/test-mods --unit` runs them with the tests of `chat-pane`.
 
 ## Chat bridge (outside the app)
@@ -200,7 +214,11 @@ made-up texts.
   `state_changed`, `superseded`, `session_changed`, `terminal_ended`, `stdin_closed`, `signal`,
   `error`). Question requests derive from `question.open` (which stays for existing clients) with
   `method: "keys"` within bounds (1–4 questions, 1–4 options, 16,384 B max) for verified Claude Code
-  sessions, else `method: "terminal"`. A verified Pi session blocked on a question reads the spool
+  sessions, else `method: "terminal"`. A live Claude Code question hook replaces that line with
+  its record ID, item and expiry. Only a sendable session with the matching live record gets
+  `method: "hook"` and `respond.free_text: true`. Labels alone still use guarded keys.
+  When the hook closes or expires, the terminal dialog still accepts answers.
+  A verified Pi session blocked on a question reads the spool
   for the record of `pi-requests.js` (below): the newest valid record of this terminal, session and
   running question call (`tool_call_id`; a closed record counts), when it is pending and unexpired,
   gives the request line in its place (the line of the call or of the blocked state closes with
@@ -252,7 +270,7 @@ made-up texts.
   answer on stdin only; each other command, also `request.respond` on another request, stays
   `other_machine`. As for a Claude Code `coordinator`, a Pi `coordinator` on any machine that is
   connected to the Herdr core takes these answers: no list of machines limits it. A Pi worker or a
-  Pi with no role, and other terminals on another machine keep the fatal `other_machine` refusal
+  Pi with no role, agy and other terminals on another machine keep the fatal `other_machine` refusal
   at the start of the stream. After its `hello`, a remote stream ends with the same fatal error when
   another chat agent runs in its terminal, or when the terminal of a Pi stream is no `coordinator`
   any more; a read that runs then writes no line, and a new stream gets the right `hello`. A record
@@ -293,8 +311,9 @@ made-up texts.
   the last check before the key), then runs
   `hc interrupt` (`_lib/stop.js`) only when that read shows the state `working` and the record of the
   stream; `accepted` carries the word of `hc interrupt` in `reason`.
-- `question.answer` answers the open question card of the stream from option labels, never from keys
-  or text that the command names: no free keys. It passes the same checks as a stop, with the
+- `question.answer` and `request.respond` send a Claude Code answer with any `custom_text`
+  through the matching question hook (below). They never type text. With labels alone,
+  `question.answer` passes the same checks as a stop, with the
   conditions of `questionKeyCondition` (`_lib/question-keys.js`) in place of the send plan: the new
   `hc get` must show `blocked` with the kind `question`. The item must be the `question.open` of this
   session with no `question.answered`, and the newest call of the last turn that waits. Each label
@@ -318,7 +337,7 @@ made-up texts.
   file size on disk and the item again. A key counts only with the JSON receipt of the core
   (`{status, turn}`). `accepted` only when the same session (same `session.ready`, same file) shows
   `question.answered` (state `answered`) for the item in its turn, written within 15 s; else `unconfirmed`.
-  Custom text and unproven forms are refused. See `docs/chat-stream.md` for what remains.
+  Custom text, agy and unproven forms are refused. See `docs/chat-stream.md` for what remains.
 - The `hc` of a command runs without the `HC_TERMINAL_ID` of the program that started the bridge: the
   core adds no sender tag to the text, so it does not show as a note of another agent. (A text that
   itself looks like a note of `hc` still shows as one.) `docs/chat-stream.md` names each reason of a
@@ -497,8 +516,8 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
 - `agentName` (optional string): display name (such as `"Claude Code"` or `"Pi"`) shown during
   startup before the terminal record arrives.
 - `chatMode` (optional boolean), `termPane` (optional string), and `wasZoomed` (optional boolean):
-  chat mode ("Folded history") for flipping any live agent terminal pane (Claude Code or Pi)
-  in place. Open it from the **Chat** button in `pane-local`, the command
+  chat mode ("Folded history") for flipping any live agent terminal pane (Claude Code, Pi, or
+  read-only agy) in place. Open it from the **Chat** button in `pane-local`, the command
   `flat-tabs.toggle-chat`, or the default key `ctrl-shift-m` (added to `keys.json` by
   `scripts/mods-local install` when neither the key nor the command is bound there). Chat mode has
   two theme-selected thread views sharing one centered reading column, earlier folded turns (one
@@ -607,12 +626,12 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
      text lengths (roughly 4 characters per token, 1024 tokens per image, with `sys` inferred from
      the first reported prompt input total) and reconciled to reported context usage. When the
      model's context window size is not reported, the bar shows used tokens and no percent (it
-     never invents a window). Claude Code writes the window size to no session file: the
+     never invents a window). Claude Code and `agy` write the window size to no session file: the
      bar takes it from the session cache of the status line of the kit on the terminal's machine
-     (`~/.cache/claude-pi-footer/session-<id>.json`, key
+     (`~/.cache/claude-pi-footer/session-<id>.json` and `agy-session-<id>.json`, key
      `input.context_window.context_window_size`). Without the status line of the kit, or with an
      older one, the window stays unknown: the bar then shows the used tokens, when it has a
-     positive count, and no percent. Its writer:
+     positive count, and no percent. The two files have different writers:
      - `session-<id>.json`: the Claude Code status line of tenant-pi
        (`packages/tenantext/claude-code/scripts/statusline-pi-footer.mjs`). The first snapshot
        tag with it is `portable/20261201-383f108`. It is opt-in. The target is the Claude Code
@@ -628,7 +647,10 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
        3. Only to replace the user's own status line: the same command with `--replace`.
        `remove` takes out only the key that the installer wrote and that nobody changed since.
        The installer handles Claude Code only.
-     The bar reads the file below `~/.cache` of the terminal's machine only. When
+     - `agy-session-<id>.json`: the `agy` status line of tenant-pi
+       (`packages/agy/scripts/statusline-ops-footer.mjs`); the tenant-pi documents give its
+       setup.
+     The bar reads both files below `~/.cache` of the terminal's machine only. When
      `XDG_CACHE_HOME` names another folder there, the status line writes to that folder, and the
      app does not see the new files.
   4. **Quota rows**: one row per account from `../_lib/quota-sources.js` and `../_lib/quota_read.py`
@@ -644,8 +666,8 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
      preserves identity order, and appends dim `+N` on the last kept row when accounts are omitted.
      Memory rows (OpenViking, LLM Wiki, okknow, servr) and the services row are not included.
   Sends go only through `../_lib/deliver.js` and `../_lib/send.js` to the bound terminal and are
-  refused while the agent is `blocked`. Structured question tool calls
-  (`AskUserQuestion`, `ask_user_question`) render inline in the open turn as A2UI
+  refused while the agent is `blocked` (or for read-only agy). Structured question tool calls
+  (`AskUserQuestion`, `ask_user_question`, `ask_question`) render inline in the open turn as A2UI
   cards through `../_lib/a2ui/` (`question-card.js`): single-select questions use `ChoicePicker`
   with option descriptions and multi-select questions use `CheckBox` rows. Answered and cancelled
   cards render read-only. Every `hc keys` call passes `--if-blocked question --if-app <app>` (and
@@ -662,22 +684,64 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
     steals focus) only selects it locally and sends no keys; option rows, the root digit handler,
     and **Send answer** are bound to the rendered instance, transcript file, and question item
     (and **Send answer** also checks the rendered draft revision/selection, refusing stale clicks
-    after a session or draft change). **Send answer** stays off until a selection is made and is
-    the single step that sends the guarded keys, with **Answer in the terminal** beside it. Before
-    the picked key command starts, the lock (scoped by terminal address, session, item key, and
-    call ID) is written and saved in `chat-pane.mode-state`; it is removed only on a proven
-    pre-dispatch refusal, and kept on `sent` or an unknown outcome (such as a throw, lost reply, or
+    after a session or draft change). **Send answer** stays off until every question has a valid
+    answer. **Answer in the terminal** remains available. With labels only, **Send answer** sends
+    the guarded keys. All views in one app process share one send slot for keys and text.
+    Separate app processes can each send once, even if they use the same app home.
+    Before the first key command or the answer helper starts, the card saves a lock in `chat-pane.mode-state`.
+    The lock covers the terminal address, session, item key and call ID. A proven refusal before
+    dispatch frees the slot. The card keeps the lock on `sent` or an unknown outcome (a throw, lost reply, or
     mid-sequence stop) across remounts, transcript resets, incomplete reads, and instance-key drift
-    until the transcript reaches EOF without that pending question or the terminal switches to
-    another session, offering **Answer in the terminal** instead of a second Send if the outcome is
-    unknown or the wait window ends. When a trailing non-closing notice follows a live blocked question and the unchanged
+    until a verified read that starts after dispatch shows the call and its result or the end of its turn.
+    A new user turn or a final reply ends the turn. A skipped line or a task notice does not.
+    An explicit final stop can free the slot and show the question again if a later record changes that message ID to an error.
+    A verified session ID change or a terminal exit also clears the lock.
+    A changed file path, a missing call, or a missing terminal does not.
+    A path-only lock can survive a result or a new session ID until the terminal exits.
+    At 1,024 unresolved locks, the app refuses new card sends instead of dropping a lock. Use the terminal.
+    If the outcome is unknown or the wait ends, the card offers **Answer in the terminal** instead of a second Send.
+    When a trailing non-closing notice follows a live blocked question and the unchanged
     send guard cannot prove it, the card stays live with **Answer in the terminal** only (and keeps
     its draft) so it agrees with the header pill. Once answered, the card folds to one calm
     `"You answered"` row naming the answer; clicking that row opens the full card read-only.
+  - On those four themes, each live Pi question has a text field below its options when
+    `pi-requests.js` has a pending record for the call and the installed `request-answer.py`
+    supports file input.
+  - On the same themes, Claude Code gets a field only while its `PermissionRequest` hook offers
+    free text for the open `AskUserQuestion`. The pending record must match the terminal, verified
+    main session, call ID and question content. The card subtracts the read time from the lease.
+    A fresh terminal read must still show Claude Code blocked on a question. Without a matching
+    record, including with an old hook, a subagent or after 600 seconds, use options or the terminal.
+    If the record closes while you type, the card hides the field or refuses the send.
+    It never sends the labels in place of a text draft.
+  - For one choice, typing clears the pick and picking clears the text.
+    For multiple choices, enter text, pick labels, or do both. Number keys in a field type digits.
+    Enter up to 2,000 characters per answer. Blank text and control characters other than new
+    lines and tabs are invalid. Clear the field to use labels alone.
+  - If any answer contains text, the card sends all answers as data, never as keys. It checks
+    the request, its lease, the session file and a fresh `hc get` for the same terminal instance,
+    foreground agent and session, still blocked on a question. It runs the helper once with
+    a private file (0600 in a 0700 folder). The app writer resolves links. The helper refuses
+    a symbolic link at the folder or file itself. It checks both owners and modes and requires
+    a regular file with one link. It removes the input before it waits for a receipt. If cleanup
+    fails, the mod logs the folder path without the answer.
+    On another machine, the local helper passes the data through `hc exec -i` to the
+    helper on that machine. The complete JSON input must fit in 16,384 bytes. Nothing is cut.
+    Pi confirms acceptance with a receipt. The card never retries the helper.
+  - For Claude Code, the helper waits up to 2 seconds for a receipt. This proves only that the
+    hook read the answer. **Accepted** requires that receipt and the exact tool result from the hook
+    in the same session and call within 15 seconds of the helper reply. The sending card keeps
+    labels and text separate for display. Another view or a reload can read a label after a comma
+    as a selection. **Answered in terminal** shows the terminal answer when it wins the race.
+    **Refused** shows why the send failed. **Unconfirmed** means the receipt or proof is missing,
+    late or does not match. Check the terminal. The hook needs the prompt and call in the last
+    4 MiB of the transcript. It supports 1–4 questions with 2–4 options each. The private records
+    on the session host and the Claude Code transcript can contain the answer.
   - On legacy themes (`tokyo-pill`, `slate-glass`, `obsidian-hairline`), a live 1-question
     single-select card (1–9 options) keeps its 1-click send and earlier look, and answered cards
-    stay expanded read-only.
-  - A live multi-question or multi-select card (1–9 options per question) collects picks locally in
+    stay expanded read-only. After a timeout or an unknown reply, legacy cards no longer allow a retry.
+    They show **Answer in the terminal** instead.
+  - For labels alone, a live multi-question or multi-select card (1–9 options per question) collects picks locally in
     the card (sending nothing while picking) and enables a primary **Submit** button once every
     question has a pick; clicking **Submit** runs a fresh state and transcript read, reads the live
     terminal screen (`hc read --json --lines 0 -- <terminal>`) to verify that this call's dialog is
@@ -688,7 +752,8 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
     **Answer in the terminal**, and a later **Submit** can pass once the dialog is fresh again. If
     a sequence stops partway through, the card stops at once, sends no more keys (never `Esc`),
     shows the error, and offers only **Finish in the terminal** (no retry).
-  - Unproven harnesses, >9 options, and free-text/Other answers stay in the terminal.
+  - Use the terminal for unproven harnesses (`agy`) or more than 9 options.
+    For free text, use the terminal on legacy themes or when the field is absent.
   - The Claude Code screen check is proven on 2.1.333 and 2.1.334. It accepts the dim `│ ` bar that
     Claude Code draws before each line of a question text wider than 80 cells (or with a line
     break), on the question step and on the Review heading, only when every line of that text has it.
@@ -705,10 +770,21 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
     full list is in "Screen checks" of `docs/chat-stream.md`. Proven through the bridge on 2.1.339:
     one single-select question, one multi-select question, and 3 questions with a multi-select
     question in the middle.
-  - Limit: the screen check fails closed whenever the dialog screen cannot be confirmed (a narrow,
-    wrapped, clipped, or scrolled terminal, a preview box, another version of the program, or an
-    incomplete read) and sends nothing; **Submit** also cannot see a keystroke typed in the
-    terminal during the short non-atomic gap between the screen read and the first `hc keys` call,
+  - Claude Code 2.1.346 draws the same Ask form and writes the key names of each footer in lower
+    case (`↑/↓ to navigate · enter to select · esc to cancel`). In a terminal narrower than the
+    footer, it cuts the footer from the front: first `↑/↓ to navigate · `, then `←/→ to switch · `
+    (at 64 columns, `←/→ to switch · enter to select · esc to cancel`). Each step accepts only its
+    exact footer: the whole footer of 2.1.339, or the footer of 2.1.346 whole or cut in this way;
+    never a mix of the two spellings. Only 2.1.346 has accepted cut footers: no narrow 2.1.339
+    screen is recorded. Real 2.1.346 screens of each step at 70, 64 and 46 columns match their checks.
+    Proven through the bridge on 2.1.346 (2026-12-13): a call of 3 questions at 182 and at 64
+    columns. Before the cut footers were known, the card of several questions failed in a terminal
+    narrower than about 67 columns with "the terminal does not show the question as expected".
+  - Limit: the screen check fails closed whenever the dialog screen cannot be confirmed (a terminal
+    so narrow that an option label wraps, a clipped or scrolled terminal, a preview box, another
+    version of the program, or an incomplete read) and sends nothing; **Submit** also cannot see a
+    keystroke typed in the terminal during the short non-atomic gap between the screen read and the
+    first `hc keys` call,
     and a 1-question single-select click skips the screen read (a digit picks the numbered option
     even after arrowing between options, though typing into `Type something.` or notes in the
     terminal still captures digits).
@@ -752,7 +828,7 @@ In both chat mode and Desktop Chat composers:
 
 On Linux, a running Claude Code or Pi chat (Desktop Chat and chat mode) and a local Claude Code or
 Pi draft accept images. Paste an image with Ctrl+V or add files with the picker button. A remote
-draft has no terminal yet and accepts no images.
+draft has no terminal yet and accepts no images. `agy` stays read-only and accepts no images.
 
 A live `desktop-chat` record identifies the conversation, including before Pi creates its first file.
 Running Pi image input requires the live record from `pi-session.js`. A verified saved pane record allows manual text-only sends, not images.
@@ -939,7 +1015,22 @@ its MIT copyright and permission notice.
   record: it is the launch task.
 - **Claude Code permission hook and answer helper** (`permission-request.py`, `request-answer.py`):
   `permission-request.py` is a `PermissionRequest` hook (Claude hook `"timeout": 630`). Inside a
-  herdr-core terminal (`HC_TERMINAL_ID` set, not a subagent event), it writes one pending JSON
+  herdr-core terminal (`HC_TERMINAL_ID` set, not a subagent event), it handles `AskUserQuestion`
+  separately. It joins the hook's `prompt_id` and exact tool input to the only outstanding
+  question in the last 4 MiB of the main session. The question must belong to the current
+  prompt. A result for that call counts even before the call. Conflicting identifiers,
+  incomplete records and ambiguous calls get no hook answer. The private record has `kind: "question"`, `agent: "claude"`,
+  `tool_call_id`, `prompt_id` and the questions. Its ID covers the terminal, session,
+  prompt and call. It requires exclusive creation by hard link. The hook watches for a
+  blocked Claude Code question for up to 600 seconds. A signal, timeout, invalid answer
+  or lost question leaves the terminal in control. Each state poll checks for a
+  transcript change. A complete result for that call in the same session closes the
+  request even if another question is blocked. A partial write, a foreign result or a
+  side-chain result does not end the wait.
+  The hook accepts same-owner hard links to the transcript, record and answer.
+  A link alone does not change the contents. Publication itself briefly uses two links.
+  Keep these files and their aliases under your control.
+  For ordinary permissions it writes one pending JSON
   record (`req_<32 hex>.json`, mode 0600, created exclusively via temp file and link/rename) to
   `~/.local/state/herdr-app/chat-requests/` (from `HOME`, mode 0700, refused if the spool or a
   parent is a symlink; test override `HERDR_CHAT_REQUESTS_DIR`), with `v`, `type`
@@ -966,7 +1057,14 @@ its MIT copyright and permission notice.
   does not decode, very deep JSON too, counts as no receipt: `confirmed: false` after the wait), prints one JSON
   line (`{"ok":true,"result":"accepted","confirmed":true|false}` or
   `{"ok":false,"result":"stale"|"replayed"|"unknown"|"invalid"}`), and logs no answer.
-  An input with `answers` is the question form of a Pi record (<= 16,384 bytes; exact keys `v`, `id`,
+  The desktop card uses `--file <path>` for private Pi and Claude Code question inputs instead of stdin.
+  The Claude Code question input adds `agent: "claude"` and `tool_call_id` to the Pi answer
+  below. At least one answer must have text. The same 16,384-byte limit applies. The helper
+  checks the entire structured receipt. The hook returns the original questions and joins
+  each answer's labels and optional text with comma and space. The bridge requires both
+  that receipt and the exact tool result with source `hook` before it reports acceptance.
+  See `docs/chat-stream.md` for the display rule and fixtures.
+  An input with `answers` alone is the question form of a Pi record (<= 16,384 bytes; exact keys `v`, `id`,
   `session`, `terminal`, `decision` `accept`, `answers`): the record must be `kind: "question"`,
   `agent: "pi"`, pending and unexpired, with questions within the bounds of the publisher. Each answer
   is `{"question_index","selected","custom_text"}`: each question one time, labels of that question
@@ -1000,10 +1098,13 @@ its MIT copyright and permission notice.
   spool of the permission hook (same path, checks and prune; the checks again before each write,
   rename and prune, also of the heartbeat, the close and the exit handler), with `kind: "question"`, `agent: "pi"`,
   `tool_call_id`, `questions` (`question`, `header`, `multi_select`, `options` with `label` and
-  `description`; no preview) and `expires_at` 20 s ahead, renewed each 5 s. `rpiv:ask-user:blocked`
-  with `active: false`, `session_shutdown` and the exit of Pi mark it `closed`; a killed Pi leaves it
-  to expire. A failed check or write, and a failed prune after the first write, end the writes of
-  that record: the file stays and expires. A write whose second check fails leaves its temporary
+  `description`; no preview) and `expires_at` 20 s ahead, renewed each 5 s while the lease holds.
+  A renewal at or after `expires_at` (for example a Pi that was stopped and continued) marks the
+  record `closed` with its old `expires_at`: an expired record never becomes pending again. One
+  clock time serves the check and the new `expires_at`.
+  `rpiv:ask-user:blocked` with `active: false`, `session_shutdown` and the exit of Pi mark it
+  `closed`; a killed Pi leaves it to expire. A failed check or write, and a failed prune after the
+  first write, end the writes of that record: the file stays and expires. A write whose second check fails leaves its temporary
   file; the prune of a later record removes it after one hour. No record when a bound breaks
   (1–4 questions, 1–4 options; 2,000, 128, 256, 1,000 characters; 16,384 bytes, also when closed; a
   duplicate question or label; a control character other than new line and tab, or a lone surrogate,
@@ -1013,7 +1114,11 @@ its MIT copyright and permission notice.
   Each 250 ms it makes the spool checks, then looks for `<id>.receipt.json`, then `<id>.answer.json`
   of each open record (the checks again before each read and write; a failed check ends the work of
   that record and writes nothing; a receipt that exists before the read, with or without an answer
-  file, ends it too, with no event and no more renewal). It reads the file
+  file, ends it too, with no event and no more renewal). It checks the lease before the read of an
+  answer file and again after the read and the check, directly before the event. An answer file
+  that it finds or reads at or after `expires_at` gets no event: the record closes, and the file
+  gets `applied: false`, `not_found` (the host helper then reports `not_applied`). The last check
+  and the event are not atomic: a stop of Pi between them can still deliver a late answer. It reads the file
   only when it is no symlink, a regular file of the own user with no group or other bits, of 1 to
   16,384 bytes; checks it as the helper does, with
   `id`, `session` and `terminal` of the record; maps each label to its option index in its own list;
@@ -1141,7 +1246,7 @@ its MIT copyright and permission notice.
 - Known limit (images in a remote draft): a draft of a space on another machine has no terminal
   before its first Send, so `hc put` has no target. It shows no image tray and no picker button,
   and Ctrl+V of an image shows a refusal line without copying a file; send the first message, then
-  add images in the running chat.
+  add images in the running chat. Agy drafts stay without image input.
 - A draft starts no second agent after an app restart only when its claim reached
   `shared.json`. The app saves shared state after it changes it in memory, and it does not tell
   the mod when a save failed (a read-only file, for example): then the restarted draft finds

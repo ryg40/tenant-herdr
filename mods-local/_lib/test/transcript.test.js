@@ -1,5 +1,7 @@
 // node --test mods-local/_lib/test/transcript.test.js
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { pendingQuestionsInActiveTurn } from "../../chat-pane/thread-format.js";
 import assert from "node:assert/strict";
 import {
   TranscriptParser,
@@ -9,6 +11,7 @@ import {
   formatTokens,
   formatToolDuration,
   formatToolHeader,
+  newestUnansweredToolCall,
   parseTranscript,
   stripAnsi,
   withAlpha,
@@ -535,6 +538,39 @@ test("folding an <hc from=...> note (also inside <pasted_content>) keeps full te
   assert.equal(piSnap.turns[0].isOwner, false);
   assert.equal(piSnap.turns[0].hcFrom, null);
   assert.equal(piSnap.turns[0].user, '<pasted_content><hc from="t1 Alice">Done</hc></pasted_content>');
+});
+
+test("a Pi question after a final reply stays open without replacing that reply", () => {
+  const session = readFileSync(new URL("./fixtures/pi-question-after-reply.jsonl", import.meta.url), "utf8");
+  const { turns } = parseTranscript(session);
+  const call = newestUnansweredToolCall(turns);
+  assert.equal(call?.id, "call_abc123|fc_def456");
+  assert.ok(pendingQuestionsInActiveTurn(turns).some(({ item }) => item === call));
+  const earlier = turns.find((turn) => turn.isOwner);
+  assert.ok(earlier.reply);
+  assert.ok(earlier.items.some((item) => item.itemKey === earlier.finalReplyItemKey && item.text === earlier.reply));
+  assert.notEqual(turns.at(-1), earlier);
+});
+
+test("a Pi image-only user row keeps the next question open without a continuation notice", () => {
+  const session = readFileSync(new URL("./fixtures/pi-question-after-reply.jsonl", import.meta.url), "utf8");
+  const [header, user, reply, , ask] = session.trimEnd().split("\n");
+  const image = JSON.stringify({
+    type: "message", id: "follow",
+    message: { role: "user", content: [{ type: "text", text: "" }, { type: "image", mimeType: "image/png", data: "AA==" }] },
+  });
+  const { turns } = parseTranscript([header, user, reply, image, ask]);
+  assert.ok(!turns.some((turn) => turn.notice));
+
+  // The old parser appended the call as for streaming text, but kept the final reply mark.
+  const partial = JSON.parse(reply);
+  delete partial.message.stopReason;
+  const expected = parseTranscript([header, user, JSON.stringify(partial), ask]).turns;
+  expected.at(-1).finalReplyItemKey = parseTranscript([header, user, reply]).turns.at(-1).finalReplyItemKey;
+  assert.deepEqual(turns, expected);
+  const call = newestUnansweredToolCall(turns);
+  assert.equal(call?.id, JSON.parse(ask).message.content.find((block) => block.type === "toolCall").id);
+  assert.ok(pendingQuestionsInActiveTurn(turns).some(({ item }) => item === call));
 });
 
 test("transcript parser keeps questions and answers for recorded Claude Code and Pi question calls", () => {

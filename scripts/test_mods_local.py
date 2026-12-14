@@ -435,6 +435,17 @@ class ModsLocal(unittest.TestCase):
         self.ok("rollback")
         self.assertEqual(settings.read_bytes(), before)
 
+    def test_install_updates_the_question_hook_without_editing_claude_settings(self):
+        self.ok("install")
+        self.ok("claude-hook", "--config", str(self.config), "--apply")
+        settings = self.config / "settings.json"
+        before = settings.read_bytes()
+        revised = "# new question handler\n"
+        self.src("mods-local/chat-pane/permission-request.py", revised)
+        self.ok("install")
+        self.assertEqual(settings.read_bytes(), before)
+        self.assertEqual((self.home / "mods/chat-pane/permission-request.py").read_text(), revised)
+
     def test_claude_hook_updates_only_permission_timeout(self):
         self.ok("install")
         settings = self.config / "settings.json"

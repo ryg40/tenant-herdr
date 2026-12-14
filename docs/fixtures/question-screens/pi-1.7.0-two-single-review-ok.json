@@ -1,0 +1,74 @@
+{
+  "v": 1,
+  "harness": "pi",
+  "version": "1.7.0",
+  "columns": null,
+  "origin": "A short copy of the dialog part of a real screen of Pi 1.7.0 with @juicesharp/rpiv-ask-user-question 2.16.0 in the sandbox qguard (2026-11-30), with a rule of 60 cells; the width of the terminal is not recorded.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red",
+            "description": "Warm primary"
+          },
+          {
+            "label": "Blue",
+            "description": "Cool primary"
+          }
+        ]
+      },
+      {
+        "question": "Pick a size?",
+        "header": "Size",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Small",
+            "description": "Compact"
+          },
+          {
+            "label": "Medium",
+            "description": "Standard"
+          },
+          {
+            "label": "Large",
+            "description": "Spacious"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    2
+  ],
+  "keys": [
+    "2",
+    "3",
+    "enter"
+  ],
+  "step": {
+    "kind": "review",
+    "picks": [
+      1,
+      2
+    ]
+  },
+  "form": {
+    "name": "pi-1.7.0-two-single",
+    "index": 2,
+    "count": 3
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────\n ←  ■ Color   ■ Size   ✓ Submit  →\n\n Review your answers\n\n  ● Color\n    → Blue\n  ● Size\n    → Large\n\n────────────────────────────────────────────────────────────\n\n Ready to submit your answers?\n❯ 1. Submit answers\n  2. Cancel\n Enter to select · ↑/↓ to navigate · n to add a note · Esc to cancel"
+  }
+}

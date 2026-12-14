@@ -3,13 +3,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  GOOGLE_LIFETIME_MS, CODEX_FLOOR_MS, FILE_KEYS, FLOOR_MS, READER, REFRESH_MS,
-  buildRows, chipOf, claudeRows, codexRows, copilotRows, googleRows, details, fillOf,
+  ANTIGRAVITY_LIFETIME_MS, CODEX_FLOOR_MS, FILE_KEYS, FLOOR_MS, READER, REFRESH_MS,
+  buildRows, chipOf, claudeRows, codexRows, copilotRows, antigravityRows, details, fillOf,
   formatDay, formatRelative, formatWhen, layoutColumns, parseJson, periodState, readerFiles, rowLines, rowMeta, snapshotLifetime,
   sourceNotes, textWidth, withAlpha, zonedTime,
 } from "../sources.js";
@@ -40,7 +40,7 @@ const codexAccount = (provider, windows, extra = {}) => ({ provider, label: "ign
 const codexWindow = (label, remainingPercent, resetsIn) => ({ label, remainingPercent, resetsAt: iso(NOW + resetsIn) });
 /** `copilot-usage.json` of the status line: `{ attemptAt, at, snapshot }`. */
 const copilotFile = (state, windows, age = MIN) => ({ attemptAt: NOW - age, at: NOW - age, snapshot: { checkedAt: NOW - age, staleAfter: 600_000, state, source: "gh", plan: "individual", windows } });
-const google = (age, windows, extra = {}) => ({ attemptAt: NOW - age, at: NOW - age, windows, other: [], ...extra });
+const antigravity = (age, windows, extra = {}) => ({ attemptAt: NOW - age, at: NOW - age, windows, other: [], ...extra });
 
 /** A made-up home with the given files (relative path to text), removed after the test. */
 function madeUpHome(t, files) {
@@ -55,7 +55,8 @@ function madeUpHome(t, files) {
 /** The output of quota_read.py with HOME at a made-up home. */
 const runReader = (home, env = {}) =>
   execFileSync("python3", ["-I", READER_PATH], { encoding: "utf8", env: { ...process.env, ...env, HOME: home } });
-/** The key and the path below home of each file that quota_read.py reads. */
+const PREFS = ".local/state/tenant-pi/quota-meters";
+/** The key and path of each reading. Preferences never add keys to the answer. */
 const PERMITTED = [
   ["store", ".local/state/claude-accounts/state.json"],
   ["usage", ".cache/claude-pi-footer/usage.json"],
@@ -68,11 +69,11 @@ const PERMITTED = [
   ["rate-limits-3", ".cache/claude-pi-footer/rate-limits-3.json"],
   ["codex", ".cache/claude-pi-footer/codex-usage.json"],
   ["copilot", ".cache/claude-pi-footer/copilot-usage.json"],
-  ["google", ".cache/claude-pi-footer/antigravity-usage.json"],
+  ["antigravity", ".cache/claude-pi-footer/antigravity-usage.json"],
   ["openrouter", ".cache/claude-pi-footer/openrouter-usage.json"],
 ];
 
-/** Every source at once: three Codex accounts out of order, three Claude slots, Copilot and Google. */
+/** Every source at once: three Codex accounts out of order, three Claude slots, Copilot and Antigravity. */
 function allFiles() {
   return {
     codex: codexFile([
@@ -87,17 +88,17 @@ function allFiles() {
     "usage-3": usage(2 * MIN, [limit("session", 12, 4 * HOUR), limit("weekly_all", 25, 4 * DAY), limit("weekly_scoped", 40, 4 * DAY, "fable")]),
     "rate-limits-3": session(30_000, [15, 4 * HOUR], [26, 4 * DAY]),
     copilot: copilotFile("ok", [{ label: "premium", remainingPercent: 40, remaining: 120, entitlement: 300, resetsAt: iso(NOW + 6 * DAY) }]),
-    google: google(2 * MIN, [{ name: "7d", percent: 61, resetsAt: NOW + 4 * DAY }, { name: "5h", percent: 88, resetsAt: NOW + 3 * HOUR }]),
+    antigravity: antigravity(2 * MIN, [{ name: "7d", percent: 61, resetsAt: NOW + 4 * DAY }, { name: "5h", percent: 88, resetsAt: NOW + 3 * HOUR }]),
   };
 }
 
-test("rows come in identity order: Codex, Claude, Copilot, Google", () => {
+test("rows come in identity order: Codex, Claude, Copilot, Antigravity", () => {
   const rows = buildRows(allFiles(), NOW);
-  assert.deepEqual(rows.map((r) => r.label), ["Codex1", "Codex2", "Codex3", "Claude1", "Claude2", "Claude3", "Copilot", "Google"]);
+  assert.deepEqual(rows.map((r) => r.label), ["Codex1", "Codex2", "Codex3", "Claude1", "Claude2", "Claude3", "Copilot", "Antigravity"]);
   assert.deepEqual(rows.filter((r) => r.active).map((r) => r.label), ["Claude2"]);
   // A low window changes the chip, never the order.
   assert.equal(rows[0].windows[1].level, "low");
-  assert.deepEqual(rows.find((r) => r.id === "google").windows.map((w) => w.label), ["5h", "7d"]);
+  assert.deepEqual(rows.find((r) => r.id === "antigravity").windows.map((w) => w.label), ["5h", "7d"]);
 });
 
 test("chip states and texts follow the footer", () => {
@@ -266,7 +267,7 @@ test("no free text of a provider reaches the reader's answer, the rows or the de
   files["usage-3"].account = secret;
   files["rate-limits-3"].model = { display_name: secret };
   files.store.note = secret;
-  files.google.other = [{ name: `${secret} models`, windows: [{ name: "5h", percent: 1 }] }];
+  files.antigravity.other = [{ name: `${secret} models`, windows: [{ name: "5h", percent: 1 }] }];
   const rows = buildRows(files, NOW);
   const text = JSON.stringify([rows, rows.map((r) => details(r, NOW)), sourceNotes(rows)]);
   assert.equal(text.includes(secret), false);
@@ -291,16 +292,16 @@ test("an old reading is stale, and a reading older than a day gives no row", () 
   assert.equal(at(-10 * MIN).length, 0);
 });
 
-test("Google: a back-off or an API-key sign-in gives no row", () => {
+test("Antigravity: a back-off or an API-key sign-in gives no row", () => {
   const windows = [{ name: "5h", percent: 20, resetsAt: NOW + HOUR }];
-  assert.equal(googleRows(google(MIN, windows), NOW).length, 1);
-  assert.equal(googleRows({ attemptAt: NOW - MIN, backoffAt: NOW - MIN, backoffUntil: NOW + 6 * HOUR - MIN }, NOW).length, 0);
-  assert.equal(googleRows(google(MIN, windows, { backoffAt: NOW - MIN, backoffUntil: NOW + HOUR }), NOW).length, 0);
+  assert.equal(antigravityRows(antigravity(MIN, windows), NOW).length, 1);
+  assert.equal(antigravityRows({ attemptAt: NOW - MIN, backoffAt: NOW - MIN, backoffUntil: NOW + 6 * HOUR - MIN }, NOW).length, 0);
+  assert.equal(antigravityRows(antigravity(MIN, windows, { backoffAt: NOW - MIN, backoffUntil: NOW + HOUR }), NOW).length, 0);
   // A back-off longer than the footer's does not hold.
-  assert.equal(googleRows(google(MIN, windows, { backoffAt: NOW - MIN, backoffUntil: NOW + 7 * HOUR }), NOW).length, 1);
-  assert.equal(googleRows(google(MIN, []), NOW).length, 0);
-  assert.equal(googleRows(google(MIN, [{ name: "weekly", percent: 50 }, { name: "5h", percent: 150 }]), NOW).length, 0);
-  assert.equal(buildRows({ google: google(GOOGLE_LIFETIME_MS, windows) }, NOW)[0].stale, true);
+  assert.equal(antigravityRows(antigravity(MIN, windows, { backoffAt: NOW - MIN, backoffUntil: NOW + 7 * HOUR }), NOW).length, 1);
+  assert.equal(antigravityRows(antigravity(MIN, []), NOW).length, 0);
+  assert.equal(antigravityRows(antigravity(MIN, [{ name: "weekly", percent: 50 }, { name: "5h", percent: 150 }]), NOW).length, 0);
+  assert.equal(buildRows({ antigravity: antigravity(ANTIGRAVITY_LIFETIME_MS, windows) }, NOW)[0].stale, true);
 });
 
 test("Codex: a signed-out account takes no row; an error and the saved period end do", () => {
@@ -378,13 +379,13 @@ test("the reader reads made-up files named codex-usage.json, copilot-usage.json 
       { provider: "openai-codex-3", label: "x", state: "unknown", login: false, windows: [] },
     ], 5 * MIN, { "openai-codex": NOW - 5 * MIN, "openai-codex-2": NOW - 2 * HOUR })),
     [`${shared}/copilot-usage.json`]: JSON.stringify(copilotFile("ok", [{ label: "premium", remainingPercent: 40, remaining: 120, entitlement: 300, resetsAt: iso(NOW + 6 * DAY) }])),
-    [`${shared}/antigravity-usage.json`]: JSON.stringify(google(2 * MIN, [{ name: "5h", percent: 88, resetsAt: NOW + 3 * HOUR }])),
+    [`${shared}/antigravity-usage.json`]: JSON.stringify(antigravity(2 * MIN, [{ name: "5h", percent: 88, resetsAt: NOW + 3 * HOUR }])),
     // The names that the first version proposed: no program writes them, and the mod reads them no more.
     [`${shared}/codex-status.json`]: JSON.stringify(codexFile([codexAccount("openai-codex-4", [codexWindow("5h", 50, HOUR)])]).snapshot),
   });
   const rows = buildRows(readerFiles(runReader(home)), NOW);
   assert.deepEqual(rows.map((r) => [r.label, r.stale, r.windows.map((w) => w.text).join(" ")]), [
-    ["Codex1", false, "5h 72% ⚠ 7d 19%"], ["Codex2", true, "7d 94%"], ["Copilot", false, "premium 40%"], ["Google", false, "5h 88%"],
+    ["Codex1", false, "5h 72% ⚠ 7d 19%"], ["Codex2", true, "7d 94%"], ["Copilot", false, "premium 40%"], ["Antigravity", false, "5h 88%"],
   ]);
   assert.equal(rows[0].lifetime, CODEX_FLOOR_MS + REFRESH_MS);
   assert.deepEqual(rows.map((r) => r.sources[0]), ["codex-usage.json", "codex-usage.json", "copilot-usage.json", "antigravity-usage.json"]);
@@ -435,19 +436,99 @@ test("the reader drops an unknown active slot in state.json and rows fall back t
   assert.deepEqual(rows.map((r) => r.label), ["Claude"]);
 });
 
+function meterHome(t, files) {
+  const entries = PERMITTED.filter(([key]) => files[key]).map(([key, rel]) => [rel, JSON.stringify(files[key])]);
+  const home = madeUpHome(t, Object.fromEntries(entries));
+  const dir = path.join(home, PREFS);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const set = (name, text) => writeFileSync(path.join(dir, name + ".json"), text, { mode: 0o600 });
+  return { home, dir, set };
+}
+
+test("meter changes remove and restore stale rows on the next read without changing other rows", (t) => {
+  const files = allFiles();
+  files.codex.snapshot.accounts.find((a) => a.provider === "openai-codex-2").state = "unknown";
+  files.codex.goodAt = { "openai-codex-2": NOW - 2 * HOUR, "openai-codex": NOW - MIN };
+  const { home, set } = meterHome(t, files);
+  const read = () => readerFiles(runReader(home));
+  const rows = (data) => buildRows(data, NOW + HOUR);
+  const before = rows(read());
+  const affected = (r) => r.id === "codex2" || r.id === "claude2";
+  assert.deepEqual(before.filter(affected).map((r) => [r.id, r.stale]), [["codex2", true], ["claude2", true]]);
+  set("codex-2", '{"enabled":false}');
+  set("claude-2", '{"enabled":false}');
+  const after = read();
+  assert.deepEqual(rows(after), before.filter((r) => !affected(r)));
+  assert.deepEqual(after.codex.goodAt, { "openai-codex": NOW - MIN });
+  assert.equal(after.store.active, "2");
+  set("codex-2", '{"enabled":true}');
+  set("claude-2", '{"enabled":true}');
+  assert.deepEqual(rows(read()), before);
+});
+
+test("both Codex 1 ids obey the same preference; other ids and the unnumbered Claude fallback stay intact", (t) => {
+  const account = (id) => codexAccount(id, [codexWindow("5h", 40, HOUR)]);
+  const { home, set } = meterHome(t, {
+    codex: codexFile([account("openai-codex"), account("openai-codex-1"), account("openai-codex-4"),
+      { ...account("openai-codex-3"), login: false }]),
+    usage: usage(MIN, [limit("session", 20, HOUR)]),
+  });
+  set("codex-1", '{"enabled":false}');
+  set("codex-2", '{"enabled":true}');
+  set("codex-3", '{"enabled":true}');
+  set("claude-1", '{"enabled":false}');
+  assert.deepEqual(buildRows(readerFiles(runReader(home)), NOW).map((r) => r.label), ["Codex4", "Claude"]);
+});
+
+test("invalid or unsafe preferences hide only their own slots", (t) => {
+  const { home, dir, set } = meterHome(t, allFiles());
+  set("codex-1", '{"enabled":1}');
+  set("codex-3", '{"enabled":false,"enabled":true}');
+  set("claude-1", '{"enabled":"not-a-boolean"}');
+  set("claude-3", '{"enabled":true}');
+  linkSync(path.join(dir, "claude-3.json"), path.join(home, "second-name"));
+  set("codex-2", '{"enabled":true}');
+  symlinkSync("codex-2.json", path.join(dir, "claude-2.json"));
+  const stdout = runReader(home);
+  assert.equal(stdout.includes("not-a-boolean"), false);
+  assert.deepEqual(buildRows(readerFiles(stdout), NOW).map((r) => r.label), ["Codex2", "Copilot", "Antigravity"]);
+});
+
+test("a preference that others can read hides only its own slot", (t) => {
+  // The case above uses all six slots, so the 0644 mode gets its own home.
+  const { home, dir, set } = meterHome(t, allFiles());
+  set("claude-3", '{"enabled":true}');
+  const rows = () => buildRows(readerFiles(runReader(home)), NOW);
+  const before = rows();
+  assert.equal(before.some((r) => r.label === "Claude3"), true);
+  chmodSync(path.join(dir, "claude-3.json"), 0o644);
+  assert.deepEqual(rows(), before.filter((r) => r.label !== "Claude3"));
+});
+
+test("a world-writable preference folder hides all controlled meters but leaves other providers visible", (t) => {
+  const { home, dir, set } = meterHome(t, allFiles());
+  set("codex-2", '{"enabled":true}');
+  chmodSync(dir, 0o777);
+  assert.deepEqual(buildRows(readerFiles(runReader(home)), NOW).map((r) => r.label), ["Copilot", "Antigravity"]);
+});
+
 test("only the exact permitted paths are read", (t) => {
-  // The fixed list of quota_read.py: two folders below home, no setting and no folder from the environment.
+  // The fixed list of quota_read.py: no setting and no folder from the environment.
   // -B: the import writes no bytecode cache into the mod folder.
   const listing = execFileSync("python3", ["-I", "-B", "-c", [
     "import importlib.util, json, sys",
     "spec = importlib.util.spec_from_file_location('quota_read', sys.argv[1])",
     "reader = importlib.util.module_from_spec(spec)",
     "spec.loader.exec_module(reader)",
-    "print(json.dumps([[key, '/'.join(folder + (name,))] for key, folder, name in reader.FILES]))",
+    "readings = [[key, '/'.join(folder + (name,))] for key, folder, name in reader.FILES]",
+    "preferences = ['/'.join(reader.PREFERENCES + (name,)) for name in reader.METERS.values()]",
+    "print(json.dumps([readings, preferences]))",
   ].join("\n"), READER_PATH], { encoding: "utf8" });
   // The set of the paths counts, not their order.
   const sorted = (pairs) => pairs.map((pair) => pair.join(" ")).sort();
-  assert.deepEqual(sorted(JSON.parse(listing)), sorted(PERMITTED));
+  const [readings, preferences] = JSON.parse(listing);
+  assert.deepEqual(sorted(readings), sorted(PERMITTED));
+  assert.deepEqual(preferences.sort(), ["claude", "codex"].flatMap((p) => [1, 2, 3].map((n) => `${PREFS}/${p}-${n}.json`)));
   assert.deepEqual([...FILE_KEYS].sort(), PERMITTED.map(([key]) => key).sort());
   // Each permitted file holds its own time in each time field that the reader writes, and the store its slot, so the
   // answer names the file that each key read. Decoys hold other times and the other slot. They stand where the first

@@ -1,0 +1,53 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.339",
+  "columns": 70,
+  "origin": "The dialog part of a real Claude Code 2.1.339 screen (hc read --json --lines 0), 70 columns, 2026-12-07. Host names and project names are replaced by words of the same length, so each line wraps as captured.",
+  "question": {
+    "questions": [
+      {
+        "question": "Your screenshot shows the owner-task card panel for this coordinator (sample-agent/coordinator, Laptop producer on port 18767). What should I turn off?",
+        "header": "Turn off",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Laptop cards (Recommended)",
+            "description": "Set \"enabled\": false in ~/.config/card-viewer/settings.json. Laptop Claude sessions make no new cards from the next turn end. remote01 cards (18766) still show. One key; I keep a .bak copy; you can turn it on again."
+          },
+          {
+            "label": "Only this card",
+            "description": "Keep the cards on. I drop the live-rail check (action A) from my reports and close this surface, so the card goes away. Other cards still come."
+          },
+          {
+            "label": "The whole rail panel",
+            "description": "Remove the rail from the sample-hairline layout, so no card shows from Laptop or remote01. This changes a layout file and needs a window close and reopen."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0
+  ],
+  "keys": [
+    "1"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": {
+    "name": "claude-2.1.339-one-single-c70",
+    "index": 0,
+    "count": 1
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────────────────────────────\n  Ask · Turn off\n\n  │ Your screenshot shows the owner-task card panel for this\n  │ coordinator (sample-agent/coordinator, Laptop producer on port\n  │ 18767). What should I turn off?\n  ❯ 1. Laptop cards (Recommended)\n       Set \"enabled\": false in ~/.config/card-viewer/settings.json.\n       Laptop Claude sessions make no new cards from the next turn\n       end. remote01 cards (18766) still show. One key; I keep a\n       .bak copy; you can turn it on again.\n    2. Only this card\n       Keep the cards on. I drop the live-rail check (action A) from\n       my reports and close this surface, so the card goes away.\n       Other cards still come.\n    3. The whole rail panel\n       Remove the rail from the sample-hairline layout, so no card\n       shows from Laptop or remote01. This changes a layout file and\n       needs a window close and reopen.\n    4. Type something else\n\n  ↑/↓ to navigate · Enter to select · Esc to cancel"
+  }
+}

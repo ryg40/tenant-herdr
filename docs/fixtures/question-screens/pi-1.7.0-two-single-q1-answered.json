@@ -1,0 +1,68 @@
+{
+  "v": 1,
+  "harness": "pi",
+  "version": "1.7.0",
+  "columns": null,
+  "origin": "A short copy of the dialog part of a real screen of Pi 1.7.0 with @juicesharp/rpiv-ask-user-question 2.16.0 in the sandbox qguard (2026-11-30), with a rule of 60 cells; the width of the terminal is not recorded. Back on question 1 after its answer: the answer mark shows.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red",
+            "description": "Warm primary"
+          },
+          {
+            "label": "Blue",
+            "description": "Cool primary"
+          }
+        ]
+      },
+      {
+        "question": "Pick a size?",
+        "header": "Size",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Small",
+            "description": "Compact"
+          },
+          {
+            "label": "Medium",
+            "description": "Standard"
+          },
+          {
+            "label": "Large",
+            "description": "Spacious"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    2
+  ],
+  "keys": [
+    "2",
+    "3",
+    "enter"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": null,
+  "expect": {
+    "ok": false,
+    "code": "screen_question_answered"
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────\n ←  ■ Color   □ Size   ✓ Submit  →\n\n Pick a color?\n\n  1. Red\n     Warm primary\n❯ 2. Blue ✔\n     Cool primary\n  3. Type something.\n\n────────────────────────────────────────────────────────────\n\n Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · Esc to cancel · Ctrl+] to collapse"
+  }
+}

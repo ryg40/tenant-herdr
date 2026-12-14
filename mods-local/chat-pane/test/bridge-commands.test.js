@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { OTHER_SESSION_REASON, TERMINAL_UNREAD_REASON } from "../../_lib/stop.js";
-import { newestUnansweredToolCall, parseTranscript } from "../../_lib/transcript.js";
+import { newestUnansweredToolCall, parseTranscript, TranscriptParser } from "../../_lib/transcript.js";
 import { CLAIM_MAX_AGE_MS, claimFolder, claimQuestion } from "../bridge/claim.mjs";
 import { Commands } from "../bridge/commands.mjs";
 import { lineId } from "../bridge/fit.mjs";
@@ -23,7 +23,7 @@ import {
 } from "../bridge/handlers.mjs";
 import { appTerminal, liveTerminal } from "../bridge/terminals.mjs";
 import { exec as hostExec } from "../bridge/host.mjs";
-import { permissionRequestFromRecord, questionRequestFromRecord } from "../bridge/requests.mjs";
+import { permissionRequestFromRecord, questionRequestFromRecord, RequestTracker } from "../bridge/requests.mjs";
 import { Thread } from "../bridge/thread.mjs";
 
 const SID = "7b8f4a21-3d19-4c6e-8b5a-91d2e3f4a501";
@@ -789,6 +789,71 @@ test("a permission record with no expires_at stays method terminal", () => {
 // machine (`can_send` false) that offers the line. `execFn` stands for the helper; each `hc` call that sends a key or a
 // text or interrupts the agent is kept in `acts`.
 const fixtureOf = (name) => JSON.parse(readFileSync(new URL(`../../../docs/fixtures/chat-requests/${name}`, import.meta.url), "utf8"));
+test("Claude text needs a live hook, the matching receipt and an exact hook result, not a terminal answer", async () => {
+  for (const type of ["question.answer", "request.respond"]) {
+    for (const mode of ["hook", "terminal", "different", "wrong session", "duplicate session", "call alias", "agent result",
+      "no receipt", "expired", "closed", "wrong call", "labels"]) {
+      const rec = fixtureOf("question-record-claude.json");
+      const input = fixtureOf("question-input-claude.json");
+      const command = { ...fixtureOf("request-respond-question-claude.json"), type, item: "tool:" + rec.tool_call_id };
+      input.tool_input.questions[0].multiSelect = rec.questions[0].multi_select = true;
+      command.answers[0].selected = ["Red"];
+      const parser = new TranscriptParser();
+      parser.pushLines([{ type: "user", message: { role: "user", content: "Choose" } },
+        { type: "assistant", message: { role: "assistant", content: [
+          { type: "tool_use", id: rec.tool_call_id, name: input.tool_name, input: input.tool_input },
+        ] } }].map((row) => JSON.stringify(row)));
+      const term = blockedOn("question");
+      const live = seen(term);
+      const s = { ...session(live), verified: true, id: SID, ready: 1 };
+      s.reader = { ...s.reader, parser, sizeOnDisk: () => 300 };
+      const lines = [];
+      const output = { write: (kind, fields) => lines.push({ ...fields, type: kind }) };
+      const thread = new Thread(output);
+      const requests = new RequestTracker();
+      thread.start(parser.turns);
+      thread.write(parser.turns, () => false);
+      if (mode === "closed") rec.status = "closed";
+      if (mode === "wrong call") rec.tool_call_id = "other";
+      const spool = { ok: true, nowMs: Date.parse(rec.created_at), records: [rec],
+        sentAtMs: performance.now() - (mode === "expired" ? 610000 : 0) };
+      requests.sync({ terminal: appTerminal(term), session: s, status: term.status, turns: parser.turns, thread, canKeys: true, spool, output });
+      const disabled = ["expired", "closed", "wrong call"].includes(mode);
+      const line = lines.find((l) => l.type === "request.open");
+      assert.equal(line.respond.free_text, !disabled, mode);
+      const stream = () => ({ session: s, live, thread, requests, canSend: true });
+      const sent = [];
+      const acts = [];
+      const handlers = streamHandlers({ stream, claimFolder: tmpClaims(), hcFn: fakeHc(() => term, acts), answerWaitMs: 500,
+        execFn: async (_cmd, _args, { input }) => {
+          sent.push(JSON.parse(input));
+          return mode === "no receipt" ? { code: 0, stdout: '{"ok":true,"result":"accepted","confirmed":false}' } : HELPER_OK;
+        },
+        sleep: async () => {
+          const value = "Red, " + command.answers[0].custom_text + (mode === "different" ? " " : "");
+          const resultRow = JSON.stringify({ type: "user", sessionId: mode === "wrong session" ? "other" : SID,
+            agentId: mode === "agent result" ? "subagent" : undefined, message: { role: "user", content: [
+            { type: "tool_result", tool_use_id: rec.tool_call_id, toolUseId: mode === "call alias" ? "other" : undefined, content: "answered" },
+          ] }, permissionDecision: { source: mode === "terminal" ? "user_temporary" : "hook" },
+          toolUseResult: { answers: { "Pick a color?": value } } });
+          parser.pushLines([mode === "duplicate session" ? '{"sessionId":"other",' + resultRow.slice(1) : resultRow]);
+          thread.write(parser.turns, () => false);
+        } });
+      if (mode === "labels") command.answers[0].custom_text = null;
+      const result = await handlers[type](command, new AbortController().signal, bindCommand(stream()));
+      assert.equal(result.result === "accepted", mode === "hook", mode);
+      assert.equal(acts.some((act) => ACTS.has(act)), false);
+      assert.deepEqual(sent, disabled || mode === "labels" ? [] : [{ ...fixtureOf("question-answer-claude.json"), answers: command.answers }], mode);
+      if (mode === "hook") {
+        const [answer] = lines.find((l) => l.type === "question.answered").answers;
+        assert.deepEqual(answer.selected, ["Red"]);
+        assert.equal(answer.custom_text, command.answers[0].custom_text);
+      }
+      requests.closeAll("terminal_ended", output);
+    }
+  }
+});
+
 const PI_RECORD = fixtureOf("question-record-pi.json");
 const PI_RESPOND = fixtureOf("request-respond-question.json");
 const PI_ITEM = `tool:${PI_RECORD.tool_call_id}`;

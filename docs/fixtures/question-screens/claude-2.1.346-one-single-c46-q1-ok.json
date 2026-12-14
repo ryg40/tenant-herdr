@@ -1,0 +1,53 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.346",
+  "columns": 46,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.346 screen (hc read --json --lines 0), full-screen mode, 46 columns, 2026-12-13. In a terminal narrower than the whole footer, Claude Code leaves out the first hints of the footer: ↑/↓ to navigate, then ←/→ to switch.",
+  "question": {
+    "questions": [
+      {
+        "question": "The test card needs a theme for its first screen. Pick the theme that the card shows when it opens for the first time, before any other choice?",
+        "header": "Theme",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Light",
+            "description": "A white background with dark text."
+          },
+          {
+            "label": "Dark",
+            "description": "A black background with light text."
+          },
+          {
+            "label": "System",
+            "description": "The theme follows the setting of the system."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0
+  ],
+  "keys": [
+    "1"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": {
+    "name": "claude-2.1.346-one-single-c46",
+    "index": 0,
+    "count": 1
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────\n  Ask · Theme\n\n  │ The test card needs a theme for its\n  │ first screen. Pick the theme that the\n  │ card shows when it opens for the first\n  │ time, before any other choice?\n  ❯ 1. Light\n       A white background with dark text.\n    2. Dark\n       A black background with light text.\n    3. System\n       The theme follows the setting of the\n       system.\n    4. Type something else\n\n  enter to select · esc to cancel"
+  }
+}

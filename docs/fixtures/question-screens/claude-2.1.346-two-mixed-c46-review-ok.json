@@ -1,0 +1,82 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.346",
+  "columns": 46,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.346 screen (hc read --json --lines 0), full-screen mode, 46 columns, 2026-12-13. In a terminal narrower than the whole footer, Claude Code leaves out the first hints of the footer: ↑/↓ to navigate, then ←/→ to switch.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color for the test card?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red",
+            "description": "A warm color."
+          },
+          {
+            "label": "Blue",
+            "description": "A cool color."
+          }
+        ]
+      },
+      {
+        "question": "Pick the sizes that fit?",
+        "header": "Sizes",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Small",
+            "description": "The small size."
+          },
+          {
+            "label": "Medium",
+            "description": "The medium size."
+          },
+          {
+            "label": "Large",
+            "description": "The large size."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    [
+      0,
+      2
+    ]
+  ],
+  "keys": [
+    "2",
+    "1",
+    "3",
+    "tab",
+    "enter"
+  ],
+  "step": {
+    "kind": "review",
+    "picks": [
+      1,
+      [
+        0,
+        2
+      ]
+    ]
+  },
+  "form": {
+    "name": "claude-2.1.346-two-mixed-c46",
+    "index": 4,
+    "count": 5
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────\n  Ask  Color ✔   Sizes ✔   Submit\n\n  Color:  Blue\n  Sizes:  Small, Large\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  enter to select · esc to cancel"
+  }
+}

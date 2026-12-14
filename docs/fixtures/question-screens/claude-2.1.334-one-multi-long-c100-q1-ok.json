@@ -1,0 +1,55 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.334",
+  "columns": 100,
+  "origin": "The dialog part of a real Claude Code 2.1.334 screen (hc read --json --lines 0) of the sandbox qbar, 100 columns. Claude Code draws `│ ` before each line of a question text over 80 cells.",
+  "question": {
+    "questions": [
+      {
+        "question": "Which parts of the demo project should the next nightly build include? Each part adds some minutes to the build, and a part that is not picked keeps its last good copy from the earlier build (the copies stay on this computer; nothing is deleted; a later build can pick the part again, and the list can change).",
+        "header": "Parts",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Reports",
+            "description": "The report pages."
+          },
+          {
+            "label": "Docs",
+            "description": "The manual and the guide."
+          },
+          {
+            "label": "Samples",
+            "description": "The sample programs."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    [
+      0,
+      2
+    ]
+  ],
+  "keys": [
+    "1",
+    "3",
+    "tab",
+    "enter"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": null,
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────────────────────────────────────────────\n←  ☐ Parts  ✔ Submit  →\n\n│ Which parts of the demo project should the next nightly build include? Each part adds some minutes\n│ to the build, and a part that is not picked keeps its last good copy from the earlier build (the\n│ copies stay on this computer; nothing is deleted; a later build can pick the part again, and the\n│ list can change).\n\n❯ 1. [ ] Reports\n         The report pages.\n  2. [ ] Docs\n         The manual and the guide.\n  3. [ ] Samples\n         The sample programs.\n  4. [ ] Type something\n     Submit\n────────────────────────────────────────────────────────────────────────────────────────────────────\n  5. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel"
+  }
+}

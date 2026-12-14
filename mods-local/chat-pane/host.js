@@ -2,11 +2,16 @@
 // sends messages via hc(), and runs the window commands of a draft chat's first Send.
 // Never called while checking() is true.
 import { appHome, exec, hc, readTextFile, runResult, window } from "herdr";
+import * as host from "herdr";
+import { readCardRequest, sendCardAnswer } from "./pi-card.js";
 import { randomUUID } from "crypto";
 import { sendMessage } from "../_lib/send.js";
 import { PI_PROFILE_READER_SCRIPT, isRelativePathCommand, parsePiProfile } from "./draft-options.js";
 
 export { readTranscript } from "../_lib/chat-read.js";
+
+export const cardRequest = (target, item) => readCardRequest(host, target, item);
+export const answerCard = (args) => sendCardAnswer(host, args);
 
 /** `hc send` with the conditions of send.js; the core types only while they all still hold. */
 export function sendToTerminal(address, text, condition) {

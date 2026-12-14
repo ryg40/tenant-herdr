@@ -31,6 +31,7 @@ import {
   formatCoordinatorNotification,
   buildSetPayload,
   readSpaceRoles,
+  spaceKey,
   writeSpaceRoles,
   setRoleModel,
   setRoleThinking,
@@ -60,7 +61,7 @@ function dryRunReply(space, preview = "Start: launch 2 empty terminals") {
       preview,
       coordinator_tokens: 214000,
       handoff: true,
-      launch: [{ terminal: "t1", role: "worker", model: "google/neon", thinking: "xhigh" }],
+      launch: [{ terminal: "t1", role: "worker", model: "agy/neon", thinking: "xhigh" }],
       skip: [],
     })}\n`,
     stderr: "",
@@ -111,7 +112,10 @@ test("preview always passes --dry-run, only Start omits it, and a second Start d
   assert.equal(calls.length, 1);
 
   // Changing a role triggers another dry run, still with --dry-run.
-  roles = setRoleThinking(setRoleModel(roles, "worker", "google/neon"), "worker", "xhigh");
+  // Any catalog worker model with the xhigh level serves here; the test does not depend on which one.
+  const changedWorker = ROLES.find((r) => r.id === "worker").models.find((m) => m !== "Any" && thinkingLevelsFor(m).includes("xhigh"));
+  roles = setRoleThinking(setRoleModel(roles, "worker", changedWorker), "worker", "xhigh");
+  assert.deepEqual(roles.worker, { model: changedWorker, thinking: "xhigh" });
   await runner.syncPanel({ open: true, space, roles, helper: DEFAULT_HELPER, reachable: true });
   assert.equal(calls.length, 2);
   assert.ok(calls[1].args.includes("--dry-run"));
@@ -143,7 +147,9 @@ test("Start sends local space id without machine prefix, targets space machine, 
   let remoteRoles = {};
   remoteRoles = setRoleThinking(setRoleModel(remoteRoles, "coordinator", "claude/opus"), "coordinator", "max");
   remoteRoles = setRoleThinking(setRoleModel(remoteRoles, "researcher", "codex/luna"), "researcher", "Any");
-  remoteRoles = setRoleThinking(setRoleModel(remoteRoles, "worker", "google/neon"), "worker", "xhigh");
+  // Any catalog worker model with the xhigh level serves here; the test does not depend on which one.
+  const remoteWorker = ROLES.find((r) => r.id === "worker").models.find((m) => m !== "Any" && thinkingLevelsFor(m).includes("xhigh"));
+  remoteRoles = setRoleThinking(setRoleModel(remoteRoles, "worker", remoteWorker), "worker", "xhigh");
   remoteRoles = setRoleModel(remoteRoles, "reviewer", "Any");
   writeSpaceRoles(setShared, remoteSpace.id, remoteRoles);
 
@@ -179,7 +185,7 @@ test("Start sends local space id without machine prefix, targets space machine, 
     roles: {
       coordinator: { model: "claude/opus", thinking: "max" },
       researcher: { model: "codex/luna" },
-      worker: { model: "google/neon", thinking: "xhigh" },
+      worker: { model: remoteWorker, thinking: "xhigh" },
     },
   });
 
@@ -205,7 +211,7 @@ test("Start sends local space id without machine prefix, targets space machine, 
 
 test("ambiguous failure after a real Start never retries, while a known missing-program spawn error falls back once", async () => {
   const space = { id: "box-a/sp-1", machine: "box-a" };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   const ambiguousErrors = [
     "`herdr.exec`: cannot run herdr-role-set: Exec format error (os error 8)",
@@ -275,7 +281,7 @@ test("two runner users sharing the owner never overlap, even if the dispatching 
   const spaceA = { id: "sp-a", machine: null };
   const spaceB = { id: "sp-b", machine: null };
   const rolesA = setRoleModel({}, "coordinator", "claude/opus");
-  const rolesB = setRoleModel({}, "worker", "google/neon");
+  const rolesB = setRoleModel({}, "worker", "agy/neon");
   const ownerOne = Symbol("v1");
   const ownerTwo = Symbol("v2");
 
@@ -331,7 +337,9 @@ test("a dry run requested during Start runs once after Start for the current spa
   const spaceA = { id: "box-a/sp-a", machine: "box-a" };
   const spaceB = { id: "box-b/sp-b", machine: "box-b" };
   const rolesA = setRoleThinking(setRoleModel({}, "coordinator", "claude/opus"), "coordinator", "max");
-  const rolesB1 = setRoleModel({}, "worker", "google/neon");
+  // Any catalog worker model with the xhigh level serves here; the test does not depend on which one.
+  const workerB = ROLES.find((r) => r.id === "worker").models.find((m) => m !== "Any" && thinkingLevelsFor(m).includes("xhigh"));
+  const rolesB1 = setRoleModel({}, "worker", workerB);
   const rolesB2 = setRoleThinking(rolesB1, "worker", "xhigh");
 
   await runner.syncPanel({ open: true, space: spaceA, roles: rolesA, helper: "/opt/fake", reachable: true });
@@ -359,7 +367,7 @@ test("a dry run requested during Start runs once after Start for the current spa
     version: 1,
     space: "sp-b",
     roles: {
-      worker: { model: "google/neon", thinking: "xhigh" },
+      worker: { model: workerB, thinking: "xhigh" },
     },
   });
   assert.equal(runner.stateFor(spaceB, rolesB2, { reachable: true }).status, "ok");
@@ -433,7 +441,7 @@ test("a fresh runner refuses takeover while a helper is still inside its timeout
 
   const localSpace = { id: "sp-1", machine: null };
   const remoteSpace = { id: "box-a/sp-2", machine: "box-a" };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   // Local Start records timeout and local grace separately.
   const localRun = runner1.start({ space: localSpace, roles, helper: DEFAULT_HELPER, reachable: true });
@@ -516,7 +524,7 @@ test("a fresh runner takes over past expiry when an exited helper's reply was lo
   });
 
   const space = { id: "sp-1", machine: null };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   runner1.start({ space, roles, helper: DEFAULT_HELPER, reachable: true });
   assert.equal(helperExited, true);
@@ -614,7 +622,7 @@ test("a late settlement from an old runner with a queued preview runs no dry run
   const spaceA = { id: "sp-a", machine: null };
   const spaceB = { id: "sp-b", machine: null };
   const rolesA = setRoleModel({}, "coordinator", "claude/opus");
-  const rolesB = setRoleModel({}, "worker", "google/neon");
+  const rolesB = setRoleModel({}, "worker", "agy/neon");
 
   // Runner 1 starts and queues a follow-up preview while running.
   const firstRun = runner1.start({ space: spaceA, roles: rolesA, helper: DEFAULT_HELPER, reachable: true });
@@ -681,7 +689,7 @@ test("a late missing-program reply after takeover dispatches no fallback and pre
   });
 
   const space = { id: "box-a/sp-1", machine: "box-a" };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   const firstRun = runner1.start({ space, roles, helper: DEFAULT_HELPER, reachable: true });
   const firstToken = shared(ACTIVE_RUN_KEY)?.token;
@@ -745,7 +753,7 @@ test("a missing-program reply in time dispatches the fallback once with a renewe
   });
 
   const space = { id: "box-a/sp-1", machine: "box-a" };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   const startRun = runner1.start({ space, roles, helper: DEFAULT_HELPER, reachable: true });
   const initialRecord = shared(ACTIVE_RUN_KEY);
@@ -799,7 +807,7 @@ test("a legacy record without grace is quarantined for the 620 s cap on the wall
   });
 
   const space = { id: "sp-1", machine: null };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   // Legacy record (Date.now() startedAt, no grace) stays live for the full 620 s cap
   // on the wall clock even while the monotonic clock is orders of magnitude smaller.
@@ -1033,8 +1041,10 @@ test("a saved copilot choice stays visible and marked unavailable when not offer
   // Newly picking an unoffered copilot model is rejected, while picking an offered fixed model works.
   const rejectedNew = setRoleModel({}, "reviewer", "copilot/gpt-6.2-sol", noLogin);
   assert.equal(rejectedNew.reviewer, undefined);
-  const replaced = setRoleModel(afterLogout, "worker", "google/neon", noLogin);
-  assert.deepEqual(replaced, { worker: { model: "google/neon", thinking: "high" } });
+  // Any fixed catalog worker model with the high level serves here; the test does not depend on which one.
+  const fixedWorker = ROLES.find((r) => r.id === "worker").models.find((m) => m !== "Any" && thinkingLevelsFor(m).includes("high"));
+  const replaced = setRoleModel(afterLogout, "worker", fixedWorker, noLogin);
+  assert.deepEqual(replaced, { worker: { model: fixedWorker, thinking: "high" } });
 });
 
 test("--models never runs concurrently with a dry run or Start", async () => {
@@ -1084,7 +1094,7 @@ test("--models never runs concurrently with a dry run or Start", async () => {
   const runner = new RoleSetRunner({ exec: fakeExec });
   const spaceA = { id: "box-a/sp-1", machine: "box-a" };
   const spaceB = { id: "sp-2", machine: null };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   // While --models is in flight, dry-run queues and Start is refused.
   const firstModels = runner.syncModels({ open: true, space: spaceA, helper: DEFAULT_HELPER, reachable: true });
@@ -1486,7 +1496,7 @@ test("setCoordinator never runs concurrently with dry-run, --models or Start, an
   const tabRunner = new RoleSetRunner({ exec: fakeExec, onToast: (n) => tabToasts.push(n), shared, setShared, now: clock });
 
   const space = { id: "sp-1", machine: null, tabs: [{ id: "c1" }, { id: "c2" }] };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   // 1. Click during Start: refused with a toast and not queued after Start ends.
   phaseDispatches = [];
@@ -1571,7 +1581,7 @@ test("stale Start preview is invalidated and refreshed across copies after a coo
   const tabRunner = new RoleSetRunner({ exec, shared, setShared, now: clock });
   const observerRunner = new RoleSetRunner({ exec, shared, setShared, now: () => 1_000_000 });
   const space = { id: "sp-1", machine: null, tabs: [{ id: "c1" }] };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   // Initial dry run populates the sidebar preview and enables Start.
   await sidebarRunner.syncPanel({ open: true, space, roles, helper: DEFAULT_HELPER, reachable: true });
@@ -1658,7 +1668,7 @@ test("with Set closed, Start stays off after a coordinator change until a fresh 
   const tabRunner = new RoleSetRunner({ exec, shared, setShared });
   const affected = { id: "__proto__", machine: null, tabs: [{ id: "c1" }] };
   const other = { id: "sp-other", machine: null, tabs: [{ id: "c2" }] };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   await sidebarRunner.syncPanel({ open: true, space: affected, roles, helper: DEFAULT_HELPER, reachable: true });
   sidebarRunner.syncPanel({ open: false, space: affected, roles, helper: DEFAULT_HELPER, reachable: true });
@@ -1699,7 +1709,7 @@ test("after a failed automatic dry run with Set closed, returning to the space r
   const tabRunner = new RoleSetRunner({ exec, shared, setShared });
   const affected = { id: "sp-1", machine: null, tabs: [{ id: "c1" }] };
   const other = { id: "sp-2", machine: null, tabs: [{ id: "c2" }] };
-  const roles = setRoleModel({}, "worker", "google/neon");
+  const roles = setRoleModel({}, "worker", "agy/neon");
 
   await tabRunner.setCoordinator({ space: affected, tabId: "c1", helper: DEFAULT_HELPER, reachable: true });
 
@@ -2754,7 +2764,7 @@ test("a refused handoff command or an older helper without the field copies noth
     null, 7, ["/handoff_coordinator pi"], "", "/handoff_coordinator ", "/handoff_coordinator",
     "/handoff_coordinator_x pi", "/spawn_agent pi", ` ${good}`, `${good} `, `${good}\n`, `${good}\nrm`, `${good}\r`,
     `${good}\u2028x`, `${good}\tx`, `${good}\u001b[31m`, `${good}\u0085x`,
-    `/handoff_coordinator pi ${"x".repeat(1000)}`, `${good} medium Use pi instead`,
+    `/handoff_coordinator pi ${"x".repeat(1000)}`, `${good} medium Use agy instead`,
   ];
   for (const value of refused) {
     const run = await pressStart({ preview: value, answer: value });
@@ -2927,4 +2937,67 @@ test("Copy All and Copy Subagents write dry-run text with no helper run, stay of
     assert.deepEqual(writes, [], label);
     assert.deepEqual(run.calls, before, label);
   }
+});
+
+test("agy/opus and agy/sonnet appear in their roles and offer only Any, low, medium, high", () => {
+  for (const roleId of ["coordinator", "worker", "reviewer"]) {
+    assert.ok(modelsForRole(roleId).includes("agy/opus"), `${roleId} offers agy/opus`);
+  }
+  assert.equal(modelsForRole("researcher").includes("agy/opus"), false);
+
+  for (const roleId of ["researcher", "reviewer"]) {
+    assert.ok(modelsForRole(roleId).includes("agy/sonnet"), `${roleId} offers agy/sonnet`);
+  }
+  for (const roleId of ["coordinator", "worker"]) {
+    assert.equal(modelsForRole(roleId).includes("agy/sonnet"), false);
+  }
+
+  for (const model of ["agy/opus", "agy/sonnet"]) {
+    const levels = thinkingLevelsFor(model);
+    assert.deepEqual(levels, ["Any", "low", "medium", "high"]);
+    assert.equal(levels.includes("xhigh"), false);
+    assert.equal(levels.includes("max"), false);
+  }
+
+  assert.deepEqual(
+    setRoleThinking(setRoleModel({}, "worker", "agy/opus"), "worker", "xhigh"),
+    { worker: { model: "agy/opus" } },
+  );
+  assert.deepEqual(
+    setRoleThinking(setRoleModel({}, "researcher", "agy/sonnet"), "researcher", "max"),
+    { researcher: { model: "agy/sonnet" } },
+  );
+});
+
+test("codex/astra (gpt-6.3-astra) offers Any and low to max, never minimal; a saved minimal falls back to Any", () => {
+  const levels = thinkingLevelsFor("codex/astra");
+  assert.deepEqual(levels, ["Any", "low", "medium", "high", "xhigh", "max"]);
+  // The other codex models keep minimal.
+  assert.ok(thinkingLevelsFor("codex/sol").includes("minimal"));
+
+  // A pick of minimal for astra is refused: the role keeps its model with no level (Any).
+  assert.deepEqual(
+    setRoleThinking(setRoleModel({}, "worker", "codex/astra"), "worker", "minimal"),
+    { worker: { model: "codex/astra" } },
+  );
+  // A switch from codex/sol at minimal to codex/astra drops the level.
+  assert.deepEqual(
+    setRoleModel(setRoleThinking(setRoleModel({}, "worker", "codex/sol"), "worker", "minimal"), "worker", "codex/astra"),
+    { worker: { model: "codex/astra" } },
+  );
+  assert.deepEqual(
+    setRoleThinking(setRoleModel({}, "reviewer", "codex/astra"), "reviewer", "low"),
+    { reviewer: { model: "codex/astra", thinking: "low" } },
+  );
+
+  // A space state saved before this change with codex/astra + minimal reads back as astra at Any.
+  const store = new Map();
+  store.set(spaceKey("sp-old"), { version: 1, roles: {
+    coordinator: { model: "codex/astra", thinking: "minimal" },
+    worker: { model: "codex/astra", thinking: "high" },
+  } });
+  assert.deepEqual(readSpaceRoles((k) => store.get(k), "sp-old"), {
+    coordinator: { model: "codex/astra" },
+    worker: { model: "codex/astra", thinking: "high" },
+  });
 });

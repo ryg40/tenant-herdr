@@ -962,6 +962,22 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   start. Hidden files, and files in hidden folders or in `node_modules` of
   `_lib`, give no reload. Clones (`mod.clone`) are siblings of `_lib` too,
   so their imports keep working.
+<!-- HERDR-FORK: the local quota meters (mods-local/quota-meters/README.md). -->
+- For missing or unwanted Codex or Claude rows in `quota-meters` or the
+  `chat-pane` footer, see “Meter controls” in `mods/quota-meters/README.md`.
+  Use `activate` or `deactivate` for visibility only. `claude-account use`
+  switches the live login.
+<!-- HERDR-FORK: the local chat view (mods-local/chat-pane/README.md). -->
+- For a typed answer (free text) on a question card of Pi or Claude Code,
+  see `chatMode` under “Props” in `mods/chat-pane/README.md`. The field
+  shows only on the four chat themes; Claude Code gets it only while its
+  `PermissionRequest` hook offers free text. Else use the options or the
+  terminal. Chat mode reads an agy terminal read-only: it sends nothing.
+<!-- HERDR-FORK: the Role models panel (mods-local/spaces-status/README.md). -->
+- For the model table rows and thinking levels that the Role models panel
+  of `spaces-status` offers, see “What it does” in
+  `mods/spaces-status/README.md`; for the red line that turns `Start` off,
+  see “Table fields of the dry run” there.
 <!-- HERDR-FORK: the local mod artifacts (mods-local/artifacts/README.md). -->
 - When the mod `artifacts` is installed (from the source tree's
   `mods-local/artifacts/`; it is not shipped), `mods/artifacts/README.md`

@@ -39,7 +39,7 @@ export async function listDocument({ signal } = {}) {
   let timer;
   let open = true;
   let doc;
-  // The rows of a Pi question record: the index of the row, the lease of the record on the local clock
+  // The rows of a question record: the index of the row, the lease of the record on the local clock
   // (as RequestTracker.sync maps it), and the line that the row gives when the lease has passed.
   const leases = [];
   try {
@@ -86,26 +86,26 @@ export async function listDocument({ signal } = {}) {
         const sid = verified ? target.recordTitle : null;
         const call = newestUnansweredToolCall(reader.parser.turns);
         const asked = call?.question?.state === "pending";
-        // A Pi question: the record of pi-requests.js for this call, when it is pending.
-        let piReq = null;
+        // Use the same record, call checks and lease as RequestTracker.sync.
+        let recordReq = null;
         let leaseMs = null;
-        if (asked && sid && target.agent === "pi") {
+        if (asked && sid && (target.agent === "pi" || target.agent === "claude")) {
           const left = Math.floor(until - performance.now());
           if (left <= 0) return;
-          const spool = await readPermissionSpool({ machine: entry.machine, terminal: splitAddress(terminal.address).bare, session: sid, kind: "question", timeoutMs: left });
+          const spool = await readPermissionSpool({ machine: entry.machine, terminal: splitAddress(terminal.address).bare, session: sid, kind: "question", agent: target.agent, timeoutMs: left });
           if (!open) return;
-          if (!spool.ok) { reqState[i] = spool.state; return; }
-          const rec = selectQuestionRecord(spool.records, { toolCallId: call.id, nowMs: spool.nowMs });
+          if (!spool.ok && target.agent === "pi") { reqState[i] = spool.state; return; }
+          const rec = spool.ok && selectQuestionRecord(spool.records, { call, nowMs: spool.nowMs });
           // The `hook` line of the stream: a sendable row, or a Pi coordinator of another machine (a read-only stream).
           const hook = found[i] || (entry.machine !== null && remotePiCoordinator(terminal, target));
-          piReq = rec ? questionRequestFromRecord(rec, sid, lineId(call.itemKey), { hook }) : null;
-          if (piReq) leaseMs = piLeaseMs(spool, rec);
+          recordReq = rec ? questionRequestFromRecord(rec, sid, lineId(call.itemKey), { hook }) : null;
+          if (recordReq) leaseMs = piLeaseMs(spool, rec);
         }
         const line = asked
           ? questionRequestFromCall(call, terminal, sid, { canKeys: found[i] && target.agent === "claude" })
           : fallbackRequest("question", terminal, sid);
-        if (piReq) leases.push({ i, leaseMs, line });
-        reqs[i] = [piReq ?? line];
+        if (recordReq) leases.push({ i, leaseMs, line });
+        reqs[i] = [recordReq ?? line];
         reqState[i] = "current";
       } else if (k === "permission") {
         const res = await verifySession(target);
