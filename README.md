@@ -18,6 +18,12 @@ Then close the app, and install the local mods with `scripts/mods-local install`
 It also writes the fork defaults of `defaults-local/` (UI font, theme, key bindings and the start layout `tenant-hairline`) where the app home has no value of its own, the UI font and theme only into a `settings.json` that the app made; `--no-defaults` leaves them out. Close the app before you run it.
 The start layout goes into each app home whose `shared.json` has no `"layout"` key. The app writes that key at its first start, so to start a new home with this layout, run the install before the first start: [defaults-local/README.md](defaults-local/README.md) gives the steps.
 
+The optional [Neovim editor](mods-local/nvim-editor/README.md) supports only local Linux spaces and is off by default.
+It downloads nothing until you run setup.
+With a compatible Neovim already installed, `scripts/nvim-editor setup` (or `setup --lazyvim`) downloads the pinned LazyVim plugins from GitHub.
+On Linux x86_64, `setup --nvim` downloads only Neovim from GitHub, and `setup --nvim --lazyvim` downloads both.
+Add `--dry-run` to list the downloads without fetching them.
+
 This fork sends no telemetry and no feedback, the app does not update itself, and it has no default release address.
 By default, the setup screen hides both "Install it for me" and "Update herdr-core" and downloads nothing; instead it shows manual build-from-source steps.
 Only when a person sets `HERDR_RELEASES_URL` to a non-empty value do those buttons appear and use that address (including the macOS bundle completion after `hc update`).

@@ -7,7 +7,7 @@ the install tool does.
 | File | Written into the app home | Default |
 | --- | --- | --- |
 | `settings.json` | `settings.json` | `"ui_font": "JetBrains Mono"`, `"theme": "claude-dark"` (`themes-local/claude-dark.json`) |
-| `shared.json` | `shared.json` | `"layout": "tenant-hairline"`: the start layout |
+| `shared.json` | `shared.json` | `"layout": "tenant-hairline"`: the start layout. `editor.features`: the editor is off. Its other switches default to on. |
 | `keys.json` | `keys.json` | the key bindings for Linux (the app's Windows keys use the same file) |
 
 `zoom` and `font_size` are no fork defaults: they depend on the display. The role models of

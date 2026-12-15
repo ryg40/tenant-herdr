@@ -14,6 +14,19 @@ export const RAIL = [
   { id: "timeline-panel", mod: "timeline-panel", label: "Timeline", icon: "mods/flat-tabs/rail-timeline.svg" },
 ];
 
+// The editor side panel sits statically inside `right-panels` (hidden while `editor.features` is
+// off). Kept separate from `RAIL` so rail consumers that do not read `editor.features` (such as
+// `rail-resize`'s collapsed strip) never show it while the feature is off; `flat-tabs` still
+// counts a visible `editor-side` block when deciding whether hiding another rail panel empties
+// `right`.
+export const EDITOR_SIDE_PANEL = {
+  id: "editor-side",
+  mod: "nvim-editor",
+  role: "side",
+  label: "Editor",
+  icon: "mods/flat-tabs/rail-editor.svg",
+};
+
 /** Right-rail mods that show a count mark: shared key `{ count, at }` and folded header height in px. */
 export const RAIL_MARKS = {
   walkr: { key: "walkr.waiting", head: 42 },
@@ -62,5 +75,7 @@ export function railPath(root, entry, railId = "right") {
     return inner ? [...outer, ...inner.slice(1)] : null;
   };
   return inRight((n) => n.id === entry.id && n.type === "block")
-    ?? inRight((n) => n.type === "block" && (entry.mods ?? [entry.mod]).includes(n.content?.mod));
+    ?? inRight((n) => n.type === "block"
+      && (entry.mods ?? [entry.mod]).includes(n.content?.mod)
+      && (entry.role === undefined || n.content?.props?.role === entry.role));
 }

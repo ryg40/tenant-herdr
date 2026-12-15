@@ -2,7 +2,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input, Popup } from "gpui-base";
-import { hc, run, theme, themes, fonts, updates, telemetry, settings, layouts, shared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
+import { hc, run, theme, themes, fonts, updates, telemetry, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, notify, window } from "herdr";
 
 const I = (name) => `frame/settings/${name}.svg`;
 
@@ -12,11 +12,31 @@ const FORK_NO_TELEMETRY = true;
 const SECTIONS = [
   { id: "look", title: "Look", icon: "palette" },
   ...(window()?.platform === "macos" ? [{ id: "keyboard", title: "Keyboard", icon: "keyboard" }] : []),
+  // HERDR-FORK: the per-space Neovim editor (mods/nvim-editor).
+  { id: "editor", title: "Editor", icon: "editor" },
   { id: "machines", title: "Machines", icon: "server" },
   { id: "alerts", title: "Alerts", icon: "bell" },
   { id: "updates", title: "Updates", icon: "refresh" },
   { id: "privacy", title: "Privacy", icon: "shield" },
 ];
+
+// HERDR-FORK: frame screens cannot import mods/_lib/editor/features.js. Keep its defaults here too.
+const EDITOR_SWITCHES = [
+  ["enabled", false, "Editor (Neovim) per space", "Use the nvim-editor mod in all local spaces."],
+  ["column", true, "Editor column"],
+  ["chrome", true, "Native tab line and status bar"],
+  ["tree", true, "Files open in the editor", "Click a file in the tree to edit it instead of previewing it."],
+  ["side", true, "Side panel (marks and queue)"],
+  ["pickr", true, "Pickr block selection", "Select whole blocks of text for comments."],
+  ["queue", true, "Send queue", "Send one queued message when the coordinator stops."],
+  ["lazyvim", true, "LazyVim base", "Use LazyVim at startup if you installed it."],
+];
+
+function editorFeatures() {
+  const saved = shared("editor.features");
+  return Object.fromEntries(EDITOR_SWITCHES.map(([key, fallback]) =>
+    [key, typeof saved?.[key] === "boolean" ? saved[key] : fallback]));
+}
 
 const LOOKS = { main: "Herdr", terminals: "Terminals", win98: "Herdr 98" };
 const APPEARANCES = [
@@ -232,11 +252,10 @@ export default class Settings extends View {
       .h(20)
       .rounded(10)
       .p(2)
-      .cursor_pointer()
       .bg(on ? t.accent : t.hover)
       .flex()
       .when(on, (el) => el.justify_end())
-      .on_click(onClick)
+      .when(Boolean(onClick), (el) => el.cursor_pointer().on_click(onClick))
       .child(div().w(16).h(16).rounded(8).bg(on ? t.accent_foreground : t.muted));
   }
 
@@ -592,6 +611,28 @@ export default class Settings extends View {
           .on_click((_e, cx) => this.change((p) => { p.option_as_alt = value; }, cx))
           .child(div().text_color(on ? t.accent : t.muted).child(on ? "◉" : "○"))
           .child(div().text_size(14).text_color(t.foreground).child(label));
+      }));
+  }
+
+  // HERDR-FORK: Editor ---------------------------------------------------
+
+  editor(t) {
+    const features = editorFeatures();
+    const toggle = (key) => {
+      // A mod command can change the master switch between drawing and clicking.
+      const current = editorFeatures();
+      if (key !== "enabled" && !current.enabled) return;
+      setShared("editor.features", { ...current, [key]: !current[key] });
+    };
+    return v_flex()
+      .w_full()
+      .child(this.heading(t, "Editor"))
+      .child(div().text_size(12).text_color(t.muted).whitespace_normal()
+        .child("For a personal layout, run scripts/mods-local layout-plan <name> --apply."))
+      .children(EDITOR_SWITCHES.map(([key, , title, about]) => {
+        const disabled = key !== "enabled" && !features.enabled;
+        const control = this.toggle(t, `st-editor-${key}`, features[key], disabled ? null : () => toggle(key));
+        return this.row(t, title, about, control).when(disabled, (el) => el.opacity(0.5));
       }));
   }
 
@@ -992,6 +1033,8 @@ export default class Settings extends View {
                       ? this.look(t, cx)
                       : this.section === "keyboard"
                         ? this.keyboard(t)
+                      : this.section === "editor"
+                        ? this.editor(t)
                       : this.section === "machines"
                         ? this.machines(t)
                       : this.section === "alerts"

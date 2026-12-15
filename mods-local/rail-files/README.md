@@ -1,9 +1,34 @@
 # Rail files
 
 Herdr's shipped `files` mod (app 0.1.17) for the Files block of the right
-rail, with one change: a click on its header folds the block. The app
-replaces a shipped mod at each start, so the change lives in this copy. It
-draws the icons of the shipped mod (`mods/files/*.svg`).
+rail, with two local changes: a click on its header folds the block, and when
+the local editor and `tree` are on, the tree belongs to the space.
+A plain click opens a file in the editor only with `tree` and `column` on. The app replaces a shipped mod at each start, so the
+changes live in this copy. It draws the icons of the shipped mod
+(`mods/files/*.svg`).
+
+## Editor tree (per space)
+
+When `editor.features` has `enabled` and `tree` set to `true` for a local
+space:
+
+- The root stays on the folder of the space and does not follow the focused
+  pane. Without a space folder, it uses the first live space terminal's
+  working folder or the home folder, like the editor.
+- Open folders and the selected file are saved per space key in
+  `localStorage` (`rail-files.spaces`) and come back after a restart.
+- With `column` on, a plain click writes a request to `editor.open-request`
+  (`_lib/editor/open-request.js`) for the editor of the space.
+  With `column` off, the same click opens the preview.
+- A modifier-click (`Shift`, `Alt`, `Ctrl` or `Cmd` + click) opens the
+  built-in read-only preview inside the block.
+- The file shown by the editor (`current: true` in the space's state file)
+  is marked in the tree, and its folders expand one time when that file
+  changes without moving the scroll position. The `state/` folder is watched
+  with `watchFolder` when it exists.
+
+When `enabled` or `tree` is off, or for a remote space, the tree follows
+the pane and previews files. In both modes, a folder closes if it fails to load.
 
 ## The fold of a rail panel
 

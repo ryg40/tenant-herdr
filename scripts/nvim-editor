@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Set up the private Neovim for the Herdr editor (Linux).
+
+    scripts/nvim-editor setup [--nvim] [--lazyvim] [--dry-run]
+    scripts/nvim-editor doctor
+    scripts/nvim-editor clean [--dry-run] [--force]
+
+Clean removes private data, state (including swap files) and cache.
+
+With no selection, setup restores LazyVim. --nvim alone installs only the binary.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.request import urlopen
+
+APP = "tenant-herdr-nvim"
+ROOT = Path(__file__).resolve().parents[1] / "mods-local/nvim-editor/nvim"
+VERSION = "0.13.0"
+ARCHIVE = f"https://github.com/neovim/neovim/releases/download/v{VERSION}/nvim-linux-x86_64.tar.gz"
+# GitHub releases/tags/v0.13.0, digest of the nvim-linux-x86_64.tar.gz asset.
+SHA256 = "c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0"
+LAZY_TAG = "v11.17.5"
+# lazy-lock.json has names but not repository URLs. Use the full set with
+# chrome and tree off so changing either setting never needs a download.
+REPOS = {
+    "LazyVim": "LazyVim/LazyVim",
+    "bufferline.nvim": "akinsho/bufferline.nvim",
+    "catppuccin": "catppuccin/nvim",
+    "conform.nvim": "stevearc/conform.nvim",
+    "flash.nvim": "folke/flash.nvim",
+    "gitsigns.nvim": "lewis6991/gitsigns.nvim",
+    "grug-far.nvim": "MagicDuck/grug-far.nvim",
+    "lazy.nvim": "folke/lazy.nvim",
+    "lazydev.nvim": "folke/lazydev.nvim",
+    "lualine.nvim": "nvim-lualine/lualine.nvim",
+    "mini.ai": "nvim-mini/mini.ai",
+    "mini.icons": "nvim-mini/mini.icons",
+    "mini.pairs": "nvim-mini/mini.pairs",
+    "noice.nvim": "folke/noice.nvim",
+    "nui.nvim": "MunifTanjim/nui.nvim",
+    "nvim-lint": "mfussenegger/nvim-lint",
+    "nvim-lspconfig": "neovim/nvim-lspconfig",
+    "nvim-treesitter": "nvim-treesitter/nvim-treesitter",
+    "nvim-treesitter-textobjects": "nvim-treesitter/nvim-treesitter-textobjects",
+    "nvim-ts-autotag": "windwp/nvim-ts-autotag",
+    "plenary.nvim": "nvim-lua/plenary.nvim",
+    "snacks.nvim": "folke/snacks.nvim",
+    "todo-comments.nvim": "folke/todo-comments.nvim",
+    "tokyonight.nvim": "folke/tokyonight.nvim",
+    "trouble.nvim": "folke/trouble.nvim",
+    "ts-comments.nvim": "folke/ts-comments.nvim",
+    "which-key.nvim": "folke/which-key.nvim",
+}
+
+
+def folder(kind, default):
+    root = Path(os.environ.get(f"XDG_{kind}_HOME") or Path.home() / default)
+    target = root / APP
+    if (not root.is_absolute() or root.parent == root or ".." in root.parts
+            or APP in root.parts or "nvim" in root.parts or target.resolve() != target):
+        raise ValueError(f"unsafe {kind} folder: {target}")
+    return target
+
+
+def check_recovery(state):
+    swap = state / "swap"
+    if swap.exists() and any(swap.iterdir()):
+        raise ValueError(f"recover or remove the swap files in {swap} before cleaning")
+    root = Path(os.environ.get("XDG_RUNTIME_DIR") or "")
+    runtime = root / APP if root.is_absolute() else Path(f"/tmp/{APP}-{os.getuid()}")
+    if not runtime.exists():
+        return
+    for path in runtime.iterdir():
+        if not path.is_socket():
+            continue
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(1)
+            try:
+                client.connect(str(path))
+            except (ConnectionRefusedError, FileNotFoundError):
+                continue  # A stale socket after a crash.
+            raise ValueError(f"close the editor at {path} before cleaning")
+
+
+def clean(folders, dry_run, force):
+    # Check every target before deleting the first. Do not follow an XDG
+    # redirect outside HOME, even if the destination also ends in APP.
+    home = Path.home().resolve()
+    for path in folders:
+        if home.parent == home or not path.is_relative_to(home) or (path.exists() and not path.is_dir()):
+            raise ValueError(f"refusing to remove {path}")
+    if not force:
+        check_recovery(folders[1])
+    print("Remove only:", *folders, sep="\n", flush=True)
+    if not dry_run:
+        for path in folders:
+            if path.exists():
+                shutil.rmtree(path)
+
+
+def install_nvim(dest, dry_run):
+    binary = dest / "bin/nvim"
+    if dest.exists() and not (binary.is_file() and os.access(binary, os.X_OK)):
+        raise ValueError(f"refusing to replace {dest}")
+    if dest.exists():
+        print(f"Already present: {binary}")
+        return
+    print(f"{ARCHIVE} -> {dest} (sha256 {SHA256})", flush=True)
+    if dry_run:
+        return
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        archive = Path(tmp) / "nvim.tar.gz"
+        with urlopen(ARCHIVE, timeout=60) as response, archive.open("wb") as f:
+            shutil.copyfileobj(response, f)
+        with archive.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        if digest != SHA256:
+            raise ValueError(f"Neovim SHA-256 mismatch: {digest}")
+        with tarfile.open(archive) as tar:
+            tar.extractall(tmp, filter="data")
+        (Path(tmp) / "nvim-linux-x86_64").rename(dest)
+    print(binary)
+
+
+def startup_files(lazy):
+    # The loader and LazyVim import specs before errors can reach init.lua.
+    # Include the entry points of both eager plugins as well.
+    paths = [lazy / f"{p}.nvim/lua/{p}/init.lua" for p in ("snacks", "tokyonight")]
+    for name in ("LazyVim", "lazy.nvim"):
+        paths.extend((lazy / name / "lua").rglob("*.lua"))
+    return {str(p.relative_to(lazy)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+
+
+def install_lazy(binary, data, config, dry_run):
+    lazy = data / "lazy"
+    manager = lazy / "lazy.nvim"
+    source = ROOT / "lazy-lock.json"
+    lock = json.loads(source.read_text())
+    if lock.keys() != REPOS.keys():
+        raise ValueError("repository list and lazy-lock.json differ")
+    print(f"Restore into {lazy} with {binary}; lazy.nvim {LAZY_TAG}:")
+    specs = {}
+    for name, repo in REPOS.items():
+        if (lazy / name).resolve() != lazy / name:
+            raise ValueError(f"unsafe plugin folder: {lazy / name}")
+        specs[name] = dict(lock[name], repo=repo)
+        print(f"https://github.com/{repo}.git {lock[name]['commit']}", flush=True)
+    if dry_run:
+        return
+    lazy.mkdir(parents=True, exist_ok=True)
+    config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not manager.exists():
+        subprocess.run(["git", "-c", "advice.detachedHead=false", "clone", "--filter=blob:none", "--branch", LAZY_TAG,
+                        "https://github.com/folke/lazy.nvim.git", manager], check=True)
+    head = subprocess.check_output(["git", "-C", manager, "rev-parse", "HEAD"], text=True)
+    if head.strip() != lock["lazy.nvim"]["commit"]:
+        raise ValueError(f"unexpected lazy.nvim revision in {manager}")
+
+    # lazy.nvim rewrites its lock. Publish the copy only after a complete restore.
+    with tempfile.TemporaryDirectory(dir=config) as tmp:
+        work = Path(tmp) / source.name
+        shutil.copyfile(source, work)
+        subprocess.run([binary, "--headless", "-n", "-i", "NONE", "-l",
+                        ROOT / "lua/config/restore.lua", work, json.dumps(specs)],
+                       cwd=data, check=True)
+        if work.read_bytes() != source.read_bytes():
+            raise ValueError("restored revisions do not match lazy-lock.json")
+        startup = Path(tmp) / "startup.json"
+        startup.write_text(json.dumps(startup_files(lazy)))
+        startup.replace(config / startup.name)
+        work.replace(config / source.name)
+    print(f"Restored {config / source.name}")
+
+
+def doctor(binary, data, config):
+    version = subprocess.check_output([binary, "--version"], text=True)
+    print(f"{binary}: {version.splitlines()[0]}")
+    missing = [name for name in REPOS if not (data / "lazy" / name / "lua").is_dir()]
+    if missing:
+        print("Missing plugins:", ", ".join(missing))
+    lock = config / "lazy-lock.json"
+    if not lock.is_file() or lock.read_bytes() != (ROOT / lock.name).read_bytes():
+        print(f"Missing or outdated: {lock}")
+    if not (config / "startup.json").is_file():
+        print(f"Missing: {config / 'startup.json'}")
+    # Use the same startup path and feature selection as the terminal. Never
+    # inherit a space's files, session or outbox from a calling Neovim.
+    for key in ("KEY", "SPACE", "STATE", "OUTBOX"):
+        os.environ.pop("TENANT_EDITOR_" + key, None)
+    probe = "+lua print(require('config.lazy').active and 'Mode: LazyVim' or 'Mode: plain')"
+    result = subprocess.run([binary, "--headless", "-n", "-i", "NONE", "-u", ROOT / "init.lua",
+                             probe, "+qa"], cwd=ROOT.parent.parent, capture_output=True,
+                            text=True, check=True, timeout=15)
+    print((result.stdout + result.stderr).strip())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    setup = commands.add_parser("setup")
+    setup.add_argument("--nvim", action="store_true", help="install the pinned Linux x86_64 binary")
+    setup.add_argument("--lazyvim", action="store_true", help="restore the pinned plugins")
+    commands.add_parser("doctor")
+    clear = commands.add_parser("clean", description="Remove private data, state (including swap files) and cache.")
+    clear.add_argument("--force", action="store_true", help="remove even with a live editor or swap files; unsaved text can be lost")
+    for cmd in (setup, clear):
+        cmd.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+
+    os.environ["NVIM_APPNAME"] = APP
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    data = folder("DATA", ".local/share")
+    config = folder("CONFIG", ".config")
+    state = folder("STATE", ".local/state")
+    cache = folder("CACHE", ".cache")
+    if config in (data, state, cache):
+        raise ValueError("config must not share a folder with data, state or cache")
+    if args.command == "clean":
+        return clean([data, state, cache], args.dry_run, args.force)
+
+    dest = data / f"nvim-{VERSION}"
+    binary = dest / "bin/nvim"
+    if binary.resolve() != binary:
+        raise ValueError(f"unsafe Neovim path: {binary}")
+    if args.command == "setup" and args.nvim:
+        install_nvim(dest, args.dry_run)
+        if not args.lazyvim:
+            return
+    elif not binary.exists():
+        binary = "nvim"
+    if (args.command == "doctor" or not args.dry_run) and not shutil.which(binary):
+        raise ValueError(f"missing Neovim: {binary}. Run scripts/nvim-editor setup --nvim")
+    if args.command == "doctor":
+        if binary == "nvim":
+            print("No private Neovim. Using the binary from PATH.")
+        doctor(binary, data, config)
+    else:
+        install_lazy(binary, data, config, args.dry_run)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"nvim-editor: {e.cmd[0]} exited with status {e.returncode}")
+    except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as e:
+        sys.exit(f"nvim-editor: {e}")

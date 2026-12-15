@@ -38,7 +38,8 @@ import {
   isSpaceReachable,
   COORDINATOR_BUSY_MESSAGE,
 } from "../_lib/role-set-runner.js";
-import { RAIL, pathShown, railPath, railClick } from "./rail-buttons.js";
+import { RAIL, pathShown, railPath, railClick, editorButtonState, EDITOR_COMMAND } from "./rail-buttons.js";
+import { FEATURES_KEY } from "../_lib/editor/features.js";
 import { OPEN_KEYS } from "../_lib/rail-open.js";
 import { FOLD_KEY } from "../_lib/fold.js";
 import { RAIL_RESIZE_KEY, planRailRestore } from "../_lib/rail-resize.js";
@@ -520,6 +521,29 @@ export default class Tabs extends View {
         ));
     };
     const railButtons = RAIL.map(railButton).filter(Boolean);
+    const editorState = this.isCheck
+      ? { command: EDITOR_COMMAND, on: false }
+      : editorButtonState(root, shared(FEATURES_KEY));
+    const editorButton = editorState
+      ? (hairline
+        ? h_flex().id("rail-editor").h(S.controlHeight).px(7).gap(4).flex_none().items_center().rounded(S.radius.chip).border_1().cursor_pointer()
+          .text_size(S.fontSize.small)
+          .when(editorState.on, el => el.bg(t.hover).border_color(t.hover).text_color(t.foreground).font_medium())
+          .when(!editorState.on, el => el.border_color(t.border).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+          .on_mouse_down("left", stop)
+          .tooltip(editorState.on ? "Hide Editor" : "Show Editor")
+          .on_click(() => run(editorState.command))
+          .child(svg("mods/flat-tabs/rail-editor.svg").size(12).flex_none())
+          .child("Editor")
+        : div().id("rail-editor").relative().size(26).flex_none().flex().items_center().justify_center().rounded_full().border_1().cursor_pointer()
+          .when(editorState.on, el => el.bg(t.selected).border_color(t.accent).text_color(t.foreground))
+          .when(!editorState.on, el => el.bg(t.surface).border_color(t.border).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)))
+          .on_mouse_down("left", stop)
+          .tooltip(editorState.on ? "Hide Editor" : "Show Editor")
+          .on_click(() => run(editorState.command))
+          .child(svg("mods/flat-tabs/rail-editor.svg").size(13)))
+      : null;
+    const hasRailGroup = railButtons.length > 0 || Boolean(editorButton);
     this.hasMark = hasMark;
     const plusButton = button("tab-new", "+", () => openOverlay({ mod: "plus-menu", kind: "popup", width: 250, height: 512 }));
     const bar = hairline
@@ -532,7 +556,7 @@ export default class Tabs extends View {
           .child(plusButton.ml(2)))
         .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
-        .when(railButtons.length > 0, el => el.child(div().w(1).h(14).mx(2).flex_none().bg(t.border)).children(railButtons))
+        .when(hasRailGroup, el => el.child(div().w(1).h(14).mx(2).flex_none().bg(t.border)).when(Boolean(editorButton), e => e.child(editorButton)).children(railButtons))
         .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
           .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
           .child(button("close-window", w.platform === "windows" ? svg("mods/tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))))
@@ -545,7 +569,7 @@ export default class Tabs extends View {
         .child(plusButton)
         .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
-        .when(railButtons.length > 0, el => el.child(div().w(1).h(16).mx(2).flex_none().bg(t.border)).children(railButtons))
+        .when(hasRailGroup, el => el.child(div().w(1).h(16).mx(2).flex_none().bg(t.border)).when(Boolean(editorButton), e => e.child(editorButton)).children(railButtons))
         .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs/win-min.svg").size(16) : "−", () => run("window.minimize")))
           .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
           .child(button("close-window", w.platform === "windows" ? svg("mods/tabs/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));

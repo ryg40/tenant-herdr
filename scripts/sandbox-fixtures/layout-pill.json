@@ -6,6 +6,9 @@
   "titlebar": "none",
   "gap": 8,
   "padding": 8,
+  "floating": [
+    { "id": "editor-sync", "content": { "mod": "nvim-editor", "props": { "role": "sync" } }, "edge": "right", "align": "end" }
+  ],
   "children": [
     {
       "id": "sidebar",
@@ -79,6 +82,30 @@
               ]
             },
             {
+              "id": "editor",
+              "type": "column",
+              "hidden": true,
+              "size": { "weight": 1 },
+              "min": 240,
+              "resizable": false,
+              "background": "background",
+              "border": { "width": 1, "color": "border" },
+              "radius": 12,
+              "children": [
+                { "id": "editor-tabs", "type": "block", "content": { "mod": "nvim-editor", "props": { "role": "tabs" } }, "size": { "px": 60 } },
+                {
+                  "id": "editor-terms",
+                  "type": "stack",
+                  "active": "editor-empty",
+                  "children": [
+                    { "id": "editor-empty", "type": "block", "content": { "mod": "nvim-editor", "props": { "role": "empty" } } },
+                    { "id": "editor-preview", "type": "block", "content": { "mod": "nvim-editor", "props": { "role": "preview" } } }
+                  ]
+                },
+                { "id": "editor-status", "type": "block", "content": { "mod": "nvim-editor", "props": { "role": "status" } }, "size": { "px": 28 } }
+              ]
+            },
+            {
               "id": "right",
               "type": "stack",
               "active": "right-panels",
@@ -94,7 +121,8 @@
                   "children": [
                     { "id": "tree", "type": "block", "content": { "mod": "rail-files" }, "size": { "weight": 2 }, "min": 42, "title": "Files" },
                     { "id": "artifacts", "type": "block", "content": { "mod": "artifacts" }, "size": { "weight": 1 }, "min": 42, "title": "Artifactr" },
-                    { "id": "walkr", "type": "block", "content": { "mod": "walkr" }, "size": { "weight": 1 }, "min": 42, "title": "Walkr" }
+                    { "id": "walkr", "type": "block", "content": { "mod": "walkr" }, "size": { "weight": 1 }, "min": 42, "title": "Walkr" },
+                    { "id": "editor-side", "type": "block", "hidden": true, "content": { "mod": "nvim-editor", "props": { "role": "side" } }, "size": { "weight": 1 }, "min": 42, "title": "Editor" }
                   ]
                 }
               ]

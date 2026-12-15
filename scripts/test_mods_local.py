@@ -179,6 +179,16 @@ class ModsLocal(unittest.TestCase):
             self.src(f"mods-local/{name}/main.js", f"// a stand-in of {name}\nexport default {{}};\n")
             self.src(f"mods-local/{name}/mod.json", "{}\n")
 
+    def editor_mod(self):
+        self.src("mods-local/nvim-editor/main.js", "export default {};\n")
+        self.src("mods-local/nvim-editor/mod.json", "{}\n")
+        self.src("mods-local/nvim-editor/nvim/init.lua", "-- init\n")
+        self.src("mods-local/nvim-editor/nvim/lua/tenant_editor/init.lua", "return {}\n")
+        self.src("mods-local/nvim-editor/nvim/lazy-lock.json", '{"lazy.nvim": {"commit": "abc"}}\n')
+        self.src("mods-local/nvim-editor/test/mod.test.js", "// not installed\n")
+        self.src("mods-local/nvim-editor/nvim/test/lua.test.lua", "-- not installed\n")
+        self.src("mods-local/nvim-editor/nvim/lua/tenant_editor/rpc.test.lua", "-- not installed\n")
+
     def fork_defaults(self):
         """A small defaults-local/ in the checkout: two settings, the start layout and three bindings."""
         self.src("defaults-local/settings.json", json.dumps({"ui_font": "F", "theme": "t"}, indent=2) + "\n")
@@ -651,6 +661,194 @@ class ModsLocal(unittest.TestCase):
                 self.assertEqual(keys_path.read_text(encoding="utf-8"), raw, label)
                 self.ok("rollback")
                 self.assertEqual(keys_path.read_text(encoding="utf-8"), raw, label)
+
+    def test_install_copies_nvim_editor_with_nvim_files_without_tests_and_writes_nothing_outside_home(self):
+        self.editor_mod()
+        before_home, outside = self.home_state(), self.outside_home()
+        dry = self.ok("install", "--dry-run")
+        self.assertEqual(self.home_state(), before_home)
+        self.assertEqual(self.outside_home(), outside)
+        for rel in ("nvim/init.lua", "nvim/lua/tenant_editor/init.lua", "nvim/lazy-lock.json", "main.js"):
+            self.assertIn(rel, dry.stdout)
+        for skipped in ("mod.test.js", "lua.test.lua", "rpc.test.lua"):
+            self.assertNotIn(skipped, dry.stdout)
+
+        self.ok("install")
+        self.assertEqual(self.outside_home(), outside)
+        for rel in ("main.js", "mod.json", "nvim/init.lua", "nvim/lua/tenant_editor/init.lua", "nvim/lazy-lock.json"):
+            self.assertEqual(
+                (self.home / "mods/nvim-editor" / rel).read_bytes(),
+                (self.repo / "mods-local/nvim-editor" / rel).read_bytes(),
+                rel,
+            )
+        for skipped in ("test/mod.test.js", "nvim/test/lua.test.lua", "nvim/lua/tenant_editor/rpc.test.lua"):
+            self.assertFalse(os.path.lexists(self.home / "mods/nvim-editor" / skipped), skipped)
+
+        self.ok("rollback")
+        self.assertEqual(self.home_state(), before_home)
+        self.assertEqual(self.outside_home(), outside)
+
+    def test_layout_plan_adds_preview_to_an_existing_editor_without_rewriting_the_layout(self):
+        self.editor_mod()
+        self.ok("install")
+        layout = self.home / "layouts/personal.json"
+        original = b"""{
+  "id": "root", "type": "row", "theme": "obsidian-hairline",
+  "floating": [{"id": "editor-sync", "content": {"mod": "nvim-editor", "props": {"role": "sync"}}}],
+  "children": [
+    {"id": "editor", "type": "column", "size": {"px": 517}, "children": [
+      {"id": "editor-tabs", "type": "block", "content": {"mod": "nvim-editor", "props": {"role": "tabs"}}},
+      {"id": "editor-terms", "type": "stack", "active": "editor-term-abc", "children": [
+        {"id": "editor-empty", "type": "block", "content": {"mod": "nvim-editor", "props": {"role": "empty"}}},
+        {"id": "editor-term-abc", "type": "block", "content": {"terminal": "t7"}}
+      ]},
+      {"id": "editor-status", "type": "block", "content": {"mod": "nvim-editor", "props": {"role": "status"}}}
+    ]},
+    {"id": "editor-side", "type": "block", "content": {"mod": "nvim-editor", "props": {"role": "side"}}}
+  ]
+}
+"""
+        layout.write_bytes(original)
+        self.ok("layout-plan", "personal", "--apply")
+        upgraded = layout.read_bytes()
+        # One insertion preserves all original bytes, wherever the new child goes.
+        self.assertGreater(len(upgraded), len(original))
+        prefix = os.path.commonprefix((original, upgraded))
+        suffix = os.path.commonprefix((original[::-1], upgraded[::-1]))
+        self.assertGreaterEqual(len(prefix) + len(suffix), len(original))
+
+        doc = json.loads(upgraded)
+        stack = next(node for node in doc["children"][0]["children"] if node["id"] == "editor-terms")
+        previews = [child for child in stack["children"] if child["id"] == "editor-preview"]
+        self.assertEqual(len(previews), 1)
+        block = previews[0]
+        self.assertEqual(block["type"], "block")
+        self.assertEqual(block["content"]["mod"], "nvim-editor")
+        self.assertEqual(block["content"]["props"]["role"], "preview")
+        stack["children"].remove(block)
+        self.assertEqual(doc, json.loads(original))
+
+        before = tree(self.home, times=True)
+        self.ok("layout-plan", "personal", "--apply")
+        self.assertEqual(tree(self.home, times=True), before)
+
+        layout.write_bytes(upgraded.replace(b'"preview"', b'"empty"'))
+        before = tree(self.home, times=True)
+        refusal = self.tool("layout-plan", "personal", "--apply")
+        self.assertNotEqual(refusal.returncode, 0, refusal.stdout + refusal.stderr)
+        self.assertEqual(tree(self.home, times=True), before)
+
+    def test_layout_plan_adds_only_editor_static_nodes_and_refuses_conflicting_ids(self):
+        self.editor_mod()
+        self.ok("install")
+        personal_doc = {
+            "id": "root",
+            "type": "row",
+            "theme": "tokyo-pill",
+            "gap": 8,
+            "floating": [{"id": "my-float", "content": {"mod": "a"}, "edge": "left", "align": "center"}],
+            "children": [
+                {"id": "sidebar", "type": "column", "size": {"px": 295}, "children": [
+                    {"id": "spaces", "type": "block", "content": {"mod": "spaces-status", "props": {"helper": "my-helper"}}},
+                ]},
+                {"id": "work", "type": "column", "children": [
+                    {"id": "work-body", "type": "row", "gap": 8, "children": [
+                        {"id": "work-main", "type": "column", "min": 410, "children": [
+                            {"id": "main", "type": "block", "content": {"tab": "active"}},
+                        ]},
+                        {"id": "right", "type": "stack", "active": "right-panels", "size": {"px": 370}, "children": [
+                            {"id": "right-panels", "type": "column", "gap": 8, "children": [
+                                {"id": "walkr", "type": "block", "content": {"mod": "walkr"}, "size": {"px": 150}, "min": 42},
+                            ]},
+                        ]},
+                    ]},
+                ]},
+            ],
+        }
+        layout, twin = self.home / "layouts/personal.json", self.home / "layouts/personal-hairline.json"
+        self.write(layout, json.dumps(personal_doc, indent=2) + "\n")
+        before_bytes, outside = layout.read_bytes(), self.outside_home()
+
+        self.ok("layout-plan", "personal", "--apply")
+        self.assertEqual(self.outside_home(), outside)
+        after = json.loads(layout.read_text(encoding="utf-8"))
+
+        def child(parent, name, group="children"):
+            return next(node for node in parent[group] if node["id"] == name)
+
+        def work_body(doc):
+            return child(child(doc, "work"), "work-body")
+
+        def panels(doc):
+            return child(child(work_body(doc), "right"), "right-panels")
+
+        def check_role(node, role):
+            self.assertEqual(node["content"], {"mod": "nvim-editor", "props": {"role": role}})
+
+        sync_node = child(after, "editor-sync", "floating")
+        check_role(sync_node, "sync")
+        row = work_body(after)
+        self.assertEqual([c["id"] for c in row["children"]], ["work-main", "editor", "right"])
+        editor_col = child(row, "editor")
+        self.assertEqual(editor_col["type"], "column")
+        self.assertTrue(editor_col["hidden"])
+        self.assertEqual([c["id"] for c in editor_col["children"]], ["editor-tabs", "editor-terms", "editor-status"])
+        check_role(child(editor_col, "editor-tabs"), "tabs")
+        terms = child(editor_col, "editor-terms")
+        self.assertEqual(terms["type"], "stack")
+        self.assertEqual(terms["active"], "editor-empty")
+        check_role(child(terms, "editor-empty"), "empty")
+        check_role(child(terms, "editor-preview"), "preview")
+        check_role(child(editor_col, "editor-status"), "status")
+        side_node = child(panels(after), "editor-side")
+        self.assertTrue(side_node["hidden"])
+        check_role(side_node, "side")
+
+        # Removing only the added static editor nodes yields the exact original personal layout.
+        after["floating"].remove(sync_node)
+        panels(after)["children"].remove(side_node)
+        row["children"].remove(editor_col)
+        self.assertEqual(after, personal_doc)
+
+        # Twin received the static editor nodes too, and a second apply is a no-op.
+        twin_doc = json.loads(twin.read_text(encoding="utf-8"))
+        check_role(child(twin_doc, "editor-sync", "floating"), "sync")
+        self.assertEqual([c["id"] for c in work_body(twin_doc)["children"]], ["work-main", "editor", "right"])
+        applied_layout, applied_twin = layout.read_bytes(), twin.read_bytes()
+        self.ok("layout-plan", "personal", "--apply")
+        self.assertEqual(layout.read_bytes(), applied_layout)
+        self.assertEqual(twin.read_bytes(), applied_twin)
+
+        # Rollback restores the original personal layout and removes the twin.
+        self.ok("rollback")
+        self.assertEqual(layout.read_bytes(), before_bytes)
+        self.assertFalse(os.path.lexists(twin))
+
+        # Reinstall nvim-editor, then test refusal when any editor id exists with other content.
+        self.ok("install")
+        conflicts = (
+            ("editor-sync float wrong mod", lambda d: d["floating"].append({"id": "editor-sync", "content": {"mod": "a"}})),
+            ("editor-sync non-float", lambda d: d["children"].append({"id": "editor-sync", "type": "block", "content": {"mod": "nvim-editor", "props": {"role": "sync"}}})),
+            ("editor wrong type", lambda d: work_body(d)["children"].append({"id": "editor", "type": "block", "content": {"mod": "a"}})),
+            ("editor-tabs wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-tabs", "type": "block", "content": {"mod": "a"}})),
+            ("editor-terms wrong type", lambda d: work_body(d)["children"].append({"id": "editor-terms", "type": "block", "content": {"tab": "active"}})),
+            ("editor-empty wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-empty", "type": "block", "content": {"mod": "a"}})),
+            ("editor-preview wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-preview", "type": "block", "content": {"mod": "a"}})),
+            ("editor-status wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-status", "type": "block", "content": {"mod": "a"}})),
+            ("editor-side wrong mod", lambda d: panels(d)["children"].append({"id": "editor-side", "type": "block", "content": {"mod": "a"}})),
+        )
+        for label, mutate in conflicts:
+            with self.subTest(label):
+                bad_doc = json.loads(json.dumps(personal_doc))
+                mutate(bad_doc)
+                conflict = self.home / "layouts/conflict.json"
+                conflict_twin = self.home / "layouts/conflict-hairline.json"
+                raw = json.dumps(bad_doc, indent=2) + "\n"
+                self.write(conflict, raw)
+                result = self.tool("layout-plan", "conflict", "--apply")
+                self.assertNotEqual(result.returncode, 0, f"{label}: {result.stdout}{result.stderr}")
+                self.assertEqual(conflict.read_text(encoding="utf-8"), raw, label)
+                self.assertFalse(os.path.lexists(conflict_twin), label)
 
 
 if __name__ == "__main__":

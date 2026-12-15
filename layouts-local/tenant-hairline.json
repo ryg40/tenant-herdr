@@ -9,6 +9,9 @@
   "gap": 0,
   "padding": 0,
   "divider": { "width": 1, "color": "border" },
+  "floating": [
+    { "id": "editor-sync", "content": { "mod": "nvim-editor", "props": { "role": "sync" } }, "edge": "right", "align": "end" }
+  ],
   "children": [
     {
       "id": "sidebar",
@@ -98,6 +101,29 @@
               ]
             },
             {
+              "id": "editor",
+              "type": "column",
+              "hidden": true,
+              "size": { "weight": 1 },
+              "min": 240,
+              "resizable": false,
+              "background": "background",
+              "gap": 0,
+              "children": [
+                { "id": "editor-tabs", "type": "block", "content": { "mod": "nvim-editor", "props": { "role": "tabs" } }, "size": { "px": 56 } },
+                {
+                  "id": "editor-terms",
+                  "type": "stack",
+                  "active": "editor-empty",
+                  "children": [
+                    { "id": "editor-empty", "type": "block", "content": { "mod": "nvim-editor", "props": { "role": "empty" } } },
+                    { "id": "editor-preview", "type": "block", "content": { "mod": "nvim-editor", "props": { "role": "preview" } } }
+                  ]
+                },
+                { "id": "editor-status", "type": "block", "content": { "mod": "nvim-editor", "props": { "role": "status" } }, "size": { "px": 26 } }
+              ]
+            },
+            {
               "id": "right",
               "type": "stack",
               "active": "right-panels",
@@ -119,7 +145,8 @@
                     { "id": "artifacts", "type": "block", "content": { "mod": "artifacts" }, "size": { "px": 244 }, "min": 42, "title": "Artifactr" },
                     { "id": "walkr", "type": "block", "content": { "mod": "walkr" }, "size": { "px": 112 }, "min": 42, "title": "Walkr" },
                     { "id": "todo-panel", "type": "block", "hidden": true, "content": { "mod": "todo-panel" }, "size": { "weight": 1 }, "min": 42, "title": "To-do" },
-                    { "id": "timeline-panel", "type": "block", "hidden": true, "content": { "mod": "timeline-panel" }, "size": { "weight": 1 }, "min": 42, "title": "Timeline" }
+                    { "id": "timeline-panel", "type": "block", "hidden": true, "content": { "mod": "timeline-panel" }, "size": { "weight": 1 }, "min": 42, "title": "Timeline" },
+                    { "id": "editor-side", "type": "block", "hidden": true, "content": { "mod": "nvim-editor", "props": { "role": "side" } }, "size": { "weight": 1 }, "min": 42, "title": "Editor" }
                   ]
                 },
                 {

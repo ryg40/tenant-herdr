@@ -35,7 +35,7 @@ The fork defaults (defaults-local/): a value that the home has is never replaced
 is written at most one time: the record marks it, so a default that a person removes later does
 not come back.
   settings.json, shared.json  each key of the file of defaults-local/ that the file of the home
-                      does not have (shared.json: the start layout). Written only while no app
+                      does not have (shared.json: layout and editor.features). Written only while no app
                       runs on the home: the app keeps these files in memory and writes them whole.
                       The tool never makes settings.json: in a home without one, the settings
                       defaults come with the next install after the first start of the app.
@@ -57,8 +57,9 @@ Rollback removes a settings.json or shared.json key only while it holds the valu
 wrote (and a file that the tool made, when nothing else is left in it); keys.json goes back with
 the other targets.
 Mod folders are copied, never linked (a linked folder finds ../_lib beside its target), without
-test/, *.test.js, .gitignore, gpui-kit.d.ts, jsconfig.json and __pycache__/. A mod folder is
-replaced whole, so a file that the checkout no longer has does not stay. The app writes
+test/, tests/, *.test.js, *.test.mjs, *.test.lua, *_test.lua, *.test.sh, .gitignore,
+gpui-kit.d.ts, jsconfig.json and __pycache__/. A mod folder is replaced whole, so a file that the
+checkout no longer has does not stay. The app writes
 gpui-kit.d.ts and jsconfig.json into a mod folder when it loads the mod: they do not count as a
 change. A mod folder that is a symbolic link is replaced by a real folder; the backup keeps the
 link itself, and nothing is written through it.
@@ -125,8 +126,8 @@ and nothing changes.
 
 Personal layouts (layouts/*.json) and Claude Code settings change only with layout-plan --apply
 and claude-hook --apply, and go back with rollback. layout-plan also adds a hidden block of each
-installed panel (a folder mods/<panel>/ in the app home) to the right rail of the layout and of
-its hairline twin, for the rail button of flat-tabs. The tool writes only into the app home, the
+installed panel (a folder mods/<panel>/ in the app home) to the right rail, and the static nodes
+of nvim-editor (when mods/nvim-editor/ is installed) to the layout and its hairline twin. The tool writes only into the app home, the
 config folders named with --config, ~/.local/bin with --with-chat-bridge, and a temporary folder
 of the system for the check of --bin. It starts no app and connects to nothing, except that
 install (before it writes settings.json or shared.json) and rollback (before its first change)
@@ -186,9 +187,29 @@ OPT_IN = ("browser", *PANELS)
 # panel block: those of the other blocks of the rail of layouts-local/ (min: their folded header).
 RAIL_NODE = "right"
 PANEL_SIZE = (("size", {"weight": 1}), ("min", 42))
+EDITOR_MOD = "nvim-editor"
+EDITOR_SYNC_ID = "editor-sync"
+EDITOR_COLUMN_ID = "editor"
+EDITOR_TABS_ID = "editor-tabs"
+EDITOR_TERMS_ID = "editor-terms"
+EDITOR_EMPTY_ID = "editor-empty"
+EDITOR_PREVIEW_ID = "editor-preview"
+EDITOR_STATUS_ID = "editor-status"
+EDITOR_SIDE_ID = "editor-side"
+EDITOR_IDS = (
+    EDITOR_SYNC_ID,
+    EDITOR_COLUMN_ID,
+    EDITOR_TABS_ID,
+    EDITOR_TERMS_ID,
+    EDITOR_EMPTY_ID,
+    EDITOR_PREVIEW_ID,
+    EDITOR_STATUS_ID,
+    EDITOR_SIDE_ID,
+)
 RETIRED = ("role-set",)
-SKIP_DIRS = {"test", "__pycache__"}
+SKIP_DIRS = {"test", "tests", "__pycache__"}
 SKIP_FILES = {".gitignore", "gpui-kit.d.ts", "jsconfig.json"}
+SKIP_TEST_SUFFIXES = (".test.js", ".test.mjs", ".test.lua", "_test.lua", ".test.sh")
 # The app writes these editor helpers into a mod folder when it loads the mod (src/mods.rs
 # as_shipped); Python writes __pycache__/ beside a module that it imports.
 APP_MADE_TOP = {"gpui-kit.d.ts", "jsconfig.json"}
@@ -459,7 +480,7 @@ def source_files(folder):
                 raise Refuse(f"the checkout has a linked folder: {rel_to(ROOT, base / name)}")
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
-            if name in SKIP_FILES or name.endswith(".test.js"):
+            if name in SKIP_FILES or name.endswith(SKIP_TEST_SUFFIXES):
                 continue
             full = base / name
             if full.is_symlink() or not full.is_file():
@@ -2331,7 +2352,7 @@ def cmd_install(args):
     items, left_out, manifest, unknown, fork = plan_install(home, opted, not args.no_defaults)
     launcher, notes = plan_launcher(home, manifest) if args.with_chat_bridge else (None, [])
     changes = [item for item in items if item["action"] not in ("keep", "leave")]
-    print_plan(home, items + ([launcher] if launcher else []), left_out, detail=False, opted=opted, more=fork_pending(fork))
+    print_plan(home, items + ([launcher] if launcher else []), left_out, detail=args.dry_run, opted=opted, more=fork_pending(fork))
     for note in notes:
         say(note)
     print_fork(fork)
@@ -2607,6 +2628,21 @@ def insert_item_first(text, arr, value):
     return (arr.items[0].start, arr.items[0].start, item + ", ")
 
 
+def insert_item_before(text, arr, index, value):
+    """An edit that inserts `value` at `index` of an array."""
+    if index <= 0 or not arr.items:
+        return insert_item_first(text, arr, value)
+    if index >= len(arr.items):
+        return insert_items_last(text, arr, [value])
+    nl = newline_of(text)
+    multiline, inner, unit, pad = style_of(text, arr)
+    item = render(value, multiline, inner, unit, pad, nl)
+    end = arr.items[index - 1].end
+    if multiline:
+        return (end, end, "," + nl + inner + item)
+    return (end, end, ", " + item)
+
+
 def insert_items_last(text, arr, values):
     """An edit that puts the values at the end of an array. A value goes on one line when the last
     item of the array is on one line (with a space inside its braces when that item has one)."""
@@ -2861,6 +2897,272 @@ def installed_panels(home):
     return [name for name in PANELS if is_mod_folder(home / "mods" / name)]
 
 
+def editor_installed(home):
+    """True when the local nvim-editor mod is installed in the app home."""
+    return is_mod_folder(home / "mods" / EDITOR_MOD)
+
+
+def editor_sync_float():
+    return {
+        "id": EDITOR_SYNC_ID,
+        "content": {"mod": EDITOR_MOD, "props": {"role": "sync"}},
+        "edge": "right",
+        "align": "end",
+    }
+
+
+def editor_preview_block():
+    return {"id": EDITOR_PREVIEW_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "preview"}}}
+
+
+def editor_column_node(is_hairline):
+    node = {
+        "id": EDITOR_COLUMN_ID,
+        "type": "column",
+        "hidden": True,
+        "size": {"weight": 1},
+        "min": 240,
+        "resizable": False,
+        "background": "background",
+    }
+    if is_hairline:
+        node["gap"] = 0
+    else:
+        node["border"] = {"width": 1, "color": "border"}
+        node["radius"] = 12
+    node["children"] = [
+        {"id": EDITOR_TABS_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "tabs"}}, "size": {"px": 56 if is_hairline else 60}},
+        {
+            "id": EDITOR_TERMS_ID,
+            "type": "stack",
+            "active": EDITOR_EMPTY_ID,
+            "children": [
+                {"id": EDITOR_EMPTY_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "empty"}}},
+                editor_preview_block(),
+            ],
+        },
+        {"id": EDITOR_STATUS_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "status"}}, "size": {"px": 26 if is_hairline else 28}},
+    ]
+    return node
+
+
+def editor_side_block():
+    return {
+        "id": EDITOR_SIDE_ID,
+        "type": "block",
+        "hidden": True,
+        "content": {"mod": EDITOR_MOD, "props": {"role": "side"}},
+        **dict(PANEL_SIZE),
+        "title": "Editor",
+    }
+
+
+def _is_editor_role(node, role):
+    if not isinstance(node, dict):
+        return False
+    content = node.get("content")
+    if not isinstance(content, dict) or content.get("mod") != EDITOR_MOD:
+        return False
+    props = content.get("props")
+    return isinstance(props, dict) and props.get("role") == role
+
+
+def _find_rail_holder(root):
+    """(node, children array, child index path, description) of the right-rail blocks container, or None."""
+    right = next(((node, path) for node, path in child_paths(root) if node_name(node) == json.dumps(RAIL_NODE)), None)
+    if right is None:
+        return None
+    for node, path in child_paths(*right):
+        arr = node.member("children")
+        if node_name(node) == '"right-panels"' and arr is not None and arr.kind == "array":
+            return node, arr, path, f'{node_name(node)} in the node "{RAIL_NODE}"'
+    for node, path in child_paths(*right):
+        typ, arr = j_get(node, "type"), node.member("children")
+        if (typ is not None and typ.value in CONTAINERS and arr is not None and arr.kind == "array"
+                and any(j_get(item, "type") is not None and j_get(item, "type").value == "block" for item in arr.items)):
+            where = f'the node "{RAIL_NODE}"' if node is right[0] else f'{node_name(node)} in the node "{RAIL_NODE}"'
+            return node, arr, path, where
+    return None
+
+
+def _find_editor_row(root):
+    """(node, children array, child index path, insert index) for the editor column, or None."""
+    by_path = list(child_paths(root))
+    target = next(
+        ((node, path) for node, path in by_path
+         if node_name(node) == '"work-body"' and j_get(node, "type") is not None and j_get(node, "type").value == "row"),
+        None,
+    )
+    if target is None:
+        right = next(((node, path) for node, path in by_path if node_name(node) == json.dumps(RAIL_NODE) and path), None)
+        if right is not None:
+            parent_path = right[1][:-1]
+            parent = next((node for node, path in by_path if path == parent_path), None)
+            if parent is not None and j_get(parent, "type") is not None and j_get(parent, "type").value == "row":
+                target = (parent, parent_path)
+    if target is None:
+        return None
+    row, path = target
+    arr = row.member("children")
+    if arr is None or arr.kind != "array":
+        return None
+    ids = [node_name(item) for item in arr.items]
+    if json.dumps(RAIL_NODE) in ids:
+        idx = ids.index(json.dumps(RAIL_NODE))
+    elif '"work-main"' in ids:
+        idx = ids.index('"work-main"') + 1
+    else:
+        idx = len(arr.items)
+    return row, arr, path, idx
+
+
+def add_editor(text, enable=False):
+    """Adds the static nvim-editor nodes that a layout lacks: root floating
+    `editor-sync`, hidden column `editor` (with `editor-tabs`, stack `editor-terms` with `editor-empty` and `editor-preview`,
+    `editor-status`) between `work-main` and `right`, and hidden block `editor-side` in the right
+    rail. Refuses when any of those node ids already exists with other content."""
+    if not enable:
+        return text, []
+    root = parse_json(text)
+    if root.kind != "object":
+        raise Refuse("the layout is no JSON object")
+    parsed = json.loads(text)
+    root_floats = parsed.get("floating") if isinstance(parsed.get("floating"), list) else []
+    root_float_ids = {id(f) for f in root_floats if isinstance(f, dict)}
+    by_id = {}
+    for node in py_nodes(parsed):
+        nid = node.get("id")
+        if isinstance(nid, str) and nid in EDITOR_IDS:
+            by_id.setdefault(nid, []).append(node)
+    for nid, found in by_id.items():
+        if len(found) > 1:
+            raise Refuse(f'the layout has more than one node with the id "{nid}": fix it by hand')
+
+    need_sync = EDITOR_SYNC_ID not in by_id
+    if not need_sync:
+        node = by_id[EDITOR_SYNC_ID][0]
+        if id(node) not in root_float_ids or not _is_editor_role(node, "sync"):
+            raise Refuse(f'a node with the id "{EDITOR_SYNC_ID}" already exists with other content: edit the layout by hand')
+
+    need_side = EDITOR_SIDE_ID not in by_id
+    if not need_side:
+        node = by_id[EDITOR_SIDE_ID][0]
+        if node.get("type") != "block" or not _is_editor_role(node, "side"):
+            raise Refuse(f'a node with the id "{EDITOR_SIDE_ID}" already exists with other content: edit the layout by hand')
+
+    inner_ids = (EDITOR_TABS_ID, EDITOR_TERMS_ID, EDITOR_EMPTY_ID, EDITOR_PREVIEW_ID, EDITOR_STATUS_ID)
+    need_col = EDITOR_COLUMN_ID not in by_id
+    need_preview = not need_col and EDITOR_PREVIEW_ID not in by_id
+    if not need_col:
+        col = by_id[EDITOR_COLUMN_ID][0]
+        kids = col.get("children") if isinstance(col.get("children"), list) else []
+        by_kid = {c.get("id"): c for c in kids if isinstance(c, dict) and isinstance(c.get("id"), str)}
+        tabs = by_kid.get(EDITOR_TABS_ID)
+        terms = by_kid.get(EDITOR_TERMS_ID)
+        status = by_kid.get(EDITOR_STATUS_ID)
+        terms_kids = terms.get("children") if isinstance(terms, dict) and isinstance(terms.get("children"), list) else []
+        empty = next((c for c in terms_kids if isinstance(c, dict) and c.get("id") == EDITOR_EMPTY_ID), None)
+        col_ok = (
+            col.get("type") == "column"
+            and isinstance(tabs, dict) and tabs.get("type") == "block" and _is_editor_role(tabs, "tabs")
+            and isinstance(terms, dict) and terms.get("type") == "stack"
+            and isinstance(empty, dict) and empty.get("type") == "block" and _is_editor_role(empty, "empty")
+            and isinstance(status, dict) and status.get("type") == "block" and _is_editor_role(status, "status")
+        )
+        if not col_ok:
+            raise Refuse(f'a node with the id "{EDITOR_COLUMN_ID}" already exists with other content: edit the layout by hand')
+        if not need_preview:
+            preview = by_id[EDITOR_PREVIEW_ID][0]
+            if preview not in terms_kids or preview.get("type") != "block" or not _is_editor_role(preview, "preview"):
+                raise Refuse(f'a node with the id "{EDITOR_PREVIEW_ID}" already exists with other content: edit the layout by hand')
+        for nid, expected_node in ((EDITOR_TABS_ID, tabs), (EDITOR_TERMS_ID, terms),
+                                   (EDITOR_EMPTY_ID, empty), (EDITOR_STATUS_ID, status)):
+            if by_id.get(nid, [None])[0] is not expected_node:
+                raise Refuse(f'a node with the id "{nid}" already exists with other content: edit the layout by hand')
+    else:
+        for nid in inner_ids:
+            if nid in by_id:
+                raise Refuse(f'a node with the id "{nid}" already exists with other content: edit the layout by hand')
+
+    if not (need_sync or need_col or need_side or need_preview):
+        return text, []
+
+    edits, notes = [], []
+    expected = json.loads(text)
+
+    if need_sync:
+        if root.member_count("floating") > 1:
+            raise Refuse('the root node has the key "floating" twice: fix it by hand')
+        fl_arr = root.member("floating")
+        sync_val = editor_sync_float()
+        if fl_arr is not None:
+            if fl_arr.kind != "array":
+                raise Refuse('the root key "floating" is no JSON array: fix it by hand')
+            edits.append(insert_items_last(text, fl_arr, [sync_val]))
+            expected["floating"].append(sync_val)
+        else:
+            edits.append(insert_members(text, root, [("floating", [sync_val])]))
+            expected["floating"] = [sync_val]
+        notes.append(f'adds the floating controller block "{EDITOR_SYNC_ID}" of {EDITOR_MOD} to the root node')
+
+    if need_preview:
+        # An earlier install already has a column. Keep its active child, terminal blocks and sizing.
+        stack = next(((n, path) for n, path in child_paths(root) if node_name(n) == json.dumps(EDITOR_TERMS_ID)), None)
+        if stack is None:
+            raise Refuse(f'cannot locate "{EDITOR_TERMS_ID}" in the layout: edit it by hand')
+        node, path = stack
+        block = editor_preview_block()
+        edits.append(insert_items_last(text, node.member("children"), [block]))
+        holder = expected
+        for i in path:
+            holder = holder["children"][i]
+        holder["children"].append(block)
+        notes.append(f'adds the block "{EDITOR_PREVIEW_ID}" to the stack "{EDITOR_TERMS_ID}"')
+
+    row_target = None
+    if need_col:
+        row_place = _find_editor_row(root)
+        if row_place is None:
+            notes.append(f'no "work-body" or right-rail row: the layout stays without the column "{EDITOR_COLUMN_ID}"; add it by hand')
+        else:
+            row_node, row_arr, row_path, idx = row_place
+            col_val = editor_column_node(_is_hairline(parsed))
+            edits.append(insert_item_before(text, row_arr, idx, col_val))
+            holder = expected
+            for i in row_path:
+                holder = holder["children"][i]
+            row_target = (holder, idx, col_val)
+            notes.append(f'adds the hidden column "{EDITOR_COLUMN_ID}" ({EDITOR_TABS_ID}, {EDITOR_TERMS_ID}/{EDITOR_EMPTY_ID}/{EDITOR_PREVIEW_ID}, '
+                         f'{EDITOR_STATUS_ID}) of {EDITOR_MOD} in {node_name(row_node)}')
+
+    side_target = None
+    if need_side:
+        rail_place = _find_rail_holder(root)
+        if rail_place is None:
+            notes.append(f'no node "{RAIL_NODE}" holding blocks: the layout stays without "{EDITOR_SIDE_ID}"; add it by hand')
+        else:
+            _, side_arr, side_path, where = rail_place
+            side_val = editor_side_block()
+            edits.append(insert_items_last(text, side_arr, [side_val]))
+            holder = expected
+            for i in side_path:
+                holder = holder["children"][i]
+            side_target = (holder, side_val)
+            notes.append(f'adds the hidden block "{EDITOR_SIDE_ID}" of {EDITOR_MOD} after the blocks of {where}')
+
+    if side_target is not None:
+        side_target[0]["children"].append(side_target[1])
+    if row_target is not None:
+        row_target[0]["children"].insert(row_target[1], row_target[2])
+
+    if not edits:
+        return text, notes
+    new = apply_edits(text, edits)
+    if json.loads(new) != expected:
+        raise Refuse("the edit of the layout does not give the planned JSON (a bug of the tool): nothing written")
+    return new, notes
+
+
 def child_paths(node, path=()):
     """Each node from `node` down through "children" (not "floating"), with its path of indexes."""
     if node.kind != "object":
@@ -3021,22 +3323,25 @@ def _is_hairline(root):
     return root.get("theme") == HAIRLINE_THEME
 
 
-def plan_layout(text, panels=()):
+def plan_layout(text, panels=(), editor=False):
     """The plan of layout-plan for one layout, in memory: (new text, notes, moved helper, twin
-    text, what the twin sets). `panels`: the installed opt-in panels. Refuses (Refuse,
-    ValueError) what layout-plan refuses."""
+    text, what the twin sets). `panels`: the installed opt-in panels. `editor`: True when
+    mods/nvim-editor/ is installed. Refuses (Refuse, ValueError) what layout-plan refuses."""
     new, notes, moved = migrate(text)
     new, added = add_panels(new, panels)
     twin_text, did = hairline(new)
-    return new, notes + added, moved, twin_text, did
+    new, ed_notes = add_editor(new, editor)
+    twin_text, _ = add_editor(twin_text, editor)
+    return new, notes + added + ed_notes, moved, twin_text, did
 
 
-def plan_twin(text, panels=()):
+def plan_twin(text, panels=(), editor=False):
     """The plan for a hairline twin that exists: the same edits as for its layout (the role-set
-    block goes, the blocks of the panels come), and no change of its look. (new text, notes)."""
+    block goes, the blocks of the panels and nvim-editor come), and no change of its look. (new text, notes)."""
     new, notes, _ = migrate(text)
     new, added = add_panels(new, panels)
-    return new, notes + added
+    new, ed_notes = add_editor(new, editor)
+    return new, notes + added + ed_notes
 
 
 def unified(old, new, old_name, new_name, context=3):
@@ -3088,10 +3393,13 @@ def cmd_layout_plan(args):
     if plan.get("sha256") != sha_text(text):
         raise Changed(rel)
     panels = installed_panels(home)
+    has_editor = editor_installed(home)
     try:
-        new, notes, _, made, did = plan_layout(text, panels)
+        new, notes, _, made, did = plan_layout(text, panels, editor=has_editor)
     except ValueError as error:
         raise Refuse(f"{rel} is no JSON that the tool can edit: {error}")
+    if not has_editor and is_mod_folder(MODS_SRC / EDITOR_MOD):
+        notes.append(f"mods/{EDITOR_MOD} is not installed in this app home yet: run install first, then layout-plan")
     # The twin: a new file (made), none (it would be byte for byte the new layout), or the file that
     # is there with the same edits as the layout (edit, or same when they change nothing in it).
     twin_plan, twin_old, twin_new, twin_notes = state_of(twin), None, None, []
@@ -3100,7 +3408,7 @@ def cmd_layout_plan(args):
         if twin_plan["sha256"] != sha_text(twin_old):
             raise Changed(twin_rel)
         try:
-            twin_new, twin_notes = plan_twin(twin_old, panels)
+            twin_new, twin_notes = plan_twin(twin_old, panels, editor=has_editor)
         except ValueError as error:
             raise Refuse(f"{twin_rel} is no JSON that the tool can edit: {error}")
         except Refuse as error:
@@ -3219,18 +3527,19 @@ def local_copies():
     return out
 
 
-def audit_layout(text, copies, twin=None, panels=()):
+def audit_layout(text, copies, twin=None, panels=(), editor=False):
     """What the audit finds in one layout. It says what layout-plan does with this layout: the
     whole plan runs (in memory), so a layout that the plan refuses is named as such. `twin`:
     (name, text or None when it is no plain UTF-8 file) of its hairline twin when that exists:
-    layout-plan edits it too. `panels`: the installed opt-in panels."""
+    layout-plan edits it too. `panels`: the installed opt-in panels. `editor`: True when
+    mods/nvim-editor/ is installed."""
     try:
         root = json.loads(text)
     except ValueError as error:
         return [f"is no valid JSON: {error}"]
     refusal, moved = None, None
     try:
-        moved = plan_layout(text, panels)[2]
+        moved = plan_layout(text, panels, editor=editor)[2]
     except Refuse as error:
         refusal = str(error)
     except ValueError as error:
@@ -3240,7 +3549,7 @@ def audit_layout(text, copies, twin=None, panels=()):
         try:
             if twin_text is None:
                 raise Refuse("no plain UTF-8 file")
-            plan_twin(twin_text, panels)
+            plan_twin(twin_text, panels, editor=editor)
         except Refuse as error:
             refusal = f"its twin {name}: {error}"
         except ValueError as error:
@@ -3295,6 +3604,7 @@ def cmd_diff(args):
         templates[path.read_bytes()] = path.name
     copies = local_copies()
     panels = installed_panels(home)
+    has_editor = editor_installed(home)
     findings = len(unknown) + sum(1 for item in items if item["action"] == "leave")
     say("")
     say("personal layouts (only those with a finding are named):")
@@ -3325,7 +3635,7 @@ def cmd_diff(args):
                 except (OSError, UnicodeDecodeError):
                     pass
             twin = (rel_to(home, twin_path), twin_text)
-        found = audit_layout(text, copies, twin, panels)
+        found = audit_layout(text, copies, twin, panels, editor=has_editor)
         if not found:
             clean += 1
             continue
@@ -3859,7 +4169,11 @@ def main():
             "   the id of its rail button in flat-tabs, after the blocks of the rail: the first row, column\n"
             "   or stack at or below the node \"right\" that holds a block. A panel that has a block in the\n"
             "   layout gets no second one. A layout with no such place, or with another node of that id,\n"
-            "   stays without the block, and the plan says so. Every other byte stays.\n"
+            "   stays without the block, and the plan says so. With mods/nvim-editor/ installed, --apply\n"
+            "   adds missing editor nodes: the floating editor-sync, the hidden editor column (editor-tabs,\n"
+            "   editor-terms with editor-empty and editor-preview, and editor-status) and the hidden editor-side block.\n"
+            "   It reports a missing place for the column or side block. It refuses a conflicting editor id.\n"
+            "   Every other byte stays.\n"
             "2. layouts/NAME-hairline.json. When it is absent, a new file: the new NAME.json with the look\n"
             "   of layouts-local/tenant-hairline.json (theme obsidian-hairline; gap, padding, radius,\n"
             "   pane gap and pane radius 0; no border on a row, column or stack). A row with a non-zero\n"
@@ -3933,7 +4247,7 @@ def main():
             "A layout that the tool added and that was edited since stays. The backups stay.\n"
             "Close the app first: while an app may run on the home (its herdr-app.sock is there and does not\n"
             "refuse a connect), rollback changes nothing and exits 1.\n"
-            "The fork defaults: rollback removes the key \"layout\" of shared.json (and \"ui_font\" and \"theme\"\n"
+            "The fork defaults: rollback removes the keys \"layout\" and \"editor.features\" of shared.json (and \"ui_font\" and \"theme\"\n"
             "of settings.json) only while it holds the value that install wrote and the record shows that\n"
             "write; a key that a person changed since stays. It removes the whole file only when install made\n"
             "it and nothing else is left in it after that; else it writes the file without the key, and the rest\n"

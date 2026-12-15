@@ -95,7 +95,7 @@ pub const COMMANDS: &[Command] = &[
     // HERDR-FORK: this fork sends no feedback and looks for no updates (src/feedback.rs, src/update.rs).
     cmd("app.feedback", &[opt("message"), opt("from")], "Show where to report a problem: an issue of this fork on GitHub, with the message as a draft (from: person or agent)."),
     cmd("app.palette", &[], "Toggle the command palette: every command by name, with its key; calling again closes it."),
-    cmd("app.settings", &[opt("section")], "Open the settings (section: look, alerts, updates)."),
+    cmd("app.settings", &[opt("section")], "Open the settings (section: look, keyboard (macOS only), editor, machines, alerts, updates, privacy)."),
     cmd("app.check_updates", &[], "Does nothing in this fork: it never looks for updates."),
     cmd("app.update_core", &[], "Does nothing in this fork: it never updates herdr-core."),
     cmd("app.reset", &[], "The escape hatch: set the shown layout and keys aside, back to the default screen."),

@@ -1,3 +1,14 @@
 {
-  "layout": "tenant-hairline"
+  "layout": "tenant-hairline",
+  "editor.features": {
+    "enabled": false,
+    "column": true,
+    "chrome": true,
+    "tree": true,
+    "side": true,
+    "pickr": true,
+    "queue": true,
+    "lazyvim": true,
+    "preview": true
+  }
 }

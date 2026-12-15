@@ -1,11 +1,22 @@
 // The right-rail buttons of the tab bar: which block each button names, and the layout commands of
 // one click. Pure functions of the layout tree, with no host import, so the tests load this file
 // directly. Shared panel list, paths and marks live in `../_lib/rail-panels.js`.
-import { RAIL, RAIL_MARKS, pathShown, railMark, railPath } from "../_lib/rail-panels.js";
+import { EDITOR_SIDE_PANEL, RAIL, RAIL_MARKS, pathShown, pathTo, railMark, railPath } from "../_lib/rail-panels.js";
+import { featureOn, featuresOf } from "../_lib/editor/features.js";
 import { foldCommands, isFolded, railBlock } from "../_lib/fold.js";
 import { OPEN_KEYS, newRequest } from "../_lib/rail-open.js";
 
 export { RAIL, pathShown, railPath };
+
+export const EDITOR_COMMAND = "nvim-editor.toggle";
+
+// State of the tab-bar Editor toggle button: null while the editor feature is off, else the
+// command it runs and whether the `editor` column is currently shown.
+export function editorButtonState(root, featuresValue) {
+  if (!featureOn(featuresOf(featuresValue), "column")) return null;
+  const path = pathTo(root, (n) => n.id === "editor");
+  return { command: EDITOR_COMMAND, on: Boolean(path && pathShown(path)) };
+}
 
 // The commands of one click. Shown: hide the block, and the whole rail with its last shown block.
 // Not shown: show each hidden node on the way, and let each stack on the way select it.
@@ -13,7 +24,7 @@ export function railCommands(root, entry) {
   const path = railPath(root, entry);
   if (!path) return [];
   if (pathShown(path)) {
-    const others = RAIL.filter((e) => e !== entry).map((e) => railPath(root, e)).filter((p) => p && pathShown(p));
+    const others = [...RAIL, EDITOR_SIDE_PANEL].filter((e) => e !== entry).map((e) => railPath(root, e)).filter((p) => p && pathShown(p));
     const commands = [["layout.hide", { id: path.at(-1).id }]];
     if (others.length === 0 && path.some((n) => n.id === "right")) commands.push(["layout.hide", { id: "right" }]);
     return commands;

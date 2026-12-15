@@ -99,7 +99,13 @@
     "ctrl-alt-r": "layout.toggle:right",
     "ctrl-shift-q": "window.close",
     "ctrl-alt-w": "window.close",
-    "ctrl-shift-m": "flat-tabs.toggle-chat"
+    "ctrl-shift-m": "flat-tabs.toggle-chat",
+    "alt-shift-e": "nvim-editor.toggle",
+    "alt-shift-f": "nvim-editor.focus",
+    "alt-shift-s": "nvim-editor.send-now",
+    "alt-shift-q": "nvim-editor.queue",
+    "alt-shift-p": "nvim-editor.pickr",
+    "alt-shift-v": "nvim-editor.preview"
   },
   "terminal": {
     "ctrl-backspace": "send:\u0017",

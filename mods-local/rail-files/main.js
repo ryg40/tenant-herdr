@@ -1,12 +1,27 @@
-// rail-files: Herdr's shipped `files` mod (app 0.1.17) with one change: a click on its header
-// folds the block in the right rail (fold.js). A shipped mod is replaced at each start of the
-// app, so the change lives in this copy.
-// A lazy file browser for the focused pane's folder, with bounded read-only previews.
+// rail-files: Herdr's shipped `files` mod (app 0.1.17) with two local changes: a click on its
+// header folds the block in the right rail (fold.js), and when editor.features enables the tree
+// (`enabled` and `tree`) for a local space, the tree is per space with persistent open folders
+// and selection in localStorage, opens clicked files in the space's Neovim editor (modifier-click
+// keeps the read-only preview), and marks the editor's current buffer.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, layout, run, shared, setShared } from "herdr";
+import { spaces, terminals, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, layout, run, shared, setShared, appHome, home, checking } from "herdr";
 import { FOLD_KEY, foldCommands, isFolded, railBlock } from "../_lib/fold.js";
 import { isHairline, HAIRLINE_SHAPES as S } from "../_lib/look.js";
+import { featureOn, readFeatures } from "../_lib/editor/features.js";
+import { editorRoots } from "../_lib/editor/paths.js";
+import { readState } from "../_lib/editor/state-read.js";
+import {
+  ancestorFolders,
+  currentEditorFile,
+  decideFileClick,
+  isStateChange,
+  joinPath,
+  loadSpaceState,
+  relativePath,
+  resolveContext,
+  saveSpaceState,
+} from "./editor-tree.js";
 
 /** The name of this mod in a layout block, and the height of its header: the height of the folded block. */
 const FOLD_MOD = "rail-files", FOLD_HEAD = 42;
@@ -19,13 +34,14 @@ const monoFont = () => {
   return "JetBrains Mono";
 };
 
-function location() {
-  const space = spaces().find(s => s.active), f = focused();
-  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
-}
-const key = () => JSON.stringify(location());
+const storageOf = () => (typeof localStorage !== "undefined" ? localStorage : null);
+const safeRoots = () => {
+  try {
+    return editorRoots({ appHome: appHome() || "/tmp", home: home() || "/tmp" });
+  } catch {
+    return editorRoots({ appHome: "/tmp", home: "/tmp" });
+  }
+};
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const PER_FOLDER = 500, TOTAL = 5000;
 
@@ -56,30 +72,222 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
+    this.isCheck = checking();
+    this.closed = false;
+    this.roots = safeRoots();
     this.saved = new Map();
+    this.expandedFor = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.selected = null;
+    this.editorFile = null;
+    this.rootWatch = null; this.rootWatchGen = 0;
+    this.stateWatch = null; this.stateWatchDir = null; this.stateWatchGen = 0;
+    this.stateRetryContext = null;
+    this.editorStateGen = 0;
+    if (this.isCheck) {
+      this.context = this.resolveNow();
+      this.root = this.context.cwd;
+      this.on = this.context.on;
+      return;
+    }
     this.refresh(cx);
     cx.timer.every(10000, cx => this.refresh(cx));
   }
 
+  close() {
+    this.closed = true;
+    this.cancelRootWatch();
+    this.cancelStateWatch();
+    this.code?.release();
+    this.code = null;
+  }
+
+  resolveNow() {
+    const features = readFeatures(shared);
+    const activeSpace = spaces().find((s) => s.active) ?? null;
+    if (featureOn(features, "tree") && activeSpace && !activeSpace.machine) {
+      const fallbackFolder = activeSpace.folder
+        || terminals().find((t) => t.state === "live" && t.labels?.["herdr.space"] === activeSpace.id)?.cwd || home();
+      const ctx = resolveContext({ activeSpace, fallbackFolder, features, roots: this.roots });
+      if (ctx.mode === "space") return ctx;
+    }
+    return resolveContext({ activeSpace, focused: focused(), panes: panes(), features, roots: this.roots });
+  }
+
+  persistSpaceState() {
+    if (this.isCheck || this.context?.mode !== "space" || !this.context.spaceKey) return;
+    saveSpaceState(storageOf(), this.context.spaceKey, { folders: this.folders, selected: this.selected });
+  }
+
+  pruneFolder(path) {
+    let changed = false;
+    for (const folder of [...this.folders]) {
+      if (folder === path || folder.startsWith(`${path}/`)) {
+        this.folders.delete(folder);
+        this.entries.delete(folder);
+        changed = true;
+      }
+    }
+    if (changed) this.persistSpaceState();
+  }
+
+  cancelRootWatch() {
+    this.rootWatchGen = (this.rootWatchGen ?? 0) + 1;
+    const w = this.rootWatch;
+    this.rootWatch = null;
+    this.watched = null;
+    try { w?.cancel?.(); } catch { /* ignore */ }
+  }
+
+  cancelStateWatch() {
+    this.stateWatchGen = (this.stateWatchGen ?? 0) + 1;
+    const w = this.stateWatch;
+    this.stateWatch = null;
+    this.stateWatchDir = null;
+    this.stateRetryContext = null;
+    try { w?.cancel?.(); } catch { /* ignore */ }
+  }
+
   watch(root, cx) {
-    if (this.on || this.watched === root) return;
+    if (this.isCheck || this.closed || this.on || this.watched === root) return;
+    this.cancelRootWatch();
+    const gen = ++this.rootWatchGen;
     this.watched = root;
     const context = this.context;
     cx.spawn(async cx => {
-      try { while (this.context === context) { await watchFolder(root); if (this.current(context)) this.refresh(cx); } }
-      catch { if (this.context === context) this.watched = null; }
+      try {
+        while (!this.closed && this.rootWatchGen === gen && this.context === context) {
+          const w = watchFolder(root);
+          this.rootWatch = w;
+          const changed = await w;
+          if (this.rootWatch === w) this.rootWatch = null;
+          if (this.closed || this.rootWatchGen !== gen) return;
+          if (!changed?.length) {
+            if (this.rootWatchGen === gen) this.watched = null;
+            return;
+          }
+          if (this.current(context)) this.refresh(cx);
+        }
+      } catch {
+        if (this.rootWatchGen === gen) {
+          this.rootWatch = null;
+          this.watched = null;
+        }
+      }
+    });
+  }
+
+  watchState(stateDir, cx) {
+    if (this.isCheck || this.closed || !stateDir || this.stateWatchDir === stateDir) return;
+    this.cancelStateWatch();
+    const gen = ++this.stateWatchGen;
+    this.stateWatchDir = stateDir;
+    cx.spawn(async cx => {
+      try {
+        while (!this.closed && this.stateWatchGen === gen) {
+          const w = watchFolder(stateDir);
+          this.stateWatch = w;
+          const changed = await w;
+          if (this.stateWatch === w) this.stateWatch = null;
+          if (this.closed || this.stateWatchGen !== gen) return;
+          if (!changed?.length) {
+            if (this.stateWatchGen === gen) this.stateWatchDir = null;
+            return;
+          }
+          const ctx = this.context;
+          if (ctx?.mode !== "space" || ctx.stateDir !== stateDir) return;
+          if (isStateChange(changed, stateDir, ctx.statePath)) this.refreshEditorState(cx);
+        }
+      } catch {
+        if (this.stateWatchGen === gen) {
+          this.stateWatch = null;
+          this.stateWatchDir = null;
+        }
+      }
+    });
+  }
+
+  retryWatchState(context, cx) {
+    if (this.isCheck || this.closed || context?.mode !== "space" || !context.stateDir) return;
+    if (this.stateWatchDir === context.stateDir || this.stateRetryContext === context) return;
+    this.stateRetryContext = context;
+    cx.spawn(async cx => {
+      try {
+        for (const delay of [300, 600, 1200, 2000]) {
+          await cx.sleep(delay);
+          if (this.closed || !this.current(context) || this.stateWatchDir === context.stateDir) return;
+          this.watchState(context.stateDir, cx);
+          this.refreshEditorState(cx);
+        }
+      } finally {
+        if (this.stateRetryContext === context) this.stateRetryContext = null;
+      }
+    });
+  }
+
+  expandAncestors(relFile, context, cx) {
+    const ancestors = ancestorFolders(relFile);
+    if (!ancestors.length) return;
+    let added = false;
+    for (const folder of ancestors) {
+      if (!this.folders.has(folder)) {
+        this.folders.add(folder);
+        added = true;
+      }
+    }
+    if (added) this.persistSpaceState();
+    const missing = ancestors.filter((folder) => !this.entries.has(folder) && !this.pending.has(folder));
+    if (missing.length) {
+      cx.spawn(async cx => {
+        let loaded = false;
+        for (const folder of missing) {
+          if (this.closed || !this.current(context) || !this.folders.has(folder)) return;
+          if (this.entries.has(folder) || this.pending.has(folder)) continue;
+          this.pending.add(folder);
+          try {
+            await this.loadFolder(folder, context);
+            loaded = true;
+          } catch {
+            if (this.current(context)) this.pruneFolder(folder);
+            break;
+          } finally {
+            if (this.context === context) this.pending.delete(folder);
+          }
+        }
+        if (loaded && !this.closed && this.current(context)) cx.notify();
+      });
+    }
+  }
+
+  refreshEditorState(cx) {
+    const context = this.context;
+    if (this.isCheck || this.closed || context?.mode !== "space" || !context.statePath) return;
+    const gen = ++this.editorStateGen;
+    cx.spawn(async cx => {
+      const state = await readState(readTextFile, context.statePath);
+      if (this.closed || this.editorStateGen !== gen || !this.current(context)) return;
+      const absFile = currentEditorFile(state);
+      const relFile = absFile && context.cwd ? relativePath(absFile, context.cwd) : null;
+      const markChanged = this.editorFile !== relFile;
+      this.editorFile = relFile;
+      let expanded = false;
+      if (relFile && absFile && this.expandedFor.get(context.spaceKey) !== absFile) {
+        this.expandedFor.set(context.spaceKey, absFile);
+        this.expandAncestors(relFile, context, cx);
+        expanded = true;
+      }
+      if (markChanged || expanded) cx.notify();
     });
   }
 
   current(context) {
-    return this.context === context && key() === context.key;
+    return this.context === context && this.resolveNow().key === context.key;
   }
 
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
-    const entries = await directory(path ? `${root}/${path}` : root, on);
+    const target = path ? (joinPath(root, path) ?? `${root}/${path}`) : root;
+    const entries = await directory(target, on);
     if (!this.current(context) || (path && !this.folders.has(path))) return;
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
@@ -87,24 +295,50 @@ export default class Files extends View {
   }
 
   refresh(cx) {
-    const { cwd, on } = location(), next = key();
-    if (next !== this.context?.key) {
-      if (this.context) this.saved.set(this.context.key, { folders: this.folders, file: this.file, selected: this.selected });
-      const saved = this.saved.get(next);
-      this.context = { key: next, cwd, on }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.show(null); this.selected = saved?.selected ?? null; this.watched = null; this.error = null; this.limited = false;
-      this.loading = false;
-      if (saved?.file) this.show(saved.file, cx);
+    if (this.isCheck || this.closed) return;
+    const next = this.resolveNow();
+    if (next.key !== this.context?.key) {
+      if (this.context?.mode === "space") this.persistSpaceState();
+      else if (this.context) this.saved.set(this.context.key, { folders: this.folders, file: this.file, selected: this.selected });
+      this.cancelRootWatch();
+      if (next.mode !== "space" || next.stateDir !== this.stateWatchDir) this.cancelStateWatch();
+      this.context = next; this.root = next.cwd; this.on = next.on;
+      this.entries = new Map(); this.pending = new Set(); this.marks = {}; this.editorFile = null;
+      this.watched = null; this.error = null; this.limited = false; this.loading = false;
+      this.editorStateGen += 1;
+      if (next.mode === "space") {
+        const saved = loadSpaceState(storageOf(), next.spaceKey);
+        this.folders = new Set(saved.folders);
+        this.show(null);
+        this.selected = saved.selected;
+      } else {
+        const saved = this.saved.get(next.key);
+        this.folders = new Set(saved?.folders);
+        this.show(null);
+        this.selected = saved?.selected ?? null;
+        if (saved?.file) this.show(saved.file, cx);
+      }
     }
+    if (this.context?.mode === "space") {
+      this.watchState(this.context.stateDir, cx);
+      this.refreshEditorState(cx);
+    }
+    const { cwd, on } = this.context;
     if (!cwd || this.loading) return;
     const context = this.context;
     this.loading = true;
     this.limited = false;
     cx.spawn(async cx => {
       try {
-        for (const path of ["", ...this.folders]) {
+        await this.loadFolder("", context);
+        const openFolders = [...this.folders].sort((a, b) => a.length - b.length);
+        for (const path of openFolders) {
           if (!this.current(context)) return;
-          await this.loadFolder(path, context);
+          if (!this.folders.has(path) || this.pending.has(path)) continue;
+          this.pending.add(path);
+          try { await this.loadFolder(path, context); }
+          catch { if (this.current(context)) this.pruneFolder(path); }
+          finally { if (this.context === context) this.pending.delete(path); }
         }
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         const marks = {};
@@ -129,8 +363,10 @@ export default class Files extends View {
         this.folders.delete(folder);
         this.entries.delete(folder);
       }
+      this.persistSpaceState();
     } else {
       this.folders.add(path);
+      this.persistSpaceState();
       if (!this.entries.has(path) && !this.pending.has(path)) {
         const context = this.context;
         this.pending.add(path);
@@ -144,14 +380,42 @@ export default class Files extends View {
     cx.notify();
   }
 
+  onFileClick(path, event, cx) {
+    const ctx = this.context;
+    const decision = decideFileClick({
+      features: readFeatures(shared),
+      spaceId: ctx?.spaceId ?? null,
+      spaceKey: ctx?.spaceKey,
+      machine: ctx?.on ?? null,
+      root: this.root,
+      relPath: path,
+      modifiers: event?.modifiers,
+      now: Date.now(),
+      roots: this.roots,
+    });
+    if (decision.action === "open") {
+      this.selected = path;
+      this.persistSpaceState();
+      setShared(decision.key, decision.request);
+      this.retryWatchState(ctx, cx);
+      cx.notify();
+      return;
+    }
+    this.show(path, cx);
+  }
+
   show(path, cx) {
     this.code?.release(); this.code = null; this.file = path; this.fileError = null;
-    if (path) this.selected = path;
+    if (path) {
+      this.selected = path;
+      this.persistSpaceState();
+    }
     if (!path || !cx) return;
     const context = this.context, root = this.root, on = this.on;
+    const target = joinPath(root, path) ?? `${root}/${path}`;
     cx.spawn(async cx => {
       try {
-        const text = await readTextFile(`${root}/${path}`, { on });
+        const text = await readTextFile(target, { on });
         if (this.file !== path || !this.current(context)) return;
         if (text === null) { this.fileError = "This file is no longer available"; return; }
         if (text.includes("\0")) { this.fileError = "Binary file · no text preview"; return; }
@@ -166,20 +430,25 @@ export default class Files extends View {
 
   rows(prefix, depth, out, t, mono, hairline) {
     if (out.length >= TOTAL || depth > 40) return out;
+    const spaceMode = this.context?.mode === "space";
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
-      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path);
+      const absPath = joinPath(this.root, path) ?? `${this.root}/${path}`;
+      const mark = this.marks[absPath];
       const selected = !entry.dir && path === this.selected;
+      const active = spaceMode && !entry.dir && path === this.editorFile;
       if (hairline) {
         const markColor = mark === "A" ? t.done : mark === "D" || mark === "U" ? t.ansi1 : t.blocked;
         out.push(h_flex().id(`file-${path}`).h(S.rowHeight).flex_none().pl(S.padX + depth * 14).pr(S.padX).gap(S.gap).items_center()
           .rounded(S.radius.panel).cursor_pointer().text_size(S.fontSize.body)
-          .when(selected, (el) => el.bg(t.selected).text_color(t.foreground).font_medium())
-          .when(!selected, (el) => el.text_color(t.foreground).hover((s) => s.bg(t.hover)))
-          .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+          .when(selected, (el) => el.bg(t.selected).text_color(active ? t.accent : t.foreground).font_medium())
+          .when(!selected, (el) => el.text_color(active ? t.accent : t.foreground).when(active, (e) => e.font_medium()).hover((s) => s.bg(t.hover)))
+          .on_click((e, cx) => entry.dir ? this.toggle(path, cx) : this.onFileClick(path, e, cx))
           .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
-          .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(13).flex_none().text_color(selected ? t.foreground : t.muted))
+          .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(13).flex_none().text_color(active ? t.accent : selected ? t.foreground : t.muted))
           .child(div().flex_1().min_w(0).truncate().child(entry.name))
+          .when(active, (el) => el.child(div().w(5).h(5).rounded_full().flex_none().bg(t.accent)))
           .when(Boolean(mark), (el) => el.child(
             div().flex_none().font_family(mono).text_size(S.fontSize.small).font_bold().text_color(markColor).child(mark),
           )));
@@ -187,12 +456,13 @@ export default class Files extends View {
         const markColor = mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : (t.ansi3 ?? t.blocked);
         out.push(h_flex().id(`file-${path}`).h(25).flex_none().pl(10 + depth * 14).pr(8).gap(6).items_center()
           .rounded_full().border_1().cursor_pointer().text_size(12)
-          .when(selected, (el) => el.bg(t.selected).border_color(t.accent).text_color(t.foreground).font_semibold())
-          .when(!selected, (el) => el.border_color(t.chrome).text_color(t.foreground).hover((s) => s.bg(t.hover)))
-          .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+          .when(selected, (el) => el.bg(t.selected).border_color(t.accent).text_color(active ? t.accent : t.foreground).font_semibold())
+          .when(!selected, (el) => el.border_color(t.chrome).text_color(active ? t.accent : t.foreground).when(active, (e) => e.font_semibold()).hover((s) => s.bg(t.hover)))
+          .on_click((e, cx) => entry.dir ? this.toggle(path, cx) : this.onFileClick(path, e, cx))
           .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim) : div().w(11).flex_none())
-          .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(selected ? t.accent : t.muted))
+          .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(active || selected ? t.accent : t.muted))
           .child(div().flex_1().min_w(0).truncate().child(entry.name))
+          .when(active, (el) => el.child(div().w(5).h(5).rounded_full().flex_none().bg(t.accent)))
           .when(Boolean(mark), (el) => el.child(
             div().flex_none().px(6).py(1).rounded_full().bg(alpha(markColor, "29"))
               .font_family(mono).text_size(9.5).font_bold().text_color(markColor).child(mark),
@@ -218,7 +488,7 @@ export default class Files extends View {
   }
 
   render(cx) {
-    if (key() !== this.context?.key) this.refresh(cx);
+    if (!this.isCheck && this.resolveNow().key !== this.context?.key) this.refresh(cx);
     const t = theme();
     const mono = monoFont();
     const hairline = isHairline();

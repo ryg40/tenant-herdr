@@ -372,9 +372,12 @@ layout's look and a block can differ:
   folder (or the home's `fonts/`) load at start and on the next look change,
   so a layout and its mod folder travel together (Herdr 98's do: its pixel
   fonts are in `mods/win98/fonts/`).
-- `font_weight` (100..900): the terminals' text weight. Default 500
-  (Medium); 400 is Regular, 300 Light, using the family's nearest face.
-  Bold text stays at 700.
+- `font_weight` (100..900): terminal text weight (default 500). Bold text
+  always requests 700. The platform picks the face. On Linux, an exact
+  weight wins among faces of the same family, width and style, including
+  installed faces. With only the built-in JetBrains Mono faces on Linux,
+  ordinary text uses Regular (400) up to 500. Above 500, it uses Bold
+  (700), so ordinary and bold text have the same weight.
 - `pane_scrollbars` in settings.json (default `true`): show terminal scrollback
   with a slim thumb and track. Drag the thumb or click the track to jump there.
   With little or no terminal padding, the hit lane overlays the last 8px;
@@ -688,7 +691,7 @@ The main ones:
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}` (again: closes it), `overlay.close {id?}`, `app.help` (again: closes it), `app.palette` (again: closes it), `app.settings {section?}`
-  (sections: `look`, `machines`, `alerts`, `updates`, `privacy`; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
+  (sections: `look`, `keyboard` (macOS only), `editor`, `machines`, `alerts`, `updates`, `privacy`; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
   <!-- HERDR-FORK: no update checks and no feedback sending (src/update.rs, src/feedback.rs). -->
   `app.check_updates` (does nothing in this fork: it never looks for updates), `app.update_core` (does nothing in this fork: it never updates herdr-core), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a window that names this fork's issues, https://github.com/ryg40/tenant-herdr/issues, with the message as a draft to paste there; this fork never sends feedback), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
@@ -978,6 +981,22 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   of `spaces-status` offers, see “What it does” in
   `mods/spaces-status/README.md`; for the red line that turns `Start` off,
   see “Table fields of the dry run” there.
+<!-- HERDR-FORK: the local Neovim editor. -->
+- Settings > Editor stores the switches for all local spaces in the shared
+  object `editor.features`. The `nvim-editor` mod applies them only when
+  `enabled` is true (off by default). Use `nvim-editor.enable` or
+  `nvim-editor.disable` to change that switch without opening Settings.
+  The fork binds `alt-shift-e` to `nvim-editor.toggle`, `alt-shift-f` to
+  `nvim-editor.focus`, `alt-shift-p` to `nvim-editor.pickr`, `alt-shift-s` to
+  `nvim-editor.send-now`, `alt-shift-q` to `nvim-editor.queue` and
+  `alt-shift-v` to `nvim-editor.preview`. The app keeps these shortcuts when the editor is off.
+  Preview toggles between Neovim and rendered Markdown or HTML in the editor column.
+  Preview shows unsaved buffers up to 1 MiB. A larger buffer gets a size warning.
+  If Neovim is busy or the request fails, Preview shows a notice with the saved file
+  (if readable within 1 MiB) or an error line.
+  It needs the `editor-preview` block and the `preview` switch (on by default).
+  Settings > Editor does not list this switch yet. Changing another switch there restores its default.
+  For setup and layout requirements, see `mods/nvim-editor/README.md`.
 <!-- HERDR-FORK: the local mod artifacts (mods-local/artifacts/README.md). -->
 - When the mod `artifacts` is installed (from the source tree's
   `mods-local/artifacts/`; it is not shipped), `mods/artifacts/README.md`

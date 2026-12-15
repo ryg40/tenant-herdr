@@ -889,6 +889,11 @@ pub const BUNDLED_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Geist.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMono-Italic-Variable.ttf"),
+    // Linux GPUI matches faces but does not set the variable weight axis.
+    #[cfg(target_os = "linux")]
+    include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
+    #[cfg(target_os = "linux")]
+    include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf"),
     SYMBOLS_FONT_FILE,
 ];
 
@@ -903,6 +908,29 @@ pub const DEFAULT_FONT: &str = "JetBrains Mono";
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bundled_terminal_bold_selects_a_heavier_face_in_both_styles() {
+        use gpui::{FontStyle, FontWeight, PlatformTextSystem};
+        use std::borrow::Cow;
+
+        let system = gpui_wgpu::CosmicTextSystem::new_without_system_fonts(super::DEFAULT_FONT);
+        system.add_fonts(super::BUNDLED_FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()).unwrap();
+        let defaults = super::Settings::default();
+        for style in [FontStyle::Normal, FontStyle::Italic] {
+            let selected = |weight| {
+                let mut font = gpui::font(defaults.font_family.clone());
+                font.style = style;
+                font.weight = weight;
+                system.font_weight_and_style(system.font_id(&font).unwrap()).unwrap()
+            };
+            let (regular, regular_style) = selected(FontWeight(defaults.font_weight as f32));
+            assert_eq!(regular_style, style);
+            assert_eq!(selected(FontWeight::BOLD), (FontWeight::BOLD, style));
+            assert!(regular < FontWeight::BOLD, "default already selects bold for {style:?}");
+        }
+    }
+
     #[test]
     fn terminal_ligatures_default_off_and_can_be_enabled() {
         use super::*;

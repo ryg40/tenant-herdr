@@ -75,8 +75,9 @@ export function conditionArgs(condition) {
  * missing or unknown condition sends nothing: there is no send without one.
  * Empty/whitespace-only text sends nothing and returns { ok: false, skipped: true }.
  * On confirmed success (exit 0 AND the core's send receipt on stdout, with `started` not false)
- * returns { ok: true, skipped: false }. A receipt with `started: false` (typed, not seen working)
- * and any other reply with exit 0 are unconfirmed; the receipt adds `typed: true` (the text went in).
+ * returns { ok: true, skipped: false, unconfirmed: false, turn }.
+ * A receipt with `started: false` (typed, not seen working) and any other reply with exit 0
+ * are unconfirmed; the receipt adds `typed: true` (the text went in).
  * A refusal before any typing returns { ok: false, skipped: false, unconfirmed: false, error, detail? }:
  * a condition that failed (exit 10), a draft held in the terminal (exit 12 / draft_held), an hc
  * without the conditions (exit 2), a core without them (needs_update), the other error kinds that
@@ -112,7 +113,7 @@ export async function sendMessage({ address, text, hcFn, condition = null }) {
     if (res.code === 0) {
       const receipt = sendReceipt(parsedOut);
       if (receipt && receipt.started !== false) {
-        return { ok: true, skipped: false, unconfirmed: false };
+        return { ok: true, skipped: false, unconfirmed: false, turn: receipt.turn };
       }
       if (receipt) {
         return { ok: false, skipped: false, unconfirmed: true, typed: true, error: DELIVERY_UNCONFIRMED_LINE, detail: NOT_STARTED_DETAIL };
