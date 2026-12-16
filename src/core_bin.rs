@@ -34,13 +34,29 @@ pub fn path() -> PathBuf {
     BIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| PathBuf::from("hc"))
 }
 
+/// A command that runs the active `herdr-core` (on the host or inside WSL).
+pub fn command() -> Command {
+    let bin = path();
+    if crate::wsl::active().is_some() {
+        crate::wsl::command(bin, None)
+    } else {
+        crate::spawn::command(bin)
+    }
+}
+
 /// Uses this core from now on, and puts its folder on PATH ahead of any
 /// other `hc`, so mods' `hc()` and anything the app runs find the same one.
 pub fn use_core(bin: PathBuf) {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(joined) = path_for_core(&path, &bin, &hc_names()) {
-        // SAFETY: set once at start, before other threads read the environment.
-        unsafe { std::env::set_var("PATH", joined) };
+    if crate::wsl::active().is_some() {
+        if let Some(dir) = bin.parent() {
+            crate::wsl::prepend_path(dir);
+        }
+    } else {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(joined) = path_for_core(&path, &bin, &hc_names()) {
+            // SAFETY: set once at start, before other threads read the environment.
+            unsafe { std::env::set_var("PATH", joined) };
+        }
     }
     *BIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bin);
 }
@@ -106,13 +122,23 @@ fn merged_path(login: Option<&std::ffi::OsStr>, usual: &[PathBuf], current: &std
 
 /// `hc X.Y.Z` if this binary is herdr-core and runs.
 pub fn version(bin: &Path) -> Option<String> {
+    if crate::wsl::active().is_some() {
+        return crate::wsl::version(bin).ok().flatten();
+    }
     let out = crate::spawn::command(bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (out.status.success() && text.starts_with("hc ")).then_some(text)
 }
 
-/// The first herdr-core found, or None.
-pub fn find(configured: Option<&str>) -> Option<PathBuf> {
+/// The first herdr-core found, or None; WSL reachability failures remain errors.
+pub fn find(configured: Option<&str>) -> Result<Option<PathBuf>, String> {
+    if crate::wsl::active().is_some() {
+        return crate::wsl::find_core(configured);
+    }
+    Ok(find_host(configured))
+}
+
+fn find_host(configured: Option<&str>) -> Option<PathBuf> {
     let home = crate::mods::home();
     let pick = |candidates: Vec<PathBuf>| candidates.into_iter().filter(|c| c.is_file()).find(|c| version(c).is_some());
     if let Some(found) = pick(configured.map(|c| vec![expand(c, &home)]).unwrap_or_default()) {
@@ -174,7 +200,7 @@ fn login_shell_path() -> Option<std::ffi::OsString> {
         return None;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut child = Command::new(shell)
+    let mut child = crate::spawn::detached_command(shell)
         .args(["-lc", "printf 'herdr-path[%s]herdr-path' \"$PATH\""])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -222,16 +248,26 @@ pub fn releases_url() -> Option<String> {
     parse_releases_url(value.as_deref()).map(str::to_owned)
 }
 
+fn require_releases_url(value: Option<&str>) -> Result<&str, String> {
+    parse_releases_url(value).ok_or_else(|| {
+        "no release address is set (HERDR_RELEASES_URL): build herdr-core from source".to_owned()
+    })
+}
+
 /// HERDR-FORK: the core's installer as one command line for the normalized
 /// address `releases`: what `install()` runs and what the setup screen shows.
 /// It hands the address to the installer itself, so the line also works in a
-/// terminal without `HERDR_RELEASES_URL`. Windows: a PowerShell line.
+/// terminal without `HERDR_RELEASES_URL`. Native Windows uses PowerShell;
+/// WSL uses the same Linux command as the installer in the guest.
 pub fn install_line(releases: &str) -> String {
-    if cfg!(windows) {
+    if cfg!(windows) && crate::wsl::active().is_none() {
         let script = crate::programs::powershell_quote(&format!("{releases}/core/install.ps1"));
         format!("$env:HERDR_RELEASES_URL={}; irm {script} | iex", crate::programs::powershell_quote(releases))
     } else {
-        format!("curl -fsSL {} | HERDR_RELEASES_URL={} sh", sh_quote(&format!("{releases}/core/install.sh")), sh_quote(releases))
+        format!(
+            r#"script=$(curl -fsSL -- {}) && printf '%s\n' "$script" | HERDR_RELEASES_URL={} sh"#,
+            sh_quote(&format!("{releases}/core/install.sh")), sh_quote(releases)
+        )
     }
 }
 
@@ -262,12 +298,11 @@ pub fn install() -> Result<PathBuf, String> {
     install_from(releases_url().as_deref())
 }
 
-/// `releases`: the normalized address (`releases_url`), or `None`.
 fn install_from(releases: Option<&str>) -> Result<PathBuf, String> {
-    // HERDR-FORK: no default release address; run no installer when HERDR_RELEASES_URL is not set.
-    let releases = releases.ok_or_else(|| {
-        "no release address is set (HERDR_RELEASES_URL): build herdr-core from source".to_owned()
-    })?;
+    let releases = require_releases_url(releases)?;
+    if crate::wsl::active().is_some() {
+        return crate::wsl::install_core(releases);
+    }
     let out = install_command(releases).stdin(Stdio::null()).output().map_err(|e| format!("cannot run the installer: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -294,7 +329,7 @@ pub fn update() -> Result<String, String> {
 
 /// `hc update --version X`: at least X (a newer core stays). Cores before 0.1.5 lack it.
 pub fn update_to(at_least: Option<&str>) -> Result<String, String> {
-    let out = update_command(at_least, releases_url().as_deref())
+    let out = update_command(at_least, releases_url().as_deref())?
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run hc update: {e}"))?;
@@ -311,22 +346,25 @@ pub fn update_to(at_least: Option<&str>) -> Result<String, String> {
     Err(message.map(|m| m + &hint).unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned()))
 }
 
-/// `hc update`; `releases`: the normalized address (`releases_url`), or `None`.
-fn update_command(at_least: Option<&str>, releases: Option<&str>) -> Command {
-    let mut cmd = crate::spawn::command(path());
+/// Refuse before starting even an upstream core, which may have its own default server.
+fn update_command(at_least: Option<&str>, releases: Option<&str>) -> Result<Command, String> {
+    let releases = require_releases_url(releases)?;
+    let mut cmd = if crate::wsl::active().is_some() {
+        crate::wsl::release_command(path(), releases)
+    } else {
+        let mut cmd = command();
+        cmd.env("HERDR_RELEASES_URL", releases);
+        cmd
+    };
     cmd.args(["update", "--json"]);
     if let Some(v) = at_least {
         cmd.args(["--version", v]);
     }
-    // HERDR-FORK: the core gets the address the app uses; with none, the variable is not set.
-    if let Some(releases) = releases {
-        cmd.env("HERDR_RELEASES_URL", releases);
-    }
-    cmd
+    Ok(cmd)
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
-const BUNDLE_INSTALL_SCRIPT: &str = "installer=$(curl -fsSL \"$1/core/install.sh\") && case \"$installer\" in *HC_BUNDLE_ONLY*) printf '%s\\n' \"$installer\" | sh ;; *) exit 0 ;; esac";
+const BUNDLE_INSTALL_SCRIPT: &str = "installer=$(curl -fsSL -- \"$1/core/install.sh\") && case \"$installer\" in *HC_BUNDLE_ONLY*) printf '%s\\n' \"$installer\" | sh ;; *) exit 0 ;; esac";
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn bundle_completion_path(bin: &Path, home: &Path) -> bool {
@@ -399,17 +437,17 @@ mod tests {
     // HERDR-FORK: this fork has no default release address; the core's rule decides what counts.
     #[test]
     fn release_address_requires_a_non_empty_value() {
-        assert_eq!(parse_releases_url(None), None);
-        assert_eq!(parse_releases_url(Some("")), None);
-        assert_eq!(parse_releases_url(Some("   ")), None);
-        assert_eq!(parse_releases_url(Some("///")), None);
-        assert_eq!(parse_releases_url(Some("/ /")), None);
+        for value in [None, Some(""), Some("   "), Some("///"), Some("/ /")] {
+            assert_eq!(parse_releases_url(value), None);
+            assert!(install_from(value).is_err());
+            assert!(update_command(None, value).is_err());
+            assert!(update_command(Some("0.2.0"), value).is_err());
+        }
         assert_eq!(parse_releases_url(Some("https://mirror.example /")), Some("https://mirror.example"));
         assert_eq!(parse_releases_url(Some("  file:///var/tmp/none///  ")), Some("file:///var/tmp/none"));
-        assert!(install_from(None).is_err());
     }
 
-    // HERDR-FORK: the installer and `hc update` get the normalized address, and no variable without one.
+    // The installer and `hc update` get the same normalized address.
     #[cfg(unix)]
     #[test]
     fn install_and_update_children_get_the_normalized_address() {
@@ -419,8 +457,29 @@ mod tests {
         }
         let install = install_command(releases);
         assert_eq!(address(&install), Some(Some("file:///var/tmp/none".as_ref())));
-        assert_eq!(address(&update_command(None, Some(releases))), Some(Some("file:///var/tmp/none".as_ref())));
-        assert_eq!(address(&update_command(Some("0.2.0"), None)), None);
+        let update = update_command(Some("0.2.0"), Some(releases)).unwrap();
+        assert_eq!(address(&update), Some(Some("file:///var/tmp/none".as_ref())));
+        assert_eq!(update.get_args().collect::<Vec<_>>(), ["update", "--json", "--version", "0.2.0"]);
+        assert_eq!(update_command(None, Some(releases)).unwrap().get_args().collect::<Vec<_>>(), ["update", "--json"]);
+
+        // Run the displayed command without an inherited mirror. Never use a real downloader.
+        let mirror = "file:///mirror with 'quotes' and $HOME";
+        let fake = r#"curl() {
+            for url do :; done
+            printf '%s\n' "$url" >&2
+            printf '%s\n' 'printf %s "$HERDR_RELEASES_URL"'
+            return "$STATUS"
+        }"#;
+        for status in ["0", "1"] {
+            let out = Command::new("sh")
+                .args(["-c", &format!("{fake}\n{}", install_line(mirror))])
+                .env_remove("HERDR_RELEASES_URL")
+                .env("STATUS", status)
+                .output().unwrap();
+            assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("{mirror}/core/install.sh\n"));
+            assert_eq!(out.status.success(), status == "0");
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), if status == "0" { mirror } else { "" });
+        }
     }
 
     #[test]
@@ -464,7 +523,7 @@ mod tests {
         std::fs::write(&bad, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo hc 0.1.18; exit; fi\nread hello\necho unusable >&2\nexit 1\n").unwrap();
         std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
         for replacement in ["chosen", "installed"] {
-            use_core(find(Some(bad.to_str().unwrap())).unwrap());
+            use_core(find(Some(bad.to_str().unwrap())).unwrap().unwrap());
             assert!(crate::hc::Core::connect().is_err());
             let good = root.join(replacement);
             let hello = serde_json::json!({"result": {"selected": replacement}});
@@ -538,7 +597,7 @@ mod tests {
         assert_eq!(version(&dir.join("hc")), None);
         let real = dir.join("herdr-core");
         assert_eq!(version(&real).as_deref(), Some("hc 0.1.1"));
-        assert_eq!(find(Some(real.to_str().unwrap())), Some(real));
+        assert_eq!(find(Some(real.to_str().unwrap())), Ok(Some(real)));
     }
 
     /// Folders under a fresh temp root, each holding the named (empty) programs.

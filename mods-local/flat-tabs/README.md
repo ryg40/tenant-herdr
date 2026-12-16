@@ -223,15 +223,22 @@ shared with `spaces-status`):
 
 Linux and macOS are supported. Windows is not supported.
 
-Install with `scripts/mods-local install` from this checkout: it copies each mod of
-`mods-local/` (the opt-in panels `todo-panel` and
-`timeline-panel` with `--with-todo-panel` and `--with-timeline-panel`, or without its flag a
-missing panel that `tenant-hairline.json` names, when install writes that template or the home has
-it, also with `--no-defaults`), the shared modules of `mods-local/_lib/`, the local themes, the missing layout templates
-and the fork defaults of `defaults-local/` into the
-app home (`~/.config/herdr-app` by default), and saves what it replaces for
-`scripts/mods-local rollback`. Close the app first,
-and read `scripts/mods-local diff` before (it writes nothing).
+Run `scripts/mods-local install` from this checkout. The installer copies the mods from
+`mods-local/` into the app home (`~/.config/herdr-app` by default). It also copies the
+shared modules from `mods-local/_lib/`, the local themes and any missing layout templates.
+It applies the fork defaults from `defaults-local/` and saves what it replaces for
+`scripts/mods-local rollback`.
+
+Use `--with-todo-panel` to install or update `todo-panel`. Use `--with-timeline-panel`
+to install or update `timeline-panel`.
+
+Without a panel's flag, the installer leaves its existing folder unchanged. For each
+`layouts-local/*.json` template, it checks the layout with the same name in the app home.
+If that layout is missing, the installer adds and checks the template instead. It copies
+any missing panel that the checked layout names. The `tenant-hairline.json` template
+names both panels. These panel rules also apply with `--no-defaults`.
+
+Close the app first, and read `scripts/mods-local diff` before (it writes nothing).
 `scripts/mods-local --help` names the limits.
 
 1. Put it in the header of a layout: `"content": { "mod": "flat-tabs" }`. The

@@ -1,22 +1,6 @@
-//! Anonymous usage data: one small report per install per UTC day, so we
-//! know how Herdr is used. Never what's in a terminal, never from the core,
-//! never free text: every field is a number, a bucket, a yes/no or a name
-//! from a list the app ships (anything else is `other`).
-//!
-//! The window tells this module what it sees now and then (`observe`,
-//! `command`, `count`); a thread of its own keeps the day's counts in
-//! `telemetry/today.json`, freezes a finished day into `telemetry/queue/`
-//! and sends it. Nothing here may affect the app: it runs off the UI thread,
-//! never waits on anything, and every error just loses data.
-//!
-//! On unless settings.json says `"telemetry": false` (that also deletes the
-//! id and anything not sent yet). `DO_NOT_TRACK`, `HERDR_TELEMETRY=0` and CI
-//! turn it off for one run. Only release builds (`HERDR_APP_RELEASE`) send,
-//! or a build pointed at a test server with `HERDR_TELEMETRY_URL`: a build
-//! from source and the sandbox collect and show, but never send.
-
-// HERDR-FORK: the text above is upstream's. This fork never collects, writes or sends usage data
-// (`COLLECTS`, `endpoint()`); the `telemetry` setting is still read, so settings.json loads.
+//! HERDR-FORK: no build collects, writes or sends usage data. Read the
+//! `telemetry` setting for compatibility, but never start the worker or
+//! touch reports that another build left on disk.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -171,7 +155,9 @@ pub fn quit() {
 
 /// When the app started, for how long the window took.
 pub fn clock() {
-    let _ = STARTED.set(Instant::now());
+    if COLLECTS {
+        let _ = STARTED.set(Instant::now());
+    }
 }
 
 /// Starts the thread. `setting`: settings.json's `telemetry`.
@@ -714,18 +700,37 @@ mod tests {
     fn no_build_has_a_report_address() {
         const CHILD: &str = "HERDR_TEST_NO_TELEMETRY_ADDRESS";
         if std::env::var_os(CHILD).is_none() {
+            let home = crate::test_tmp().join(format!("herdr-no-telemetry-{}", std::process::id()));
+            std::fs::create_dir(&home).unwrap();
+            let reports = home.join("telemetry");
+            std::fs::create_dir(&reports).unwrap();
+            std::fs::write(reports.join("today.json"), "old").unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "telemetry::tests::no_build_has_a_report_address", "--nocapture"])
+                .env("HERDR_APP_HOME", &home)
                 .env(CHILD, "1")
                 .env("HERDR_TELEMETRY_URL", "http://127.0.0.1:9/v1/report")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(std::fs::read_to_string(reports.join("today.json")).unwrap(), "old");
+            assert_eq!(std::fs::read_dir(reports).unwrap().count(), 1);
+            std::fs::remove_dir_all(home).unwrap();
             return;
         }
         assert!(std::env::var_os("HERDR_TELEMETRY_URL").is_some());
         assert_eq!(endpoint(), None);
+        clock();
+        start(true);
+        set_setting(false);
+        set_setting(true);
+        window_open();
+        quit();
+        assert!(!collecting());
+        assert!(STARTED.get().is_none());
+        assert!(TX.get().is_none());
+        assert!(status().is_null());
     }
 
     #[test]

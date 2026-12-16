@@ -1,8 +1,12 @@
 # Spaces status
 
-Herdr's shipped `spaces` mod (copied at app 0.1.17) with a status mark on each space row (working, blocked or done), and per-space role sets: harness, model and thinking selectors (Option B: Popover) with `Set` and `Start` buttons on the selected space row.
+Herdr's shipped `spaces` mod (app 0.1.21) with a status mark on each space row (working, blocked or done), and per-space role sets: harness, model and thinking selectors (Option B: Popover) with `Set` and `Start` buttons on the selected space row.
 
 The spaces list keeps the shipped behavior: stable colored avatars, worktrees under their checkout, a header per machine once one is not this computer, the branch and ahead/behind after a name only where unusual, click to switch, right-click for the menu, drag to reorder.
+
+A space name can start with an emoji. The avatar keeps the whole emoji.
+The Git label omits a matching name even when only the space name has the emoji.
+The disconnect warning opens the SSH tab of the Add machine dialog.
 
 The role sets were the separate `role-set` mod. It is retired: `spaces-status` draws them and owns their code (`role-set-panel.js`), and the runner is the shared module `mods-local/_lib/role-set-runner.js`, which `flat-tabs` imports too.
 

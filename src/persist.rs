@@ -22,6 +22,15 @@ pub(crate) fn resolve_target(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> std::io::Result<()> {
+    write_atomic_if(path, body, |_| Ok(true)).map(|_| ())
+}
+
+// HERDR-FORK: check the file after staging the replacement, just before rename.
+pub(crate) fn write_atomic_if(
+    path: &Path,
+    body: impl AsRef<[u8]>,
+    unchanged: impl FnOnce(&Path) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
     let target = resolve_target(path)?;
     let path = target.as_path();
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -39,9 +48,13 @@ pub fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> std::io::Result<()> 
         }
         file.write_all(body.as_ref())?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        if !unchanged(path)? {
+            return Ok(false);
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(true)
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = std::fs::remove_file(&tmp);
     }
     result

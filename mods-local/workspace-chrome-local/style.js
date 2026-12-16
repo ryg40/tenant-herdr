@@ -32,8 +32,6 @@ export function chromeStyle(hairline, shapes = DEFAULT_SHAPES) {
       footerRowRadius: 8,
       footerIconSize: 14,
       footerAddMachineColor: "dim",
-      readyDotSize: 6,
-      readyDotRadius: 999,
     };
   }
 
@@ -61,7 +59,5 @@ export function chromeStyle(hairline, shapes = DEFAULT_SHAPES) {
     footerRowRadius: radius.panel ?? DEFAULT_SHAPES.radius.panel,
     footerIconSize: 13,
     footerAddMachineColor: "muted",
-    readyDotSize: s.dot ?? DEFAULT_SHAPES.dot,
-    readyDotRadius: radius.dot ?? DEFAULT_SHAPES.radius.dot,
   };
 }

@@ -17,8 +17,8 @@
 #
 # HERDR_APP_SANDBOX=<name> runs a second one side by side. HERDR_APP_BIN runs
 # another herdr-app (an installed copy, to try updates) instead of this build.
-# HERDR-FORK: HERDR_APP_BIN skips the build; HERDR_CORE_BIN, HERDR_APP_SANDBOX_FIXTURE and
-# HERDR_APP_SANDBOX_NET are in sandbox-fixtures/sandbox.sh.
+# HERDR-FORK: HERDR_APP_BIN skips the build. See sandbox-fixtures/sandbox.sh for
+# HERDR_CORE_BIN, HERDR_APP_SANDBOX_USER_HOME, HERDR_APP_SANDBOX_FIXTURE and HERDR_APP_SANDBOX_NET.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -36,9 +36,9 @@ export XDG_STATE_HOME=$root/state
 export HERDR_APP_NO_SOUND=1
 
 # The private X display, once started (Weston picks the number).
-if [[ -f $root/display ]]; then export DISPLAY=$(cat "$root/display"); fi
+if [[ -f $root/display ]]; then DISPLAY=$(<"$root/display"); export DISPLAY; fi
 
-ours() { { tr '\0' '\n' <"/proc/$1/environ"; } 2>/dev/null | grep -qx "HERDR_APP_HOME=$HERDR_APP_HOME"; }
+ours() { fork_runs "$1" ""; }
 
 start_display() {
   mkdir -p "$root"
@@ -111,6 +111,7 @@ case ${1:-} in
     fork_down
     fork_stop_display # HERDR-FORK: only its own Weston
     fork_left         # HERDR-FORK: keeps the root and fails while a process of it runs
+    fork_require_owned
     rm -rf "$root"
     echo "sandbox $name is gone"
     ;;

@@ -1,12 +1,12 @@
-// rail-files: Herdr's shipped `files` mod (app 0.1.17) with two local changes: a click on its
+// rail-files: Herdr's shipped `files` mod (app 0.1.21) with two local changes: a click on its
 // header folds the block in the right rail (fold.js), and when editor.features enables the tree
 // (`enabled` and `tree`) for a local space, the tree is per space with persistent open folders
 // and selection in localStorage, opens clicked files in the space's Neovim editor (modifier-click
 // keeps the read-only preview), and marks the editor's current buffer.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, terminals, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, layout, run, shared, setShared, appHome, home, checking } from "herdr";
-import { FOLD_KEY, foldCommands, isFolded, railBlock } from "../_lib/fold.js";
+import { spaces, terminals, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, layout, run, shared, setShared, appHome, home, checking } from "herdr";
+import { FOLD_KEY, foldCommands, isFolded, railBlock, railFilesHead } from "../_lib/fold.js";
 import { isHairline, HAIRLINE_SHAPES as S } from "../_lib/look.js";
 import { featureOn, readFeatures } from "../_lib/editor/features.js";
 import { editorRoots } from "../_lib/editor/paths.js";
@@ -23,8 +23,51 @@ import {
   saveSpaceState,
 } from "./editor-tree.js";
 
-/** The name of this mod in a layout block, and the height of its header: the height of the folded block. */
-const FOLD_MOD = "rail-files", FOLD_HEAD = 42;
+// The panels share data in one VM, but their host tasks belong to separate copies.
+const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+
+async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
+  const repo = JSON.stringify([on, root]), now = Date.now();
+  for (const [key, scan] of scans) {
+    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
+  }
+  while (current()) {
+    let scan = scans.get(repo);
+    const pending = scan && !scan.pollAt && !scan.task.is_done();
+    const reusable = scan?.status?.code === 0 && Date.now() < scan.pollAt
+      && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
+    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
+      if (!allowInactive && window()?.active === false) return null;
+      const next = {};
+      next.task = cx.spawn(async cx => {
+        await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
+        if (!allowInactive && window()?.active === false) return;
+        next.started = Date.now();
+        try {
+          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
+        } catch (error) {
+          next.error = error;
+        } finally {
+          const finished = Date.now(), duration = finished - next.started;
+          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
+          next.watchAt = finished + delay;
+          next.pollAt = finished + Math.max(10000, delay);
+          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
+        }
+      });
+      scans.set(repo, next);
+      scan = next;
+    }
+    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
+    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
+    if (!current()) return null;
+    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
+    return scan;
+  }
+  return null;
+}
+
+const FOLD_MOD = "rail-files";
 const alpha = (hex, aa) => (typeof hex === "string" && hex.length === 7 ? hex + aa : hex);
 const monoFont = () => {
   try {
@@ -56,7 +99,7 @@ async function directory(path, on) {
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
-  if (!on && window()?.platform === "windows") return windowsDirectory();
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
   try { r = await exec("sh", ["-c", script, "files", path], { on }); }
@@ -91,7 +134,19 @@ export default class Files extends View {
       return;
     }
     this.refresh(cx);
-    cx.timer.every(10000, cx => this.refresh(cx));
+    cx.timer.every(500, cx => this.refreshIfDue(cx));
+  }
+
+  refreshIfDue(cx) {
+    if (this.isCheck || this.closed) return;
+    const active = window()?.active !== false, context = this.context;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (!context) return;
+    if (refocused && (context.dirtyAt || !this.watched)) context.catchUp = true;
+    if (!active || this.loading) return;
+    const now = Date.now();
+    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
   }
 
   close() {
@@ -166,7 +221,10 @@ export default class Files extends View {
             if (this.rootWatchGen === gen) this.watched = null;
             return;
           }
-          if (this.current(context)) this.refresh(cx);
+          if (this.current(context)) {
+            context.dirtyAt = Date.now() + 1;
+            this.refreshIfDue(cx);
+          }
         }
       } catch {
         if (this.rootWatchGen === gen) {
@@ -281,7 +339,7 @@ export default class Files extends View {
   }
 
   current(context) {
-    return this.context === context && this.resolveNow().key === context.key;
+    return !this.closed && this.context === context && this.resolveNow().key === context.key;
   }
 
   async loadFolder(path, context) {
@@ -297,12 +355,13 @@ export default class Files extends View {
   refresh(cx) {
     if (this.isCheck || this.closed) return;
     const next = this.resolveNow();
-    if (next.key !== this.context?.key) {
+    const visiting = next.key !== this.context?.key;
+    if (visiting) {
       if (this.context?.mode === "space") this.persistSpaceState();
       else if (this.context) this.saved.set(this.context.key, { folders: this.folders, file: this.file, selected: this.selected });
       this.cancelRootWatch();
       if (next.mode !== "space" || next.stateDir !== this.stateWatchDir) this.cancelStateWatch();
-      this.context = next; this.root = next.cwd; this.on = next.on;
+      this.context = { ...next, dirtyAt: 0 }; this.root = next.cwd; this.on = next.on;
       this.entries = new Map(); this.pending = new Set(); this.marks = {}; this.editorFile = null;
       this.watched = null; this.error = null; this.limited = false; this.loading = false;
       this.editorStateGen += 1;
@@ -324,12 +383,31 @@ export default class Files extends View {
       this.refreshEditorState(cx);
     }
     const { cwd, on } = this.context;
-    if (!cwd || this.loading) return;
     const context = this.context;
+    const now = Date.now();
+    if (!cwd) {
+      context.catchUp = false;
+      context.dirtyAt = 0;
+      context.pollAt = now + 10000;
+      return;
+    }
+    if (this.loading) return;
+    if (context.catchUp && !context.dirtyAt) context.dirtyAt = now + 1;
+    const request = {
+      after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
+      visiting,
+      urgent: visiting || context.catchUp,
+      allowInactive: visiting,
+    };
+    context.catchUp = false;
+    context.pollAt = context.watchAt = now + 10000;
     this.loading = true;
     this.limited = false;
     cx.spawn(async cx => {
       try {
+        if (!this.current(context)) return;
+        this.watch(cwd, cx);
+        const dirtyAtListing = context.dirtyAt;
         await this.loadFolder("", context);
         const openFolders = [...this.folders].sort((a, b) => a.length - b.length);
         for (const path of openFolders) {
@@ -340,20 +418,36 @@ export default class Files extends View {
           catch { if (this.current(context)) this.pruneFolder(path); }
           finally { if (this.context === context) this.pending.delete(path); }
         }
+        if (!this.current(context)) return;
         const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+        if (!this.current(context)) return;
         const marks = {};
+        let covered = dirtyAtListing;
         if (top?.code === 0) {
-          // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
-          const status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd, on }).catch(() => null);
+          const root = top.stdout.replace(/\r?\n$/, "");
+          const scan = await repoStatus(root, on, request, cx, () => !this.closed && this.context === context);
+          if (!scan || !this.current(context)) return;
+          const { status, started, pollAt, watchAt } = scan;
+          context.lastStatus = started;
+          context.pollAt = pollAt;
+          context.watchAt = watchAt;
+          covered = Math.min(dirtyAtListing, started);
+          if (request.urgent && request.after > started) context.catchUp = true;
           if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
             const xy = entry.slice(0, 2);
-            marks[`${top.stdout.trim()}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+            marks[joinPath(root, entry.slice(3))] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
           }
+        } else {
+          context.watchAt = Date.now();
         }
         if (!this.current(context)) return;
-        this.marks = marks; this.error = null; this.watch(cwd, cx);
+        if (context.dirtyAt <= covered) context.dirtyAt = 0;
+        this.marks = marks; this.error = null;
       } catch (e) { if (this.current(context)) this.error = String(e); }
-      finally { if (this.context === context) this.loading = false; cx.notify(); }
+      finally {
+        if (this.context === context) this.loading = false;
+        cx.notify();
+      }
     });
   }
 
@@ -474,37 +568,39 @@ export default class Files extends View {
   }
 
   // A click on the header folds this panel in the right rail to its header, or opens it again (fold.js).
-  foldClick() {
-    const next = foldCommands(layout(), FOLD_MOD, FOLD_HEAD, shared(FOLD_KEY));
+  foldClick(head) {
+    const next = foldCommands(layout(), FOLD_MOD, head, shared(FOLD_KEY));
     if (!next) return;
     setShared(FOLD_KEY, next.saved);
     for (const [name, args] of next.commands) run(name, args);
   }
 
-  // "▸" folded, "▾" open; nothing when this copy is not a block of the right rail.
-  foldMark() {
-    const block = railBlock(layout(), FOLD_MOD);
-    return block ? (isFolded(block, FOLD_HEAD) ? "▸" : "▾") : null;
-  }
-
   render(cx) {
     if (!this.isCheck && this.resolveNow().key !== this.context?.key) this.refresh(cx);
+    else this.refreshIfDue(cx);
     const t = theme();
+    const bare = props()?.bare === true;
+    const block = railBlock(layout(), FOLD_MOD);
+    const head = railFilesHead(bare, block?.min);
+    const foldMark = block ? (isFolded(block, head) ? "▸" : "▾") : null;
     const mono = monoFont();
     const hairline = isHairline();
     const font = this.code ? settings() : null;
     if (hairline) {
-      return v_flex().id("files").size_full().min_h(0).rounded(S.radius.panel).overflow_hidden().bg(t.chrome).border_1().border_color(t.border).text_color(t.foreground).text_size(S.fontSize.body)
-        .child(h_flex().id("files-head").h(FOLD_HEAD).flex_none().px(S.padX).gap(S.gap).items_center().border_b(S.border).border_color(t.border)
-          .cursor_pointer().on_click(() => this.foldClick())
+      return v_flex().id("files").size_full().min_h(0).overflow_hidden()
+        .when(!bare, el => el.rounded(S.radius.panel).bg(t.chrome).border_1().border_color(t.border))
+        .text_color(t.foreground).text_size(S.fontSize.body)
+        .child(h_flex().id("files-head").h(head).flex_none().px(S.padX).gap(S.gap).items_center()
+          .when(!bare, el => el.border_b(S.border).border_color(t.border))
+          .cursor_pointer().on_click(() => this.foldClick(head))
           .when(Boolean(this.file), (el) => el.child(
             div().id("files-back").h(S.controlHeight).px(7).flex().flex_none().items_center().justify_center()
               .rounded(S.radius.control).bg(t.raised).border_1().border_color(t.input)
               .text_size(S.fontSize.small).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => { cx.stop_propagation(); this.show(null); cx.notify(); }).child("←"),
           ))
-          .when(this.foldMark() !== null, (el) => el.child(div().w(10).flex_none().text_size(S.fontSize.label).text_color(t.dim).child(this.foldMark())))
-          .child(div().text_size(S.fontSize.body).font_semibold().text_color(t.foreground).child("Files"))
+          .when(foldMark !== null, (el) => el.child(div().w(10).flex_none().text_size(S.fontSize.label).text_color(t.dim).child(foldMark)))
+          .child((bare ? div().font_medium() : div().font_semibold()).text_size(S.fontSize.body).text_color(t.foreground).child("Files"))
           .child(div().flex_1().min_w(0).truncate().text_right().font_family(mono).text_size(S.fontSize.small).text_color(t.muted).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
         .when(!this.file, (el) => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().py(4).gap(0).children(this.rows("", 0, [], t, mono, true))
           .when(Boolean(this.error) || !this.entries.get("")?.length, (el) => el.child(div().p(8).text_size(S.fontSize.body).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
@@ -513,17 +609,20 @@ export default class Files extends View {
           ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0)
           : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…")));
     }
-    return v_flex().id("files").size_full().min_h(0).rounded(12).overflow_hidden().bg(t.chrome).border_1().border_color(t.border).text_color(t.foreground).text_size(12)
-      .child(h_flex().id("files-head").h(FOLD_HEAD).flex_none().px(12).gap(7).items_center().border_b(1).border_color(t.border)
-        .cursor_pointer().on_click(() => this.foldClick())
+    return v_flex().id("files").size_full().min_h(0).overflow_hidden()
+      .when(!bare, el => el.rounded(12).bg(t.chrome).border_1().border_color(t.border))
+      .text_color(t.foreground).text_size(12)
+      .child(h_flex().id("files-head").h(head).flex_none().px(12).gap(7).items_center()
+        .when(!bare, el => el.border_b(1).border_color(t.border))
+        .cursor_pointer().on_click(() => this.foldClick(head))
         .when(Boolean(this.file), (el) => el.child(
           div().id("files-back").h(22).px(7).flex().flex_none().items_center().justify_center()
             .rounded_full().bg(t.surface).border_1().border_color(t.input)
             .text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => { cx.stop_propagation(); this.show(null); cx.notify(); }).child("←"),
         ))
-        .when(this.foldMark() !== null, (el) => el.child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(this.foldMark())))
-        .child(div().text_size(12.5).font_bold().text_color(t.foreground).child("Files"))
+        .when(foldMark !== null, (el) => el.child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(foldMark)))
+        .child((bare ? div().font_medium() : div().font_bold()).text_size(12.5).text_color(t.foreground).child("Files"))
         .child(div().flex_1().min_w(0).truncate().text_right().font_family(mono).text_size(11).font_medium().text_color(t.accent).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
       .when(!this.file, (el) => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().px(8).py(6).gap(2).children(this.rows("", 0, [], t, mono, false))
         .when(Boolean(this.error) || !this.entries.get("")?.length, (el) => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))

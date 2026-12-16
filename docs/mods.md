@@ -21,6 +21,7 @@ The generated `herdr.d.ts` and `gpui-kit.d.ts` beside your installed guide descr
 Start with Settings for fonts, colors and sounds.
 For deeper changes, duplicate a shipped layout or mod from the command palette, then edit the copy.
 Shipped files update on start; personal copies do not.
+A mod can add its own entries to the command palette with a `palette` list in its `mod.json`.
 Save to reload. Check for errors, even when the old screen still looks fine.
 
 ```sh
@@ -30,7 +31,8 @@ herdr-app status
 
 The check loads a mod and renders it once. It does not replace looking at the result in the window.
 
-Mods can run programs, read files and use the network. Only install code you trust.
+Mods can run programs and read files. The host grants network access to all mods except `nvim-editor`.
+Only install code you trust.
 See [security and privacy](security.md).
 
 [Back to Herdr](../README.md)

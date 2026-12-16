@@ -1,4 +1,4 @@
-// The files of image input in the chat view (ticket 486): the kept copies in
+// The files of image input in the chat view: the kept copies in
 // `<appHome>/data/chat-pane/images/`, the cleanup at start, the clipboard (wl-paste on Wayland,
 // xclip on X11), the picker (zenity or kdialog), the map of copies on other machines, and the
 // checks before a send and before a draw. The rules are in image-attachments.js.

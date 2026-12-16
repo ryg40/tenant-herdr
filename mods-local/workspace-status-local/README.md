@@ -1,6 +1,6 @@
 # workspace-status-local
 
-Local clone of the shipped `workspace-status` mod (`cloned_from`: `workspace-status` `0.1.17`, recorded in `mod.json`).
+Local clone of the shipped `workspace-status` mod (`cloned_from`: `workspace-status` `0.1.21`, recorded in `mod.json`).
 
 ## What this clone adds
 

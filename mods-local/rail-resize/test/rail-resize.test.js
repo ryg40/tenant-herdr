@@ -147,6 +147,22 @@ test("a click sequence cycles through half, third, quarter, collapsed and back t
   assert.ok(Math.abs(railShare(tree) - 1 / 4) < 1e-6);
 });
 
+test("the strip restores a folded bare Files panel at either header height", () => {
+  const files = RAIL.find((entry) => entry.id === "tree");
+  for (const min of [32, 42]) {
+    const tree = makeLayout();
+    const block = findNode(tree, "tree");
+    block.content.props = { bare: true };
+    block.min = min;
+    block.size = { px: min };
+    applyCommands(tree, commandsForState(tree, "collapsed"));
+    const step = openPanelFromStrip(tree, files, null, null, { tree: { px: 300 } });
+    applyCommands(tree, step.commands);
+    assert.deepEqual(block.size, { px: 300 });
+    assert.deepEqual(step.folds, {});
+  }
+});
+
 test("a damaged stored state falls back to a valid state without breaking the rail", () => {
   const damagedValues = [
     "corrupt",

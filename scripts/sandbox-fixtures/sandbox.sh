@@ -5,6 +5,9 @@
 #
 #   HERDR_APP_BIN                skips `cargo build` too.
 #   HERDR_CORE_BIN=<herdr-core>  runs that core: the app and `scripts/sandbox hc` use only it.
+#   HERDR_APP_SANDBOX_USER_HOME=$root/user   a separate HOME for a non-fixture window and hc.
+#     The root is /var/tmp/herdr-app-<name>, with -sandbox appended if it is a checkout.
+#     A fixture accepts only its fixed $root/user-home.
 #   HERDR_APP_SANDBOX_FIXTURE=pill|hairline   the fixture: HOME=$root/user-home, stubs for
 #     xdg-open, open, okknow and artifacts, the mods of mods-local, themes-local,
 #     the layouts fixture-pill and fixture-hairline (the named one shows first) and the made-up
@@ -45,20 +48,32 @@ if [[ ${HERDR_APP_SANDBOX+set} && -z $HERDR_APP_SANDBOX ]] || ((${#name} > 32)) 
   echo "HERDR_APP_SANDBOX is 1 to 32 letters, digits, - or _: refused" >&2
   exit 2
 fi
-# /var/tmp is shared: a root that exists is this user's own folder, not a link.
-fork_root_ok() { [[ ! -L $root && -d $root && -O $root ]]; }
-if [[ -e $root || -L $root ]] && ! fork_root_ok; then
-  echo "$root is a link, not a folder, or not yours: refused" >&2
-  exit 2
+# Check each candidate before looking inside it. A linked worktree has a .git file.
+fork_check_dir() {
+  if [[ -L $1 || ( -e $1 && ( ! -d $1 || ! -O $1 ) ) ]]; then
+    echo "$1 is a link, not a folder, or not yours: refused" >&2
+    exit 2
+  fi
+}
+fork_checkout() { [[ -e $root/.git || -L $root/.git ]]; }
+fork_check_dir "$root"
+if fork_checkout; then
+  root=$root-sandbox
+  fork_check_dir "$root"
+  if fork_checkout; then echo "sandbox directory is a git checkout: $root" >&2; exit 2; fi
 fi
+fork_root_ok() { [[ ! -L $root && -d $root && -O $root ]] && ! fork_checkout; }
 # The marker that `up` writes into a root that it made: no command takes over or deletes a
 # folder without it (a folder of the same name that no sandbox made, or one of an older script).
 fork_marker=$root/herdr-app-sandbox
 fork_marked() { [[ -f $fork_marker && ! -L $fork_marker && $(<"$fork_marker") == "herdr-app sandbox $name" ]]; }
-if [[ -e $root ]] && ! fork_marked; then
-  echo "$root has no sandbox marker: refused, no sandbox of this script made it. Only if it is an old sandbox that you made with an earlier scripts/sandbox: stop its window, Weston and core, then remove it by hand (rm -rf $root)" >&2
-  exit 2
-fi
+fork_require_owned() {
+  if ! { fork_root_ok && fork_marked; }; then
+    echo "$root is not an owned sandbox directory with a matching marker: refused" >&2
+    exit 2
+  fi
+}
+if [[ -e $root ]]; then fork_require_owned; fi
 
 cmd=${1:-}
 # The fixture's fixed list: the variables that `inside` sets in a fixture (fork_fixed), and the
@@ -100,6 +115,7 @@ prebuilt=${HERDR_APP_BIN:+yes}
 core=${HERDR_CORE_BIN:-}
 fixture=${HERDR_APP_SANDBOX_FIXTURE:-}
 asked_net=${HERDR_APP_SANDBOX_NET:-}
+asked_home=${HERDR_APP_SANDBOX_USER_HOME:-}
 # The caller's Herdr, core and Claude Code variables (a pane's HC_TERMINAL_SOCKET,
 # HERDR_BRIDGE_TOKEN, CLAUDE_CODE_SESSION_ID) reach neither the sandbox nor this script's `hc`.
 while read -r v; do case $v in CLAUDE* | HC_* | HERDR_*) unset "$v" ;; esac; done < <(compgen -e)
@@ -112,8 +128,10 @@ export HC_SOCKET=$root/run/hc.sock
 case $fixture in '' | pill | hairline) ;; *) echo "HERDR_APP_SANDBOX_FIXTURE is pill or hairline" >&2; exit 2 ;; esac
 case $asked_net in '' | none | host) ;; *) echo "HERDR_APP_SANDBOX_NET is none or host" >&2; exit 2 ;; esac
 had_net=
+had_home=
 if [[ -f $root/mode ]]; then
-  read -r had_fixture had_net <"$root/mode"
+  read -r had_fixture had_net had_home <"$root/mode"
+  if [[ -n $had_home && $had_home != user ]]; then echo "sandbox $name: unknown home in $root/mode: refused" >&2; exit 2; fi
   [[ $had_fixture == - ]] && had_fixture=
   if [[ ($cmd == up || $cmd == restart) && -n $fixture && $fixture != "$had_fixture" ]]; then
     echo "sandbox $name runs with fixture '${had_fixture:-none}': run scripts/sandbox down first" >&2
@@ -121,6 +139,19 @@ if [[ -f $root/mode ]]; then
   fi
   fixture=$had_fixture
 fi
+# Never pass a caller path through to mkdir or HOME. Save only the choice of a private
+# home, not its path, so a later restart cannot silently revert to the caller's HOME.
+private_home=
+if [[ -n $fixture ]]; then
+  private_home=$root/user-home
+elif [[ $had_home == user || -n $asked_home ]]; then
+  private_home=$root/user
+fi
+if [[ -n $asked_home && $asked_home != "$private_home" ]]; then
+  echo "HERDR_APP_SANDBOX_USER_HOME must be $private_home: refused" >&2
+  exit 2
+fi
+if [[ -n $private_home ]]; then fork_check_dir "$private_home"; fi
 # The network that this command asks for: a fixture's own one unless it sets host.
 if [[ -n $fixture ]]; then wanted=${asked_net:-none}; else wanted=${asked_net:-host}; fi
 if [[ $wanted == none && -z $fixture ]]; then echo "HERDR_APP_SANDBOX_NET=none needs HERDR_APP_SANDBOX_FIXTURE" >&2; exit 2; fi
@@ -198,15 +229,23 @@ esac
 # its marker) or checked again, and its mode saved before the display or any other child of the
 # sandbox starts. $root/ready comes only at the end of a start that worked (fork_up).
 fork_build() {
-  if [[ -n $prebuilt ]]; then echo "sandbox $name: HERDR_APP_BIN is set, no cargo build: $bin"; else (cd "$here/.." && cargo build); fi
+  if [[ -n $prebuilt ]]; then echo "sandbox $name: HERDR_APP_BIN is set, no cargo build: $bin"; else (cd "$here/.." && cargo build --locked); fi
   if [[ ! -e $root && ! -L $root ]]; then
     # mkdir fails on a folder that appeared meanwhile: that one is never taken over.
     mkdir -m 700 "$root" || { echo "$root: not made by this command: refused" >&2; exit 2; }
     printf 'herdr-app sandbox %s\n' "$name" >"$fork_marker"
   fi
-  if ! { fork_root_ok && fork_marked; }; then echo "$root is a link, not a folder, not yours, or has no sandbox marker: refused" >&2; exit 2; fi
+  fork_require_owned
   rm -f "$root/ready"
-  echo "${fixture:--} $net" >"$root/mode.new"
+  local mode="${fixture:--} $net"
+  if [[ -n $private_home ]]; then
+    fork_check_dir "$private_home"
+    if [[ -z $fixture ]]; then
+      if [[ ! -d $private_home ]]; then mkdir -m 700 "$private_home"; fi
+      mode+=" user"
+    fi
+  fi
+  echo "$mode" >"$root/mode.new"
   mv -f "$root/mode.new" "$root/mode"
 }
 
@@ -219,16 +258,18 @@ fork_build() {
 # (a builtin) writes NAME=value pairs to a pipe, and a launcher started by `env -i` exports
 # them and execs the program; env -u drops bash's own PWD, OLDPWD, SHLVL and _ on the way.
 # "$@" may start with NAME=value assignments for env (`inside WAYLAND_DISPLAY= setsid ...`).
+# shellcheck disable=SC2016 # The launcher expands these variables, not this script.
 fork_launcher='while IFS= read -r -d "" kv; do export "$kv" || exit 1; done <&3; exec 3<&-; exec env -u _ -u PWD -u OLDPWD -u SHLVL "$@"'
 inside() {
-  local envs=(PATH="$root/bin:$PATH" HC_SOCKET="$HC_SOCKET") ns=() v h=$root/user-home holder
+  local envs=(PATH="$root/bin:$PATH" HC_SOCKET="$HC_SOCKET") ns=() v h=$private_home holder
   if [[ -L $root/bin/herdr-core ]]; then envs+=(HERDR_CORE_DIRS="$root/bin"); fi
   if [[ $net == none ]]; then
     holder=$(fork_holder) || { echo "sandbox $name: its own network is gone (no holder of $root/ns.pid): nothing runs; run scripts/sandbox down" >&2; exit 1; }
     ns=(nsenter -t "$holder" -U -n --preserve-credentials)
   fi
   if [[ -z $fixture ]]; then
-    # No fixture: the caller's environment, as before; `export` gives the passed values to the exec.
+    # No fixture: keep the caller's environment except for an approved scratch HOME.
+    if [[ -n $h ]]; then envs+=(HOME="$h"); fi
     for v in "${fork_pass[@]}"; do export "$v=${fork_pass_value[$v]}"; done
     exec "${ns[@]}" env "${envs[@]}" "$@"
   fi

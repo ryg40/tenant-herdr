@@ -164,7 +164,7 @@ impl RenderedText {
         let source = self.source();
         let start = source
             .match_indices('\n')
-            .take(line - 1)
+            .take(line.saturating_sub(1))
             .last()
             .map_or(0, |(i, _)| i + 1);
         let at = if let Some(range) = self.range_for_source(start..source.len()) {
@@ -188,6 +188,8 @@ impl RenderedText {
         let new = &self.document;
         let (before, after) = (old.blocks.len(), new.blocks.len());
         if old.source == new.source && before == after {
+            // Parser options can change the layout without changing the source.
+            list.remeasure_items(0..after);
             return;
         }
         fn keys(doc: &ParsedDocument) -> Vec<std::borrow::Cow<'_, str>> {
@@ -359,6 +361,9 @@ pub(super) struct RenderedIndex {
     leaves: Vec<LeafSpan>,
     /// Where the text of each top-level block sits, in document order.
     blocks: Vec<Range<usize>>,
+    /// The text of custom blocks inside block surfaces, each of which is a part
+    /// of a row that a reveal has to reach on its own.
+    surface_customs: Vec<(Range<usize>, TextLeafKey)>,
     /// Where the pieces of `text` came from in the source, with `rendered` in
     /// offsets of `text`, in the order of `text`. Text the parser recorded no
     /// source position for is in none.
@@ -409,6 +414,7 @@ impl RenderedIndex {
             text: builder.text.into(),
             leaves: builder.leaves,
             blocks,
+            surface_customs: builder.surface_customs,
             source_map: builder.source_map,
         };
         debug_assert_eq!(index.text.as_ref(), document.text());
@@ -464,6 +470,16 @@ impl RenderedIndex {
             return Some(RevealTarget::Line {
                 key,
                 offset: leaf_range.start,
+            });
+        }
+        if let Some((_, key)) = self
+            .surface_customs
+            .iter()
+            .find(|(text, _)| text.contains(&range.start))
+        {
+            return Some(RevealTarget::Line {
+                key: *key,
+                offset: 0,
             });
         }
         let block_ix = self
@@ -530,6 +546,8 @@ struct IndexBuilder {
     text: String,
     leaves: Vec<LeafSpan>,
     source_map: Vec<SourceSegment>,
+    in_surface: bool,
+    surface_customs: Vec<(Range<usize>, TextLeafKey)>,
 }
 
 impl IndexBuilder {
@@ -540,6 +558,14 @@ impl IndexBuilder {
                 for child in children {
                     self.push_block(child);
                 }
+            }
+            BlockNode::Surface { children, .. } => {
+                self.in_surface = true;
+                for child in children {
+                    self.push_block(child);
+                }
+                self.in_surface = false;
+                return;
             }
             BlockNode::List { children, .. } | BlockNode::ListItem { children, .. } => {
                 for child in children {
@@ -585,6 +611,14 @@ impl IndexBuilder {
             }
             BlockNode::Custom { node, .. } => {
                 self.push_object_source(self.text.len(), node.as_text(), node.source_range());
+                if self.in_surface
+                    && let Some(source) = node.source_range()
+                {
+                    self.surface_customs.push((
+                        self.text.len()..self.text.len() + node.as_text().len(),
+                        TextLeafKey::block(source.start),
+                    ));
+                }
                 self.text.push_str(node.as_text());
             }
             BlockNode::Definition { .. }
@@ -692,6 +726,7 @@ fn table_row_source_ends(blocks: &[BlockNode], rows: &mut Vec<(TextLeafKey, Opti
             }
             BlockNode::Root { children, .. }
             | BlockNode::Blockquote { children, .. }
+            | BlockNode::Surface { children, .. }
             | BlockNode::List { children, .. }
             | BlockNode::ListItem { children, .. } => table_row_source_ends(children, rows),
             _ => {}
@@ -1014,7 +1049,7 @@ mod tests {
             let separator = format!("|{}\n", "---|".repeat(columns));
             let source = format!("{row}{separator}{}", row.repeat(rows));
             let old = parse(&source);
-            let mut changed = source.clone();
+            let mut changed = source;
             // Even unchanged cells earlier in the edited row must lose their
             // highlights, as must the unchanged rows that follow it.
             let edit = row.len() + separator.len() + row.rfind('x').unwrap();
@@ -1459,6 +1494,7 @@ mod tests {
             match block {
                 BlockNode::Root { children, .. }
                 | BlockNode::Blockquote { children, .. }
+                | BlockNode::Surface { children, .. }
                 | BlockNode::List { children, .. }
                 | BlockNode::ListItem { children, .. } => leaf_nodes(children, leaves),
                 BlockNode::Paragraph(paragraph) => leaves.push(LeafNode::Paragraph(paragraph)),
@@ -1697,8 +1733,12 @@ impl PendingReveal {
     pub(super) fn block_ix(&self, document: &ParsedDocument) -> Option<usize> {
         match self.target {
             // HERDR-FORK: check visibility at the restored position before any block jump.
-            RevealTarget::Line { .. } if matches!(self.line_scroll, Some((_, false)))
-                || self.report.lock().is_ok_and(|r| r.is_some()) => None,
+            RevealTarget::Line { .. }
+                if matches!(self.line_scroll, Some((_, false)))
+                    || self.report.lock().is_ok_and(|r| r.is_some()) =>
+            {
+                None
+            }
             RevealTarget::Line { key, .. } => document.blocks.iter().rposition(|block| {
                 block
                     .span()
@@ -1733,7 +1773,9 @@ impl PendingReveal {
             *top |= report.is_none_or(|r| !r.initially_visible);
         }
         match report {
-            Some(r) if r.visible && matches!(self.line_scroll, Some((_, true))) => RevealProgress::AlignTop(r.line),
+            Some(r) if r.visible && matches!(self.line_scroll, Some((_, true))) => {
+                RevealProgress::AlignTop(r.line)
+            }
             Some(r) if r.visible => RevealProgress::Shown,
             Some(report) => {
                 self.attempts += 1;
@@ -1821,7 +1863,11 @@ impl RevealAt {
     pub(crate) fn report(&self, line: Bounds<Pixels>, visible: bool) {
         if let Ok(mut report) = self.report.lock() {
             let initially_visible = report.map_or(visible, |r| r.initially_visible);
-            *report = Some(RevealReport { line, visible, initially_visible });
+            *report = Some(RevealReport {
+                line,
+                visible,
+                initially_visible,
+            });
         }
     }
 }

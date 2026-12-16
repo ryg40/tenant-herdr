@@ -169,7 +169,7 @@ Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pi
 
 ## `terminal.kill`
 
-End a terminal and its sub-agents.
+End a terminal and its sub-agents. Spare branches whose first sub-agent has a pane or a herdr.space label. Core still applies parent-lifetime rules.
 
 | Argument | Required |
 |---|---|
@@ -314,12 +314,13 @@ Select a terminal's whole screen and scrollback (default: the focused one), read
 
 ## `terminal.select`
 
-Start a terminal selection (default: the focused one), replacing the old selection. at defaults to "cursor" or takes {row, col}: zero-based cells, rows from the top of the history including the active screen. mode is "cell" (default), "word" or "line" (like double/triple click). Mods read the inclusive endpoints from focused().selection or terminals(); selection.end is the moving end.
+Start a terminal selection (default: the focused one), replacing the old selection. at defaults to "cursor" or takes {row, col}: zero-based cells, rows from the top of the history including the active screen. mode is "cell" (default), "word" or "line" (like double/triple click). With to: {row, col}, the endpoints are exact and the view follows to. Line mode with to selects whole screen rows. Mods read the inclusive endpoints from focused().selection or terminals(); selection.end is the moving end.
 
 | Argument | Required |
 |---|---|
 | `terminal` | no |
 | `at` | no |
+| `to` | no |
 | `mode` | no |
 
 ## `terminal.adjust_selection`
@@ -354,6 +355,15 @@ Scroll a terminal's view of its history (default: the focused one). Give exactly
 | `lines` | no |
 | `pages` | no |
 | `to` | no |
+| `terminal` | no |
+
+## `terminal.send_key`
+
+Send one key in keys.json syntax, such as ctrl-b, to a terminal (default: the focused one). It uses the program's current keyboard mode and goes through the same connection as typing. The terminal must have a view.
+
+| Argument | Required |
+|---|---|
+| `keys` | yes |
 | `terminal` | no |
 
 ## `terminal.paste`
@@ -394,6 +404,14 @@ Show the previous agent.
 
 No arguments.
 
+## `agent.select`
+
+Show an agent by position (1 = first), in the same navigation order as `agent.next`.
+
+| Argument | Required |
+|---|---|
+| `index` | yes |
+
 ## `layout.switch`
 
 Show a layout (layouts/<name>.json), or the next one.
@@ -404,7 +422,7 @@ Show a layout (layouts/<name>.json), or the next one.
 
 ## `layout.clone`
 
-Duplicate a layout as <name>-copy (or as), then show it.
+Duplicate and show a layout, using the requested destination or the next available copy name.
 
 | Argument | Required |
 |---|---|
@@ -530,7 +548,7 @@ No arguments.
 
 ## `app.settings`
 
-Open the settings (section: look, keyboard (macOS only), editor, machines, alerts, updates, privacy).
+Open Settings. Sections are look, editor, machines, alerts, updates, privacy, and keyboard (macOS only).
 
 | Argument | Required |
 |---|---|
@@ -538,13 +556,25 @@ Open the settings (section: look, keyboard (macOS only), editor, machines, alert
 
 ## `app.check_updates`
 
-Does nothing in this fork: it never looks for updates.
+This fork does not check for updates.
+
+No arguments.
+
+## `app.download_update`
+
+This fork refuses update downloads.
+
+No arguments.
+
+## `app.test_notification`
+
+Send a test system notification now (macOS asks for permission the first time).
 
 No arguments.
 
 ## `app.update_core`
 
-Does nothing in this fork: it never updates herdr-core.
+This command does not update herdr-core in this fork.
 
 No arguments.
 
@@ -582,7 +612,13 @@ No arguments.
 
 ## `app.update`
 
-Does nothing in this fork: it downloads no update to restart into.
+This fork does not apply updates or restart for them.
+
+No arguments.
+
+## `app.restart`
+
+Restart Herdr without applying an update. Your terminals keep running.
 
 No arguments.
 

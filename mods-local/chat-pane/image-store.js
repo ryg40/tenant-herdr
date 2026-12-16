@@ -1,4 +1,4 @@
-// The programs behind image input in the chat view (ticket 486, Linux and macOS): image-files.js
+// The programs behind image input in the chat view (Linux and macOS): image-files.js
 // with the `exec` of the "herdr" module, and `hc put` for a terminal on another machine.
 // Never called while checking() is true.
 import { exec, hc, window as herdrWindow } from "herdr";

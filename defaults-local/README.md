@@ -16,9 +16,9 @@ the install tool does.
 
 ## Close the app first
 
-Close the app before `install` and `rollback`. The app keeps `settings.json` and `shared.json` in
-memory and writes them whole, so a write of the tool while the app runs can be lost, or can lose a
-write of the app.
+Close the app before `install` and `rollback`. The app reads `settings.json` and `shared.json`
+again before saving. The app and the tool can still overwrite each other's changes to the same key
+or replace the same file at the same time.
 
 - Install writes these two files only while no app runs on the home. Rollback changes nothing
   while an app may run, and exits 1. To find out, the tool opens and closes the control socket

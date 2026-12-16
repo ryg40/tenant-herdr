@@ -1,6 +1,6 @@
 // Pure state machine and layout command planner for resizing and collapsing the right rail.
 // No host imports ("herdr" or "gpui-kit"), so mods and Node tests load this file directly.
-import { foldCommands, isFolded, railBlock } from "./fold.js";
+import { foldCommands, isFolded, railBlock, railFilesHead } from "./fold.js";
 import { pathTo, railPath } from "./rail-panels.js";
 
 /** Shared storage key holding `{ [layoutName]: { state, lastOpen } }`. */
@@ -326,9 +326,10 @@ export function openPanelFromStrip(root, entry, rawStored, layoutName = null, fo
   let nextFolds = null;
   const block = path.at(-1);
   const mod = block?.content?.mod;
-  if (block && typeof mod === "string" && isFolded(block, PANEL_FOLD_HEAD)) {
+  const head = mod === "rail-files" ? railFilesHead(block.content.props?.bare, block.min) : PANEL_FOLD_HEAD;
+  if (block && typeof mod === "string" && isFolded(block, head)) {
     const unfold = railBlock(root, mod, railId)?.id === block.id
-      ? foldCommands(root, mod, PANEL_FOLD_HEAD, folds)
+      ? foldCommands(root, mod, head, folds)
       : null;
     if (unfold) {
       for (const cmd of unfold.commands) pushUnique(cmd);

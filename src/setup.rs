@@ -1,10 +1,9 @@
 //! The frame's core screens, shown instead of the main window until a core
 //! that can serve this app runs:
-//! - none found (core_bin.rs): install it for me (the core's own installer),
-//!   or point at one;
-//! - too old (or missing a method the app calls): update it (`hc update`,
-//!   terminals kept);
-//! - a newer generation than this app speaks: update the app.
+//! - none found (core_bin.rs): choose a binary or build one from source;
+//! - too old or missing a method: update the core from a file;
+//! - a newer generation than this app speaks: build a newer app.
+//! Only an explicit release address enables core downloads.
 //! Then the main window opens.
 
 use crate::hc::{Core, Mismatch};
@@ -16,15 +15,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const ICON: &[u8] = include_bytes!("../assets/icons/herdr-ui-icon-clean.png");
-// HERDR-FORK: no upstream app installer (APP_INSTALL) and no default core installer (CORE_INSTALL):
-// a newer Herdr or herdr-core of this fork is built from source unless HERDR_RELEASES_URL is set.
-const CORE_PLACE: &str = if cfg!(windows) { r"%LOCALAPPDATA%\Programs\herdr-core" } else { "~/.local/bin" };
-
-// HERDR-FORK: this fork's core has no default release address, so `hc update` without `--from`
-// fails unless `HERDR_RELEASES_URL` is set and non-empty.
-fn can_download_core_update() -> bool {
-    crate::core_bin::releases_url().is_some()
-}
 
 /// What's missing before the main window can open.
 pub enum Need {
@@ -87,118 +77,130 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App
 }
 
 impl Setup {
-    /// Connects to the core; if it serves this app, closes this window and
-    /// opens the main one, else says what's still needed.
+    /// All discovery, version probes and connection handshakes run off the UI thread.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match Core::connect() {
-            Ok(core) => match crate::hc::check(&core.hello) {
-                Ok(()) => {
-                    let Some(requests) = self.requests.take() else { return };
-                    window.remove_window();
-                    crate::open_main(core, requests, cx);
-                    return;
-                }
-                Err(m) => {
-                    self.need = Need::Fix(m);
-                    self.state = State::Ready;
-                }
-            },
-            Err(e) => {
-                self.need = Need::connection(e);
-                self.state = State::Ready;
-            }
-        }
-        cx.notify();
+        self.run("Connecting to herdr-core…", || Ok((None, None)), window, cx);
     }
 
-    /// Runs `work` off the UI thread, then `start` again (or shows the error).
-    fn run(&mut self, label: &'static str, work: fn() -> Result<Option<PathBuf>, String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs `work` and reconnects off the UI thread, then applies the result once.
+    fn run(&mut self, label: &'static str, work: impl FnOnce() -> Result<(Option<PathBuf>, Option<String>), String> + Send + 'static, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Busy(_)) { return; }
         self.state = State::Busy(label);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { work() }).await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(bin) => {
-                    if let Some(bin) = bin {
-                        crate::core_bin::use_core(bin);
+            let result = cx.background_executor().spawn(async move {
+                work().map(|(bin, warning)| (connect(bin), warning))
+            }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok((Ok(core), warning)) => {
+                        let Some(requests) = this.requests.take() else { return; };
+                        window.remove_window();
+                        crate::open_main(core, requests, cx);
+                        if let Some(error) = warning {
+                            crate::mods::request(Request::OpenOverlay {
+                                id: crate::mods::new_overlay_id(),
+                                spec: serde_json::json!({
+                                    "kind": "toast",
+                                    "notification": {
+                                        "title": "Core choice could not be saved",
+                                        "body": format!("Herdr is using the selected core for this launch. {error}"),
+                                        "level": "warning",
+                                    }
+                                }),
+                            });
+                        }
+                        return;
                     }
-                    this.start(window, cx);
+                    Ok((Err(need), warning)) => {
+                        this.need = need;
+                        this.state = warning.map_or(State::Ready, State::Failed);
+                    }
+                    Err(error) => this.state = State::Failed(error),
                 }
-                Err(e) => {
-                    this.state = State::Failed(e);
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();
     }
 
     fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run("Installing herdr-core…", || crate::core_bin::install().map(Some), window, cx);
+        self.run("Installing herdr-core…", || crate::core_bin::install().map(|bin| (Some(bin), None)), window, cx);
     }
 
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run("Updating herdr-core… your terminals keep running.", || crate::core_bin::update().map(|_| None), window, cx);
+        self.run("Updating herdr-core… your terminals keep running.", || crate::core_bin::update().map(|_| (None, None)), window, cx);
     }
 
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Busy(_)) { return; }
+        self.state = State::Busy("Choosing herdr-core…");
+        cx.notify();
         let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use this herdr-core".into()) });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            let Some(bin) = paths.into_iter().next() else { return };
+            let paths = paths.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if crate::core_bin::version(&bin).is_none() {
-                    this.state = State::Failed(format!("{} isn't herdr-core (it should answer `--version` with `hc …`)", bin.display()));
-                    cx.notify();
-                    return;
-                }
-                // Remembered: next time Herdr looks there first.
-                let mut person = settings::load_person().unwrap_or_default();
-                person.core = Some(bin.to_string_lossy().into_owned());
-                let _ = settings::write_person(&person);
-                crate::core_bin::use_core(bin);
-                this.start(window, cx);
+                this.state = State::Ready;
+                cx.notify();
+                let Ok(Ok(Some(paths))) = paths else { return; };
+                let Some(bin) = paths.into_iter().next() else { return; };
+                this.run("Checking herdr-core…", move || choose_core(bin).map(|(bin, warning)| (Some(bin), warning)), window, cx);
             });
         })
         .detach();
     }
 
+    fn use_windows(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = settings::clear_wsl() {
+            self.state = State::Failed(format!("Cannot save settings: {e}"));
+            cx.notify();
+            return;
+        }
+        if !crate::update::relaunch() {
+            self.state = State::Failed("Cannot restart Herdr. Close and reopen it to continue without WSL.".into());
+            cx.notify();
+            return;
+        }
+        cx.quit();
+    }
+
     /// Title, what's going on, and the line under the buttons.
-    fn words(&self, releases: Option<&str>, can_download_core_update: bool) -> (String, String, String) {
-        // HERDR-FORK: show the configured release address when set, or manual build-from-source steps.
-        let core_install_foot = match releases {
-            Some(releases) => format!(
-                "Install it for me puts it in {CORE_PLACE} (with hc), like its own installer: {}",
-                crate::core_bin::install_line(releases)
-            ),
-            None => "After installing the built hc, reopen Herdr, or choose the binary above.".into(),
-        };
-        // HERDR-FORK: say the manual `hc update --from FILE` form when no release address is set.
-        let core_update_foot = if can_download_core_update {
-            "Or update it yourself: hc update"
-        } else {
-            "After running hc update --from FILE or installing the built hc, reopen Herdr."
+    fn words(&self, releases: Option<&str>) -> (String, String, String) {
+        let wsl = crate::wsl::active();
+        let place = if cfg!(windows) && wsl.is_none() { r"%LOCALAPPDATA%\Programs\herdr-core" } else { "~/.local/bin" };
+        let core_update_foot = || match releases {
+            Some(url) => format!("Update herdr-core uses {url}. To use a local file instead, run hc update --from FILE."),
+            None => "After running hc update --from FILE or installing the built hc, reopen Herdr.".into(),
         };
         match &self.need {
             Need::Install => (
-                "Herdr needs herdr-core".into(),
-                "herdr-core runs your terminals and agents, and keeps them alive when this window closes. Herdr couldn't find it on this computer.".into(),
-                core_install_foot,
+                match wsl {
+                    Some(d) => format!("Herdr needs herdr-core in {d}"),
+                    None => "Herdr needs herdr-core".into(),
+                },
+                match wsl {
+                    Some(d) => format!("herdr-core runs your terminals and agents, and keeps them alive when this window closes. Herdr couldn't find it in WSL ({d})."),
+                    None => "herdr-core runs your terminals and agents, and keeps them alive when this window closes. Herdr couldn't find it on this computer.".into(),
+                },
+                match releases {
+                    Some(url) => format!("Install it for me installs herdr-core and hc in {place}: {}", crate::core_bin::install_line(url)),
+                    None => format!("Build herdr-core from the source of this fork. Install the built hc in {place} or on PATH. Reopen Herdr or choose the binary above."),
+                },
             ),
             Need::Connect(error) => (
-                "Herdr can't connect to herdr-core".into(),
+                wsl.map_or_else(|| "Herdr can't connect to herdr-core".into(), |d| format!("Herdr can't reach WSL ({d}) or its herdr-core")),
                 error.clone(),
                 "Once you've resolved this, try again.".into(),
             ),
             Need::Fix(Mismatch::TooOld { have, need }) => (
                 "Herdr needs a newer herdr-core".into(),
                 format!("Yours is {have}; this Herdr needs {need} or newer. Updating keeps your terminals running."),
-                core_update_foot.into(),
+                core_update_foot(),
             ),
             Need::Fix(Mismatch::Missing(methods)) => (
                 "Herdr needs a newer herdr-core".into(),
                 format!("Your herdr-core can't do everything this Herdr needs ({}). Updating keeps your terminals running.", methods.join(", ")),
-                core_update_foot.into(),
+                core_update_foot(),
             ),
             Need::Fix(Mismatch::Newer { generation }) => (
                 "This Herdr is older than your herdr-core".into(),
@@ -207,6 +209,35 @@ impl Setup {
             ),
         }
     }
+}
+
+/// Blocking setup work, shared by retry, install, update and file selection.
+fn connect(bin: Option<PathBuf>) -> Result<Arc<Core>, Need> {
+    if let Some(bin) = bin {
+        crate::core_bin::use_core(bin);
+    } else if crate::wsl::active().is_some() {
+        let configured = settings::load_connection_choices().ok().and_then(|p| p.core);
+        let bin = crate::core_bin::find(configured.as_deref())
+            .map_err(Need::Connect)?.ok_or(Need::Install)?;
+        crate::core_bin::use_core(bin);
+    }
+    let core = Core::connect().map_err(Need::connection)?;
+    crate::hc::check(&core.hello).map_err(Need::Fix)?;
+    Ok(core)
+}
+
+fn choose_core(bin: PathBuf) -> Result<(PathBuf, Option<String>), String> {
+    let bin = PathBuf::from(crate::wsl::linux_path_if_active(&bin)?);
+    let version = if crate::wsl::active().is_some() {
+        crate::wsl::version(&bin)?
+    } else {
+        crate::core_bin::version(&bin)
+    };
+    if version.is_none() {
+        return Err(format!("{} isn't herdr-core (it should answer `--version` with `hc …`)", bin.display()));
+    }
+    let warning = settings::remember_core(&bin.to_string_lossy()).err().map(|e| format!("Cannot save settings: {e}"));
+    Ok((bin, warning))
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div> {
@@ -229,48 +260,29 @@ impl Render for Setup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = matches!(self.state, State::Busy(_));
         let releases = crate::core_bin::releases_url();
-        let can_download_core_update = can_download_core_update();
-        let (title, body, foot) = self.words(releases.as_deref(), can_download_core_update);
+        let (title, body, foot) = self.words(releases.as_deref());
+        let row = div().flex().flex_wrap().gap(px(10.0));
         let actions = match &self.need {
-            Need::Install if releases.is_some() => div()
-                .flex()
-                .gap(px(10.0))
-                .child(button("install", "Install it for me", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.install(w, cx)))))
+            Need::Install => row
+                .when(releases.is_some(), |d| {
+                    d.child(button("install", "Install it for me", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.install(w, cx)))))
+                })
                 .child(button("choose", "I have it somewhere…", false).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.choose(w, cx))))),
-            // HERDR-FORK: no Install button without HERDR_RELEASES_URL; show manual steps and keep the file picker.
-            Need::Install => div()
-                .flex()
-                .flex_col()
-                .gap(px(18.0))
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .line_height(px(21.0))
-                        .text_color(c("foreground"))
-                        .child(format!("Build herdr-core from the source of this fork and install the built hc into {CORE_PLACE} (or on PATH).")),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(10.0))
-                        .child(button("choose", "I have it somewhere…", false).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.choose(w, cx))))),
-                ),
-            Need::Connect(_) => div().child(button("retry", "Retry", true).on_click(cx.listener(|this, _, w, cx| this.start(w, cx)))),
-            Need::Fix(Mismatch::Newer { .. }) => div()
-                .flex()
-                .gap(px(10.0))
+            Need::Connect(_) => row
+                .child(button("retry", "Retry", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.start(w, cx))))),
+            Need::Fix(Mismatch::Newer { .. }) => row
                 .child(button("quit", "Quit", false).on_click(cx.listener(|_, _, _, cx| cx.quit()))),
-            Need::Fix(_) if can_download_core_update => div()
-                .flex()
-                .gap(px(10.0))
+            Need::Fix(_) if releases.is_some() => row
                 .child(button("update", "Update herdr-core", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.update(w, cx))))),
-            // HERDR-FORK: no Update button without HERDR_RELEASES_URL; show manual steps in its place.
-            Need::Fix(_) => div()
+            Need::Fix(_) => row
                 .text_size(px(14.0))
                 .line_height(px(21.0))
                 .text_color(c("foreground"))
                 .child("Build herdr-core from the source of this fork, then run hc update --from FILE (or install the built hc)."),
-        };
+        }
+        .when(crate::wsl::active().is_some(), |d| {
+            d.child(button("use-windows", "Continue without WSL", false).when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.use_windows(cx)))))
+        });
         div()
             .size_full()
             .flex()
@@ -290,8 +302,10 @@ impl Render for Setup {
                             .flex()
                             .items_center()
                             .gap(px(14.0))
-                            .child(img(self.icon.clone()).w(px(48.0)).h(px(48.0)))
-                            .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(title)),
+                            .child(img(self.icon.clone()).w(px(48.0)).h(px(48.0)).flex_shrink_0())
+                            // Constrain the title to the space beside the icon so long
+                            // WSL distro names wrap instead of widening the whole row.
+                            .child(div().flex_1().min_w_0().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(title)),
                     )
                     .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(c("muted")).child(body))
                     .child(actions)

@@ -1,5 +1,5 @@
 //! Asynchronous text files for mods. Writes reject a stale editor snapshot.
-use gpui_shell::{HostError, HostValue};
+use herdr_shell::{HostError, HostValue};
 use std::collections::{HashMap, hash_map::Entry};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -11,7 +11,8 @@ type ReadResult = Result<Option<String>, String>;
 type PendingReads = HashMap<(Option<String>, String), Vec<async_channel::Sender<ReadResult>>>;
 static READS: LazyLock<Mutex<PendingReads>> = LazyLock::new(Mutex::default);
 
-pub fn read(path: &Path) -> ReadResult {
+// HERDR-FORK: shared.json needs the same protection against pipes without the text size limit.
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     let open = || {
         if !std::fs::metadata(path)?.is_file() {
             return Err(std::io::Error::other("Not a regular file"));
@@ -30,10 +31,16 @@ pub fn read(path: &Path) -> ReadResult {
         }
         Ok(file)
     };
-    let file = match open() {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
+    match open() {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn read(path: &Path) -> ReadResult {
+    let Some(file) = open_regular(path).map_err(|e| e.to_string())? else {
+        return Ok(None);
     };
     let mut text = String::new();
     file.take(LIMIT + 1)
@@ -45,7 +52,7 @@ pub fn read(path: &Path) -> ReadResult {
     Ok(Some(text))
 }
 
-fn write(path: &Path, text: &str, expected: Option<&str>) -> Result<(), String> {
+pub(crate) fn write(path: &Path, text: &str, expected: Option<&str>) -> Result<(), String> {
     let _guard = WRITES.lock().map_err(|e| e.to_string())?;
     if text.len() as u64 > LIMIT {
         return Err("Text file exceeds 1 MiB".into());
@@ -97,20 +104,20 @@ fn write(path: &Path, text: &str, expected: Option<&str>) -> Result<(), String> 
     result
 }
 
-// HERDR-FORK: mods import mods/_lib (gpui_shell::SHARED_MODULES); a mod must
+// HERDR-FORK: mods import mods/_lib (herdr_shell::SHARED_MODULES); a mod must
 // not change it. A guard against mistakes, not a sandbox: mods can run programs.
-fn write_checked(path: &Path, text: &str, expected: Option<&str>, mods: &Path) -> Result<(), String> {
+fn check_write_path(path: &Path, mods: &Path) -> Result<(), String> {
     // A `_lib` link with no target must not fail every write: take the name
     // as written. A write through that link fails in `landing` below.
-    let named = mods.join(gpui_shell::SHARED_MODULES);
+    let named = mods.join(herdr_shell::SHARED_MODULES);
     let shared = landing(&named).unwrap_or(named);
     if landing(path).map_err(|e| format!("{}: {e}", path.display()))?.starts_with(&shared) {
-        return Err(format!("{}: mods/{} is read-only to mods", path.display(), gpui_shell::SHARED_MODULES));
+        return Err(format!("{}: mods/{} is read-only to mods", path.display(), herdr_shell::SHARED_MODULES));
     }
-    write(path, text, expected)
+    Ok(())
 }
 
-// HERDR-FORK: see write_checked.
+// HERDR-FORK: see check_write_path.
 /// Where a write to `path` lands: links in the parts that exist resolved, the
 /// rest (folders the write creates) taken as written.
 fn landing(path: &Path) -> std::io::Result<std::path::PathBuf> {
@@ -158,6 +165,31 @@ pub fn read_with(
     rx
 }
 
+fn write_in_namespace(
+    path: &Path,
+    text: &str,
+    expected: Option<&str>,
+    distro: Option<&str>,
+    mods: &Path,
+) -> Result<(), String> {
+    if let Some(distro) = distro
+        && let Some(guest) = crate::wsl::guest_path(path, distro)
+    {
+        let _guard = WRITES.lock().map_err(|e| e.to_string())?;
+        if text.len() as u64 > LIMIT || expected.is_some_and(|s| s.len() as u64 > LIMIT) {
+            return Err("Text file exceeds 1 MiB".into());
+        }
+        // Check the actual host mount, including paths supplied as WSL UNC aliases.
+        // As for read_local, refuse names that Windows would silently change.
+        check_write_path(&crate::wsl::host_path(Path::new(&guest), distro)?, mods)?;
+        // Save in the guest, not through UNC, to retain POSIX permissions.
+        crate::wsl::write_text(&guest, text, expected)
+    } else {
+        check_write_path(path, mods)?;
+        write(path, text, expected)
+    }
+}
+
 pub fn write_text(
     path: String,
     text: String,
@@ -165,8 +197,13 @@ pub fn write_text(
 ) -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
     let (tx, rx) = async_channel::bounded(1);
     std::thread::spawn(move || {
-        // HERDR-FORK: never into mods/_lib.
-        let _ = tx.send_blocking(write_checked(Path::new(&path), &text, expected.as_deref(), &crate::mods::mods_dir()));
+        let _ = tx.send_blocking(write_in_namespace(
+            Path::new(&path),
+            &text,
+            expected.as_deref(),
+            crate::wsl::active(),
+            &crate::mods::mods_dir(),
+        ));
     });
     async move {
         rx.recv()
@@ -180,6 +217,19 @@ pub fn write_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn guest_write_paths_preserve_linux_names_and_leave_host_files_native() {
+        let host = Path::new(r"C:\Herdr\settings.json");
+        let literal = Path::new(r"/home/alice/back\slash.txt");
+        assert_eq!(crate::wsl::guest_path(host, "Ubuntu"), None);
+        assert_eq!(crate::wsl::guest_path(literal, "Ubuntu").as_deref(), literal.to_str());
+        // Both spellings route to the guest. Never save after a failed host path check.
+        for path in [r"/mnt/c/mods/probe/../_lib/look.js", r"\\wsl$\Ubuntu\mnt\c\mods\probe\..\_lib\look.js"] {
+            let error = write_in_namespace(Path::new(path), "new", None, Some("Ubuntu"), Path::new(r"C:\mods")).unwrap_err();
+            assert!(error.contains("Cannot access a WSL path"), "{error}");
+        }
+    }
+
     #[test]
     fn creates_updates_and_rejects_stale_text() {
         let root = crate::test_tmp().join(format!(
@@ -224,18 +274,22 @@ mod tests {
         }
         for path in &refused {
             for expected in [None, Some("old")] {
-                assert!(write_checked(path, "new", expected, &mods).is_err(), "{}", path.display());
+                let error = write_in_namespace(path, "new", expected, None, &mods).unwrap_err();
+                assert!(error.contains("mods/_lib is read-only"), "{}: {error}", path.display());
             }
         }
         assert_eq!(read(&mods.join("_lib/look.js")).unwrap().as_deref(), Some("old"));
         assert!(!mods.join("_lib/new.js").exists() && !mods.join("_lib/new").exists());
-        write_checked(&mods.join("probe/state.json"), "{}", None, &mods).unwrap();
+        let state = mods.join("probe/state.json");
+        write_in_namespace(&state, "{}", None, None, &mods).unwrap();
+        assert!(write_in_namespace(&state, "stale", Some("old"), None, &mods).is_err());
+        assert_eq!(read(&state).unwrap().as_deref(), Some("{}"));
         // A _lib link with no target: other writes work, a write through it fails.
         #[cfg(unix)]
         {
             std::fs::remove_dir_all(mods.join("_lib")).unwrap();
             std::os::unix::fs::symlink(root.join("gone"), mods.join("_lib")).unwrap();
-            let put = |path: &Path| write_checked(path, "{}", None, &mods);
+            let put = |path: &Path| write_in_namespace(path, "{}", None, None, &mods);
             assert!(put(&mods.join("probe/after.json")).is_ok() && put(&root.join("home.json")).is_ok() && put(&mods.join("_lib/new.js")).is_err());
         }
         std::fs::remove_dir_all(root).unwrap();

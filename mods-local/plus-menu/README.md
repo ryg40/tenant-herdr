@@ -2,6 +2,8 @@
 
 This local replacement for `new-menu` adds **Desktop Chat** below **Start an agent**. **Terminal** stays first. The normal agent rows and their `1`-`9` shortcuts still open terminal tabs. The chat rows use `knownAgents()` for the space's machine and the `chat-agent.js` support rule shared with `chat-pane`. If the machine changes, reopen the menu to check the new machine.
 
+Agent terminal tabs follow the running program name. Desktop Chat keeps the selected agent name on the draft tab.
+
 ## What opens
 
 Desktop Chat opens a draft chat: a tab whose only pane is `chat-pane`, with

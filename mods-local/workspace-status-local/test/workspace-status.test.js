@@ -2,12 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  monoFont,
   formatHint,
-  formatAgentsCount,
-  formatNeedsCount,
   statusMetrics,
 } from "../style.js";
+
+test("the palette hint uses the platform shortcut for the secondary modifier", () => {
+  const keys = [{ section: "global", action: "app.palette", keys: "secondary-shift-p" }];
+  assert.equal(formatHint(keys, "macos", true), "⇧⌘P commands");
+  assert.equal(formatHint(keys, "linux", true), "Ctrl ⇧ P commands");
+});
 
 test("non-hairline metrics preserve shipped workspace-status defaults", () => {
   const m = statusMetrics(false);

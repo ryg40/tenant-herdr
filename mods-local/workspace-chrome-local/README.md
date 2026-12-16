@@ -1,9 +1,10 @@
 # workspace-chrome-local
 
-Local clone of the shipped `workspace-chrome` mod (`cloned_from`: `workspace-chrome` `0.1.17`, recorded in `mod.json`).
+Local clone of the shipped `workspace-chrome` mod (`cloned_from`: `workspace-chrome` `0.1.21`, recorded in `mod.json`).
 
 ## What this clone adds
 
+- The Settings row never shows an update dot. This fork does not update itself.
 - Adds the **obsidian hairline** look alongside the shipped look, switched automatically by `look.js` whenever the active theme name ends in `-hairline` (for example `obsidian-hairline`).
 - With every non-`-hairline` theme (including `tokyo-pill` and shipped presets), the mod draws the same shapes and proportions as shipped `workspace-chrome`.
 - On `-hairline` themes:

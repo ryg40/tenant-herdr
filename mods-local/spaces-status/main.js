@@ -1,4 +1,4 @@
-// spaces-status: Herdr's shipped `spaces` mod (copied on app 0.1.17) plus a status mark on each
+// spaces-status: Herdr's shipped `spaces` mod (app 0.1.21) plus a status mark on each
 // space row: working, blocked (waits for the person) or done.
 // Workspace spaces: stable colored avatars, worktrees under their checkout,
 // grouped by machine when more than one is known. After a space's name, the repo
@@ -212,6 +212,12 @@ async function both(a, b) {
 // What a stored color name looks like on an avatar (the same in every mod
 // that draws space avatars): one strong color per hue, light and dark alike.
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
+
+// Match the shipped picker, including joined emoji, flags and skin tones.
+const EMOJI = /^(?:[#*0-9]\uFE0F?\u20E3|\p{Regional_Indicator}{2}|(?:\p{Emoji_Presentation}|(?=[\u{1F000}-\u{1FFFF}])\p{Extended_Pictographic}|\p{Extended_Pictographic}(?=\uFE0F)|\p{Emoji_Modifier_Base}(?=\p{Emoji_Modifier}))\uFE0F?[\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200D\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?)*)(?![\p{Grapheme_Extend}\p{Emoji_Modifier}\u200D])/u;
+function spaceAvatar(name) {
+  return EMOJI.exec(name)?.[0] ?? ([...name][0]?.toUpperCase() ?? "?");
+}
 
 // Dark letter on a light fill, light letter on a dark fill (>= 4.58:1 for every hex color).
 function avatarInk(hex) {
@@ -438,7 +444,7 @@ export default class Spaces extends View {
       if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
       this.ready[m.name] = ready;
     }
-    if (window().active) {
+    if (window()?.active) {
       for (const k of keys) {
         const asks = this.git[k] || this.unsure.has(k);
         if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
@@ -923,6 +929,10 @@ export default class Spaces extends View {
       this.listContentHeight = contentHeight + Math.max(0, items.length - 1) * rowGap;
       return items;
     }
+    const openSsh = (_e, cx) => {
+      cx.stop_propagation();
+      openOverlay({ mod: "machine-add", kind: "dialog", width: 620, modal: true, props: { tab: "ssh" } });
+    };
     const machineNames = [null, ...remote];
     const allItems = machineNames.flatMap((m, idx) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
@@ -948,7 +958,7 @@ export default class Spaces extends View {
           })
           .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
             .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
-            .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
+            .on_click(openSsh).child("⚠")))
           .when(collapsed, el => el.child(div().relative().flex_none().child(icon).when(Boolean(m), el => el.child(badge))))
           .when(!collapsed, el => el
             .child(icon.text_color(t.dim))
@@ -976,7 +986,7 @@ export default class Spaces extends View {
           })
           .when(machine?.keeps_running_after_logout === false, el => el.child(div().id(`machine-logout-${m}`)
             .flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.")
-            .on_click((_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "machine-add", kind: "dialog", width: 560 }); }).child("⚠")))
+            .on_click(openSsh).child("⚠")))
           .when(collapsed, el => el.child(div().relative().flex_none().child(icon).when(Boolean(m), el => el.child(badge))))
           .when(!collapsed, el => el
             .child(h_flex().min_w(0).px(9).py(2).gap(6).items_center().rounded_full().bg(t.surface)
@@ -1057,7 +1067,13 @@ export default class Spaces extends View {
   // and the name both start from their text's width and give way in proportion.
   gitTail(g, tree, name, t, compact = false, hairline = false) {
     const raw = g.branch ?? "detached";
-    const same = (a) => a.toLowerCase() === name.toLowerCase();
+    const fullName = name.toLowerCase();
+    const emoji = EMOJI.exec(name)?.[0];
+    const label = emoji ? name.slice(emoji.length).trim().toLowerCase() : fullName;
+    const same = (a) => {
+      const text = a.toLowerCase();
+      return text === fullName || text === label;
+    };
     const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
     const repo = tree || same(g.name) ? "" : g.name;
     const where = [repo, branch].filter(Boolean).join(" \u00b7 ");
@@ -1247,7 +1263,7 @@ export default class Spaces extends View {
               : svg("mods/workspace-chrome/branch.svg").size(12).flex_none().text_color(t.dim)))
             .when(!tree, el => el.child(coordinator
               ? coordinatorTile(`space-coordinator-${w.id}`, 16, fill, t, coordinator.tip)
-              : h_flex().size(16).flex_none().rounded(HAIRLINE_SHAPES.radius.chip).bg(fill).items_center().justify_center().text_size(10).font_bold().text_color(tokenInk(fill, t)).child([...w.name][0]?.toUpperCase() ?? "?")))
+              : h_flex().size(16).flex_none().rounded(HAIRLINE_SHAPES.radius.chip).bg(fill).items_center().justify_center().text_size(10).font_bold().text_color(tokenInk(fill, t)).child(spaceAvatar(w.name))))
             .child(
               div()
                 .flex_initial()
@@ -1412,7 +1428,7 @@ export default class Spaces extends View {
             : svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
           .when(!tree, el => el.child(coordinator
             ? coordinatorTile(`space-coordinator-${w.id}`, 20, fill, t, coordinator.tip, { round: true })
-            : h_flex().size(20).flex_none().rounded_full().bg(fill).items_center().justify_center().text_size(10).font_bold().text_color(avatarInk(fill)).child([...w.name][0]?.toUpperCase() ?? "?")))
+            : h_flex().size(20).flex_none().rounded_full().bg(fill).items_center().justify_center().text_size(10).font_bold().text_color(avatarInk(fill)).child(spaceAvatar(w.name))))
           .child(
             div()
               .flex_initial()

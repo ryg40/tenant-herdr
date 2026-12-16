@@ -35,7 +35,12 @@ pub fn parse(text: &str) -> Vec<Note> {
 fn parse_for_os(text: &str, os: &str) -> Vec<Note> {
     let mut notes: Vec<Note> = Vec::new();
     let mut fixed = false;
-    for line in text.lines().map(str::trim) {
+    let mut item_visible = true;
+    let applies = |platforms: &str| {
+        platforms.trim().is_empty() || platforms.split_whitespace().any(|platform| platform == os)
+    };
+    let mut lines = text.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
         if let Some(heading) = line.strip_prefix("## [") {
             if let Some((version, date)) = heading.split_once("] - ") {
                 notes.push(Note { version: version.into(), date: date.into(), ..Note::default() });
@@ -43,14 +48,19 @@ fn parse_for_os(text: &str, os: &str) -> Vec<Note> {
             }
         } else if let Some(note) = notes.last_mut() {
             if let Some(platforms) = line.strip_prefix("<!-- spotlight ").and_then(|s| s.strip_suffix("-->")) {
-                note.spotlight |= platforms.trim().is_empty() || platforms.split_whitespace().any(|platform| platform == os);
+                note.spotlight |= applies(platforms);
             } else if line.starts_with("### ") {
                 fixed = line == "### Fixed";
             } else if let Some(url) = line.strip_prefix("![").and_then(|s| s.split_once("](")).and_then(|(_, s)| s.strip_suffix(')')) {
-                if url.starts_with("https://") && let Some(item) = note.items.last_mut() {
+                if item_visible && url.starts_with("https://") && let Some(item) = note.items.last_mut() {
                     item.media.push(Media { path: url.into(), ..Media::default() });
                 }
             } else if let Some(text) = line.strip_prefix("- ") {
+                item_visible = lines.peek()
+                    .and_then(|line| line.strip_prefix("<!-- only "))
+                    .and_then(|line| line.strip_suffix("-->"))
+                    .is_none_or(applies);
+                if !item_visible { continue; }
                 let (headline, detail) = text.strip_prefix("**").and_then(|s| s.split_once("**"))
                     .map_or(("", text), |(headline, detail)| (headline, detail.trim()));
                 note.items.push(Item { headline: headline.into(), detail: detail.into(), fixed, ..Item::default() });
@@ -127,14 +137,20 @@ pub fn started(first_install: bool) {
     let state = Launch::new(record, env!("CARGO_PKG_VERSION"), first_install);
     save(&state.record);
     *launch = Some(state);
-    std::thread::spawn(|| fetch_media(&all()));
+    if FETCH_MEDIA && crate::update::background_updates_allowed() {
+        std::thread::spawn(|| fetch_media(&all(), false));
+    }
 }
 
-pub fn cache(text: &str) {
+pub fn cache(text: &str, manual: bool) {
     let notes = parse(text);
     if notes.is_empty() { return; }
-    *FETCHED.lock().unwrap() = Some(notes.clone());
-    std::thread::spawn(move || fetch_media(&notes));
+    // HERDR-FORK: a manual request must not start a media worker either.
+    if FETCH_MEDIA {
+        let media = notes.clone();
+        std::thread::spawn(move || fetch_media(&media, manual));
+    }
+    *FETCHED.lock().unwrap() = Some(notes);
     if let Err(e) = std::fs::write(path("update-notes-cache.md"), text) {
         tracing::warn!("update notes cache: {e}");
     }
@@ -186,7 +202,7 @@ fn preview_media(url: &str) -> bool {
     true
 }
 
-fn fetch_media(notes: &[Note]) {
+fn fetch_media(notes: &[Note], manual: bool) {
     // HERDR-FORK: see `FETCH_MEDIA`.
     if !FETCH_MEDIA {
         return;
@@ -198,6 +214,7 @@ fn fetch_media(notes: &[Note]) {
         if preview_media(url) { continue; }
         let file = media_path(url);
         if file.is_file() { continue; }
+        if !manual && !crate::update::background_updates_allowed() { return; }
         // The same URL may be in both the startup and newly fetched feed.
         let temp = file.with_extension(format!("{:?}.new", std::thread::current().id()));
         let result = crate::spawn::command(crate::update::system("curl"))
@@ -306,6 +323,28 @@ mod tests {
         }
     }
     #[test]
+    fn item_platform_filter_keeps_media_with_its_item() {
+        let text = "## [1.8.0] - 2026-10-23\n<!-- spotlight -->\n### New\n- Main layout\n- WSL support\n<!-- only windows -->\n![wsl](https://example.com/wsl.webp)\n### Fixed\n- Linux and macOS fix\n<!-- only linux macos -->\n- General fix\n## [1.7.0] - 2026-10-22\n- Previous release\n";
+        for (os, extra) in [("windows", "WSL support"), ("linux", "Linux and macOS fix"), ("macos", "Linux and macOS fix")] {
+            let notes = parse_for_os(text, os);
+            let items = &notes[0].items;
+            assert!(notes[0].spotlight);
+            assert_eq!(items.iter().map(|item| item.detail.as_str()).collect::<Vec<_>>(), ["Main layout", extra, "General fix"]);
+            assert!(items[0].media.is_empty());
+            assert_eq!(items[1].media.len(), usize::from(os == "windows"));
+            assert_eq!(items[1].fixed, os != "windows");
+            assert!(items[2].fixed);
+            assert_eq!(notes[1].items[0].detail, "Previous release");
+        }
+    }
+    #[test]
+    fn item_platform_filter_requires_its_own_comment_after_the_item() {
+        for marker in ["<!-- onlywindows -->", "<!-- only windows", "<!-- only windows --> extra", "\n<!-- only windows -->", "<!-- only -->"] {
+            let text = format!("## [1.8.0] - 2026-10-23\n- Still visible\n{marker}\n");
+            assert_eq!(parse_for_os(&text, "linux")[0].items[0].detail, "Still visible");
+        }
+    }
+    #[test]
     fn cached_notes_are_read_once_and_version_specific() {
         let previous = FETCHED.lock().unwrap().take();
         all();
@@ -362,6 +401,45 @@ mod tests {
         assert_eq!(local_media_path("https://media.herdr.dev/0.1.4/peek.webp", dir), Some(dir.join("0.1.4/peek.webp")));
         for url in ["https://example.com/0.1.4/peek.webp", "https://media.herdr.dev/../peek.webp", "https://media.herdr.dev/0.1.4/a/b.webp", "https://media.herdr.dev/0.1.4/%2e%2e", "https://media.herdr.dev/0.1.4/a.webp?query"] {
             assert!(local_media_path(url, dir).is_none());
+        }
+    }
+    // HERDR-FORK: isolate the launch, notes cache and app home from other tests.
+    #[test]
+    fn manual_and_background_notes_use_only_cached_media() {
+        const CHILD: &str = "HERDR_TEST_NO_NOTES_MEDIA";
+        if std::env::var_os(CHILD).is_none() {
+            let home = crate::test_tmp().join(format!("herdr-no-notes-media-{}", std::process::id()));
+            std::fs::create_dir(&home).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "update_notes::tests::manual_and_background_notes_use_only_cached_media", "--nocapture"])
+                .env(CHILD, &home)
+                .env("HERDR_APP_HOME", &home)
+                .env_remove("HERDR_NOTES_MEDIA_DIR")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            std::fs::remove_dir_all(home).unwrap();
+            return;
+        }
+        assert_eq!(crate::mods::app_dir(), PathBuf::from(std::env::var_os(CHILD).unwrap()));
+        let dir = path("update-notes-media");
+        // Even a manual fetch must return before creating its working directory.
+        for manual in [false, true] {
+            fetch_media(&[], manual);
+            assert!(!dir.exists());
+        }
+        std::fs::create_dir(&dir).unwrap();
+        let cached = media_path("https://example.invalid/cached.png");
+        image::RgbaImage::new(12, 7).save_with_format(&cached, image::ImageFormat::Png).unwrap();
+        *LAUNCH.lock().unwrap() = Some(from(None, "99.0.0", false));
+        let text = "## [99.0.0] - 2026-10-23\n- Test\n![one](https://example.invalid/cached.png)\n![two](https://example.invalid/missing.png)\n";
+        for manual in [false, true] {
+            cache(text, manual);
+            let notes = notes(None);
+            let media = &notes[0].items[0].media;
+            assert_eq!(media.len(), 1);
+            assert_eq!(path(&media[0].path), cached);
+            assert_eq!((media[0].width, media[0].height), (12, 7));
         }
     }
     #[test]

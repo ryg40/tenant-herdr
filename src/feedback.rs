@@ -1,10 +1,10 @@
-//! Explicit, person-reviewed beta feedback. No usage-data consent or install id.
-//! Screenshots are what the person pastes or picks, each shown before sending.
+//! HERDR-FORK: local issue drafts only. Never send drafts or manage screenshots.
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub const MAX_IMAGES: usize = 3;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const NO_SCREENSHOTS: &str = "This fork does not attach screenshots.";
 
 // HERDR-FORK: no address in any build, also with HERDR_FEEDBACK_URL or HERDR_APP_RELEASE.
 pub const ISSUES: &str = "https://github.com/ryg40/tenant-herdr/issues";
@@ -43,6 +43,7 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// Keeps a pasted or picked image for the form: PNG or JPEG as is, any other
 /// image as PNG. Returns its path from the app home.
 pub fn attach(bytes: &[u8]) -> Result<String, String> {
+    if !available() { return Err(NO_SCREENSHOTS.into()); }
     let (bytes, ext) = match sniff(bytes) {
         Some(ext) => (bytes.to_vec(), ext),
         None => {
@@ -64,6 +65,7 @@ pub fn attach(bytes: &[u8]) -> Result<String, String> {
 /// Picker and external drops share the same conversion and size limits.
 pub fn attach_files(paths: &[PathBuf]) -> Vec<Value> {
     paths.iter().take(MAX_IMAGES).map(|p| {
+        if !available() { return json!({ "error": NO_SCREENSHOTS }); }
         match std::fs::read(p) {
             Ok(bytes) => match attach(&bytes) {
                 Ok(path) => json!({ "path": path }),
@@ -76,6 +78,8 @@ pub fn attach_files(paths: &[PathBuf]) -> Vec<Value> {
 
 /// Drops the form's screenshots (a new form starts empty; a sent one is done with them).
 pub fn clear_shots() {
+    // The issue window calls this on open. Leave old screenshots alone.
+    if !available() { return; }
     let Ok(entries) = std::fs::read_dir(shots_dir()) else { return };
     for e in entries.flatten() {
         if e.file_name().to_string_lossy().starts_with("shot-") { let _ = std::fs::remove_file(e.path()); }
@@ -115,9 +119,9 @@ pub async fn send(body: Value, shots: Vec<String>) -> Result<(), String> {
     if shots.len() > MAX_IMAGES || body["images"].as_u64() != Some(shots.len() as u64) {
         return Err("Up to 3 screenshots.".into());
     }
-    let files = shots.iter().map(|s| shot_file(s)).collect::<Result<Vec<_>, _>>()?;
-    // HERDR-FORK: the reason names the fork's issues, not a release build.
+    // HERDR-FORK: refuse before opening any screenshots.
     let url = endpoint().ok_or_else(|| format!("This fork of Herdr never sends feedback. Open an issue at {ISSUES}."))?;
+    let files = shots.iter().map(|s| shot_file(s)).collect::<Result<Vec<_>, _>>()?;
     let (tx, rx) = async_channel::bounded(1);
     std::thread::spawn(move || {
         let result = post(&url, &body.to_string(), &files);
@@ -174,18 +178,31 @@ mod tests {
     fn no_build_has_a_feedback_address() {
         const CHILD: &str = "HERDR_TEST_NO_FEEDBACK_ADDRESS";
         if std::env::var_os(CHILD).is_none() {
+            let home = crate::test_tmp().join(format!("herdr-no-feedback-{}", std::process::id()));
+            std::fs::create_dir(&home).unwrap();
+            let shots = home.join("data/frame-feedback");
+            std::fs::create_dir_all(&shots).unwrap();
+            std::fs::write(shots.join("shot-old.png"), "old").unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "feedback::tests::no_build_has_a_feedback_address", "--nocapture"])
+                .env("HERDR_APP_HOME", &home)
                 .env(CHILD, "1")
                 .env("HERDR_FEEDBACK_URL", "http://127.0.0.1:9/v1/feedback")
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(std::fs::read_to_string(shots.join("shot-old.png")).unwrap(), "old");
+            assert_eq!(std::fs::read_dir(shots).unwrap().count(), 1);
+            std::fs::remove_dir_all(home).unwrap();
             return;
         }
         assert!(std::env::var_os("HERDR_FEEDBACK_URL").is_some());
         assert_eq!(endpoint(), None);
+        assert!(!available());
+        clear_shots();
+        assert_eq!(attach(b"\x89PNG\r\n\x1a\n").unwrap_err(), NO_SCREENSHOTS);
+        assert_eq!(attach_files(&[shots_dir().join("shot-old.png")])[0]["error"], NO_SCREENSHOTS);
         // A valid draft is refused at once: the first poll is done, no request is waited for.
         let body = draft("ok", "", 0, "person", "main");
         assert!(validate(&body).is_ok());

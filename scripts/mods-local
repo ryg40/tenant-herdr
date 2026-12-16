@@ -35,7 +35,7 @@ is written at most one time: the record marks it, so a default that a person rem
 not come back.
   settings.json, shared.json  each key of the file of defaults-local/ that the file of the home
                       does not have (shared.json: layout and editor.features). Written only while no app
-                      runs on the home: the app keeps these files in memory and writes them whole.
+                      runs on the home: the app and the tool can still overwrite each other's changes.
                       The tool never makes settings.json: in a home without one, the settings
                       defaults come with the next install after the first start of the app.
   keys.json           Install uses defaults-local/keys.macos.json on macOS and defaults-local/keys.json
@@ -1838,8 +1838,8 @@ def plan_fork_keys(home, want, manifest, defaults):
 
 def plan_fork_json(home, manifest, defaults):
     """For settings.json and shared.json: the keys of defaults-local/ that the file of the home does
-    not have, each one time. The app keeps these files in memory and writes them whole, so nothing
-    is added while an app runs on the home. The tool never makes settings.json: the app picks its
+    not have, each one time. Add nothing while an app runs on the home: concurrent saves can
+    overwrite each other. The tool never makes settings.json: the app picks its
     first-start zoom only while the home has none."""
     plans, runs = [], None
     for name in FORK_JSON:

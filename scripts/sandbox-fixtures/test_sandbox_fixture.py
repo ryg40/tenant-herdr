@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Smoke probe of the sandbox fixture, with no display: a fake weston, a fake herdr-core, and
-HERDR_APP_BIN=/bin/true as the window.
+a shell script as the window.
 
     python3 -I scripts/sandbox-fixtures/test_sandbox_fixture.py
 
@@ -63,6 +63,8 @@ class SandboxFixture(unittest.TestCase):
         self.root = Path(f"/var/tmp/herdr-app-{self.name}")
         # Each `down` of the probe runs only on a root that the probe made itself.
         self.assertFalse(os.path.lexists(self.root), f"{self.root} exists before the probe")
+        self.fallback = self.root.with_name(self.root.name + "-sandbox")
+        self.assertFalse(os.path.lexists(self.fallback), f"{self.fallback} exists before the probe")
         self.tmp = Path(tempfile.mkdtemp(prefix="sandbox-probe-"))
         fake = self.tmp / "fake"
         fake.mkdir()
@@ -150,6 +152,90 @@ class SandboxFixture(unittest.TestCase):
         self.assertEqual((self.tmp / "hc.calls").read_text(), calls)
         self.assertFalse((self.tmp / "fallback-hc.calls").exists(), "a plain hc ran")
 
+    def test_checkout_and_linked_roots_are_never_disposable(self):
+        # A link to a checkout must not redirect the command to the fallback.
+        (self.tmp / ".git").mkdir()
+        self.root.symlink_to(self.tmp)
+        try:
+            self.assertEqual(self.sandbox("log").returncode, 2)
+        finally:
+            self.root.unlink()
+        self.root.mkdir(mode=0o700)
+        try:
+            self.assertEqual(self.sandbox("down").returncode, 2, "unmarked root")
+            # Even a matching old marker does not make a checkout disposable.
+            (self.root / "herdr-app-sandbox").write_text(f"herdr-app sandbox {self.name}\n")
+            (self.root / ".git").write_text("gitdir: placeholder\n")
+            self.fallback.symlink_to(self.tmp)
+            try:
+                self.assertEqual(self.sandbox("log").returncode, 2)
+            finally:
+                self.fallback.unlink()
+            self.fallback.mkdir(mode=0o700)
+            try:
+                (self.fallback / ".git").mkdir()
+                refused = self.sandbox("down")
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn("checkout", refused.stderr)
+                (self.fallback / ".git").rmdir()
+                (self.fallback / "herdr-app-sandbox").write_text(f"herdr-app sandbox {self.name}-sandbox\n")
+                self.assertEqual(self.sandbox("down").returncode, 2, "another sandbox's marker")
+                (self.fallback / "herdr-app-sandbox").unlink()
+            finally:
+                self.fallback.rmdir()
+            del self.env["HERDR_APP_SANDBOX_FIXTURE"]
+            try:
+                up = self.sandbox("up")
+                self.assertEqual(up.returncode, 0, up.stderr)
+                self.assertTrue((self.fallback / "ready").exists())
+            finally:
+                down = self.sandbox("down")
+                self.assertEqual(down.returncode, 0, down.stderr)
+            self.assertFalse(self.fallback.exists())
+            self.assertTrue((self.root / ".git").is_file())
+        finally:
+            shutil.rmtree(self.root)
+
+    def test_private_home_is_fixed_and_survives_restart(self):
+        home = self.root / "user"
+        self.env["HERDR_APP_SANDBOX_USER_HOME"] = str(home)
+        self.assertEqual(self.sandbox("up").returncode, 2, "cannot override a fixture's HOME")
+        del self.env["HERDR_APP_SANDBOX_FIXTURE"]
+        self.env["HERDR_APP_SANDBOX_USER_HOME"] = str(home / ".." / "outside")
+        self.assertEqual(self.sandbox("up").returncode, 2)
+        self.assertFalse(self.root.exists())
+        self.env["HERDR_APP_SANDBOX_USER_HOME"] = str(home)
+        program(self.tmp / "fake" / "app", f'if [ $# -eq 0 ]; then echo "$HOME" >{self.tmp}/app.home; exec sleep 60; '
+                f'else test -s {self.tmp}/app.home; fi\n')
+        for action in ("up", "restart"):
+            result = self.sandbox(action)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(home.is_dir())
+            self.assertEqual((self.tmp / "app.home").read_text().strip(), str(home))
+            (self.tmp / "app.home").unlink()
+            self.env.pop("HERDR_APP_SANDBOX_USER_HOME", None)
+        home.rmdir()
+        home.symlink_to(self.tmp / "home")
+        try:
+            self.assertEqual(self.sandbox("restart").returncode, 2)
+        finally:
+            home.unlink()
+
+    def test_foreign_process_is_not_a_window_or_display(self):
+        # A newline inside another variable must not pass as the sandbox's app home.
+        with subprocess.Popen(["sleep", "60"], env={"PROBE": f"x\nHERDR_APP_HOME={self.root}/home"}) as child:
+            try:
+                self.root.mkdir(mode=0o700)
+                (self.root / "herdr-app-sandbox").write_text(f"herdr-app sandbox {self.name}\n")
+                for name in ("pid", "xpid"):
+                    (self.root / name).write_text(str(child.pid))
+                down = self.sandbox("down")
+                self.assertEqual(down.returncode, 0, down.stderr)
+                self.assertIsNone(child.poll())
+                self.assertFalse(self.root.exists())
+            finally:
+                child.terminate()
+
     def test_private_network_fails_closed_before_the_app(self):
         # The default network of a fixture, where no namespace can be made: `up` fails, no app runs.
         program(self.tmp / "fake" / "unshare", f'echo "$*" >>{self.tmp}/unshare.calls\n'
@@ -199,6 +285,7 @@ class SandboxFixture(unittest.TestCase):
                 break
             time.sleep(0.1)
         lines = (self.tmp / "app.env").read_text().splitlines()
+        self.assertIn(f"HOME={self.root}/user-home", lines)
         self.assertIn(f"PROBE_KEY=pass-{marker}", lines)
         self.assertEqual([line for line in lines if marker in line], [f"PROBE_KEY=pass-{marker}"])
         self.assertFalse([line for line in lines if line.startswith("BASH_FUNC_")])

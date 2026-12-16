@@ -1,5 +1,72 @@
 # Herdr changelog
 
+## [0.1.21] - 2026-12-08
+
+### New
+- **Overflowing tabs show hidden-tab counts instead of a scrollbar.** Click the count on either side to jump straight to hidden tabs.
+
+### Fixed
+- **Scrolling and typing no longer freeze on macOS** when terminals or mods draw rapidly. (#1755, thanks @hugompham)
+<!-- only macos -->
+- **Mouse wheel and trackpad scrolling stay smooth** in busy full-screen programs.
+
+## [0.1.20] - 2026-12-03
+
+### Fixed
+- **Tab bars and key bars at the edge of full-screen programs no longer look twice as tall.** OpenCode, htop, Vim and man showed their colors stretched into the space around the terminal.
+- On Windows with WSL, opening a worktree is faster, shows the real error when something goes wrong, and no longer runs commands in the wrong folder when a space's folder is gone.
+
+## [0.1.19] - 2026-12-03
+<!-- spotlight -->
+
+### New
+- **A new look for the Herdr layout.** Tab, header and program are one surface, and its color follows the program you run. Pane headers show the folder and branch, and full-screen apps go edge to edge. The status row is gone; agent counts sit in the Agents heading.
+![Switching from btop to Vim in the new layout](https://media.herdr.dev/0.1.19/layout.webp)
+- **Spaces keep their color dots, or show letters.** Switch in Settings › Look › Space marks.
+![Spaces with color dots, and the same spaces with letters](https://media.herdr.dev/0.1.19/space-marks.webp)
+- **Run your terminals in WSL.** Pick a distro under Settings › Machines and restart. Your terminals, agents and files live on Linux, and Herdr stays a Windows app. (#872, thanks @hayatosc)
+<!-- only windows -->
+![Picking Ubuntu under Settings, then a shell running in WSL](https://media.herdr.dev/0.1.19/wsl.webp)
+- Hebrew and Arabic read in the right order in terminals when you set terminal_rtl to true in settings.json. (#1199, thanks @barnuri)
+- Settings › Look also sets pane gaps, what the sidebar button does (fold to a rail or hide), and whether an agent's helpers start folded.
+- **For layout and mod authors.** Layouts can declare their own options in Settings › Look, round corners and pane frames, and embed a bare Files or Changes. Mods can read terminal rows, select exact ranges, send keys and see when an agent's state changed.
+
+### Fixed
+- **Agent tabs follow the program that's running,** and go back to the shell's name when it exits. (#1447, thanks @yurii-merker)
+- Two Herdr windows on the same machine arrange new terminals the same way.
+- If your settings file can't be saved, Setup still uses the herdr-core you picked and leaves the file as it was.
+- Full-screen programs fill the pane's edges, and short highlights stay out of the padding.
+- Kitty images honor their placement offsets and stacking.
+- Terminal search results stay on one line, narrow windows keep the tab and window controls visible, and clicking a button dismisses its tooltip.
+- Dim text is easier to read in light themes, and shortcut labels look the same everywhere.
+
+## [0.1.18] - 2026-11-24
+
+### New
+- **Shift+click extends a terminal selection,** like in other terminals. (#1409, thanks @nathankim0)
+- **Fade the panes you're not in.** A layout sets how much with veil on its pane frame. (#701, thanks @jaklimoff)
+- **Bold text can have its own weight:** font_weight_bold in settings.json or a layout. (#1186, thanks @Rinai-R)
+- **Jump to an agent by its place in the list** with agent.select. (#1176, thanks @martintrifunov)
+- Agents read your own notes in AGENTS.local.md in your Herdr folder, and Herdr never overwrites that file. (#1090, thanks @darkwebber)
+- For mod authors, a lot more to build with:
+  - Add entries to the command palette. (#1354, thanks @Mharlin)
+  - Open the system file picker with pickFiles. (#1385, thanks @Srv-02)
+  - Read and highlight what someone selects in a text view, and pause work while the window is hidden. (#1265, #1320, thanks @bkegley and @melnychuk)
+  - Read where a list is scrolled, follow a drag outside its element, and handle the mouse's back and forward buttons. (#971, #523, #1142, thanks @jaklimoff, @bborn and @davonium)
+  - Editors: switch soft wrap, set the tab width, color Markdown, and give back focus with blur(). (#1077, #1256, #1316, #1257, thanks @JinJieBeWater, @chasereyn and @Ituking)
+  - Show HTML inside Markdown as plain text, get line and column for clicked file links, and color dividers on hover. (#1073, #1237, #1041, thanks @aetoskevin, @barnuri and @jlopezlira)
+
+### Fixed
+- **Closing a tab no longer ends agents started with --outlive-parent,** or the spaces showing them.
+- **Files and Changes use far less CPU on big repositories.** They share one git scan, slow down when scans are expensive, and stop while the window isn't focused.
+- **Remove worktree stops the space's programs before it deletes the folder,** so running dev servers can't leave a half-deleted checkout behind. (#1430)
+- **The Files panel opens files on remote Windows machines again.** 0.1.17 showed every file as unavailable when Git was installed there.
+- **Starting Herdr from a terminal with herdr-app & no longer freezes it.** (#1291, #1295, thanks @archit15singh)
+- On WSL and other desktops without a primary selection, middle-click pastes the clipboard again.
+- A zoomed tab unzooms when it's back to one pane. (#1424, thanks @jaklimoff)
+- Ctrl/Cmd-clicking a file link with a line range or a #L anchor opens the file. (#1422, thanks @Ituking)
+- A space name that starts with an emoji shows the whole emoji as its avatar, skin tones and flags included. (#1394, thanks @Srv-02)
+
 ## [0.1.17] - 2026-11-22
 <!-- spotlight -->
 
@@ -13,7 +80,7 @@
 
 ### Fixed
 - **A mod or layout with a dot, colon or emoji in its name no longer crashes Herdr.** Before, it crashed every time that mod or layout opened, startup included.
-- **Remove worktree checks before it closes anything.** It refuses a main checkout and tells you when a worktree is locked. On macOS and Linux it also waits until git has removed the folder, so your terminals stay if git says no.
+- **Remove worktree checks before it closes anything.** It refuses a main checkout and tells you when a worktree is locked.
 - **The Changes panel keeps up when you switch spaces,** even if the last repository was slow or a file preview got stuck. (#1253)
 - **A mod waiting on a TCP connection no longer freezes the whole window.** Saving it reloads in a moment instead of several seconds. (#1234)
 - **Toasts show the whole message,** long errors included, and scroll if it doesn't fit. (#782, thanks @Danipulok)
@@ -56,7 +123,7 @@
 - **A tab Herdr named itself follows its agent's session title,** like the agents list, so a renamed Claude Code or omp session shows in the tab bar. A name you gave the tab stays. (#737, #618, #1031, thanks @chasereyn)
 - **Pane navigation keys work while a pane is zoomed;** the zoom follows you to the next pane. (#968)
 - **Zooming a pane gives it the keyboard.** Zooming a pane from its header or `pane.zoom` used to leave the keyboard on the pane it hid, so closing a pane could close the hidden one. (#1058, #1057, thanks @jaklimoff)
-- **On Windows, agents and terminals start when PowerShell 7 isn't on PATH,** together with herdr-core 0.1.21 or newer (Herdr updates the core for you). (#967)
+- **On Windows, agents and terminals start when PowerShell 7 isn't on PATH,** together with herdr-core 0.1.21 or newer. (#967)
 - **Middle-click no longer pastes the clipboard by accident on macOS:** it does nothing there, like Ghostty. On Linux it pastes your last selection, as other Linux terminals do, even with copy on select off. (#1025)
 - **Scrolling over the tab bar moves one tab at a time.** A trackpad flick used to jump several tabs, so you could end up typing to the wrong agent. (#812, thanks @iyansr)
 - Letters sit centered in their cells as in Ghostty. (#881, thanks @abhijit-s)
@@ -67,8 +134,6 @@
 - A damaged saved value no longer makes the sidebar, tab bar or agents list disappear. (#1028)
 - Agents started from + work when your shell is one Herdr doesn't know, like nushell.
 - On macOS, agents started from + in fish show their name and icon. (#786, thanks @zztalker)
-- When an update can't be put in place, Herdr says why (on Windows: close Herdr's terminals or restart) instead of "no update is ready yet".
-- A core installed by a package manager is no longer updated by Herdr; Settings says a newer version is available so you can update it there. A core update error can be dismissed.
 - Zooming no longer drops settings Herdr doesn't know (like mods' own keys) from settings.json.
 - Add machine lists the machines you already added in their own section.
 - The Settings window never overwrites a settings.json it can't read. (#411, thanks @abhijit-s)
@@ -92,7 +157,7 @@
 ### Fixed
 - **On macOS, files and screenshots can be dragged into a terminal.** Dropping a file from Finder works right after typing, and the floating screenshot thumbnail (Cmd+Shift+4) attaches to Claude Code and other programs. (#654, #709, thanks @EliaTogni and @rqres)
 - **On macOS, the + menu no longer shows every agent as "not installed" right after login or a restart,** and `herdr-app check` works then too. When Herdr can't check, it says so instead of calling agents missing.
-- **On macOS, reopen older terminals once.** Terminals opened before herdr-core 0.1.20 can still end when Herdr quits, and this update quits Herdr once. Once herdr-core is 0.1.20 or newer (Settings > Updates shows it), close and reopen those terminals, or restart your Mac, and they are safe from then on.
+- **On macOS, reopen older terminals once.** Terminals opened before herdr-core 0.1.20 can still end when Herdr quits. Once herdr-core is 0.1.20 or newer (Settings > Updates shows it), close and reopen those terminals, or restart your Mac, and they are safe from then on.
 - **On Linux, Herdr opens on a fresh Ubuntu 26.04 or Fedora 45.** It no longer needs the X11 keyboard library on Wayland. (#839)
 - **A terminal printing a lot of output no longer freezes the whole window.** (#748)
 - **An agent you come back to leaves "done"** in the agents list.
@@ -117,7 +182,7 @@
 - Mod icons load when the mod folder is a link. (#427, thanks @ngotchac)
 - The Changes diff keeps tab indentation. (#366, thanks @sundarshahi)
 - From this version on, Herdr keeps space and tab details that a newer Herdr saved on the same machine, and saved files keep their permissions. (#729, #722, thanks @abhijit-s)
-- On Windows, updates apply when Herdr was started from its install folder, file links with encoded characters open, and Add machine lists every host from a wildcard `Include`. (#673, #663, #672, thanks @sundarshahi)
+- On Windows, file links with encoded characters open, and Add machine lists every host from a wildcard `Include`. (#663, #672, thanks @sundarshahi)
 - On KDE Plasma, the Herdr icon shows right after install. (#703, thanks @okurmustafa)
 
 
@@ -249,7 +314,6 @@
 - The status bar shows your real palette key. (#150, thanks @ruttybob)
 - The Go-to popup keeps the selected row in view. (#152, thanks @ruttybob)
 - No empty strip under the agents list in a wide sidebar. (thanks @kaofelix)
-- A failed update check no longer says "Up to date". (#186, thanks @weichieh0204)
 
 ## [0.1.10] - 2026-10-30
 
@@ -287,7 +351,6 @@
 ## [0.1.9] - 2026-10-30
 
 ### Fixed
-- On macOS, updates keep Herdr's Apple signature again, so macOS stops forgetting the permissions you gave Herdr.
 - Herdr no longer uses CPU in the background when the Changes or Files panel is open in a git repo.
 - Mods use less CPU while they wait for work.
 
@@ -308,7 +371,6 @@
 - You can type a commit message in the Changes panel.
 - Spaces named with emoji or accents work everywhere.
 - The font list in Settings scrolls on its own.
-- A downloaded update installs at the next start, even after a crash.
 
 ## [0.1.7] - 2026-10-29
 
@@ -320,8 +382,6 @@
 ### New
 - **Coming from herdr?** The welcome says what carries over and gives you one line for your agent to bring your keybinds and settings across. Open it again with Show the welcome again in the command palette.
 - **Updates at a glance.** Settings → Updates shows the app and the core on one row each, with What's new a click away.
-- **herdr-core updates with Herdr.** After Herdr updates, its core moves to the latest version too. Your terminals keep running.
-- **Screenshots in feedback.** Drop images straight onto the feedback form.
 
 ### Fixed
 - Paste and copy in a peek go to the terminal you're peeking at, not the agent behind it.

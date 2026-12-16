@@ -6,6 +6,11 @@
 /** The shared value that keeps the size of each folded block: `{ <block id>: { px } | { weight } }`. */
 export const FOLD_KEY = "rail.folded";
 
+/** Files can use a short bare header unless a saved layout requires the taller one. */
+export function railFilesHead(bare, min) {
+  return bare === true && (min ?? 0) <= 32 ? 32 : 42;
+}
+
 function find(node, test) {
   if (!node || typeof node !== "object") return null;
   if (test(node)) return node;

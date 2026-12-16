@@ -2,6 +2,7 @@
 /dist
 /.brain
 /AGENTS.local.md
+/node_modules
 
 # Local fork layout: host values stay out of git.
 /.local/

@@ -1,17 +1,14 @@
-//! The style option of `TextView.markdown` and `TextView.html`
-//! (`vendor/gpui-kit/crates/shell/src/text_view_style.rs`). The vendored
-//! crate's own tests do not run under `cargo test --locked`, so these drive
-//! it through its public API.
+//! Exercise the style option of `TextView.markdown` and `TextView.html`
+//! through the public API of `herdr_shell`.
 
 use gpui::{
     Bounds, IntoElement, Modifiers, MouseButton, Pixels, Point, Render, TestAppContext,
     VisualTestContext, point, px, size,
 };
-use gpui_shell::{HostModule, HostValue, ShellRoot, ShellRuntime, policy::Policy};
+use herdr_shell::{HostModule, HostValue, ShellRoot, ShellRuntime, policy::Policy};
 use std::{
     cell::{Cell, RefCell},
     io::ErrorKind,
-    ops::Deref,
     path::PathBuf,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -70,7 +67,7 @@ impl Render for Mounted {
 fn fixture_module(gap: Rc<Cell<f64>>) -> Rc<RefCell<Vec<String>>> {
     let notes = Rc::new(RefCell::new(Vec::new()));
     let sink = notes.clone();
-    gpui_shell::policy::set_default(
+    herdr_shell::policy::set_default(
         Policy::new()
             .with_host_module(
                 HostModule::new("fixture")
@@ -120,7 +117,7 @@ fn measure(visual: &mut VisualTestContext, notes: &RefCell<Vec<String>>, at: Poi
 
 #[gpui::test]
 fn a_style_change_lays_out_the_same_selectable_view_with_its_link_callback(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
+    cx.update(herdr_shell::init);
     let gap = Rc::new(Cell::new(8.));
     let notes = fixture_module(gap.clone());
     let fixture = Fixture::new(
@@ -163,7 +160,7 @@ export default class extends View {
     check(cx, &runtime, &fixture);
 
     let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
-    let mut visual = VisualTestContext::from_window(*window.deref(), cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
     draw(&mut visual);
 
     // The view is the first child of the window's column: its top left corner
@@ -209,12 +206,12 @@ export default class extends View {
     assert!(selected.contains("A third paragraph."), "{selected:?}");
     assert!(selected.contains("let x = 1;"), "{selected:?}");
     assert_eq!(links(&notes), Vec::<String>::new());
-    gpui_shell::policy::set_default(Policy::new());
+    herdr_shell::policy::set_default(Policy::new());
 }
 
 #[gpui::test]
 fn a_bad_style_value_throws_a_type_error(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
+    cx.update(herdr_shell::init);
     let notes = fixture_module(Rc::new(Cell::new(0.)));
     let fixture = Fixture::new(
         r##"
@@ -269,5 +266,5 @@ export default class extends View {
     assert_eq!(results.len(), 23);
     assert!(results.iter().all(|result| *result == "TypeError"), "{results:#?}");
     assert!(description.contains("TextView markdown \"good\" \"text\" style(paragraph_gap)"), "{description}");
-    gpui_shell::policy::set_default(Policy::new());
+    herdr_shell::policy::set_default(Policy::new());
 }

@@ -5,6 +5,9 @@
 A mod is trusted JavaScript running inside Herdr. It can run programs with your environment, fetch URLs and read files.
 The built-in file API limits writes to the app home, but a mod can run a program to write elsewhere. That is not a security boundary.
 Mods can also run programs on connected machines.
+The host denies direct network access to `nvim-editor`. This does not restrict programs it starts.
+The editor preview uses no browser engine. Local Markdown images stay links on macOS.
+On Linux, the preview checks image paths and sizes before loading local images.
 
 There is no permission prompt for each program or network request. Read a mod before installing it, and treat it like a shell script you would run yourself.
 Layouts can load mods. Check those references too.
@@ -21,7 +24,7 @@ The default app home is `~/.config/herdr-app`, including on macOS and Windows (u
 `XDG_CONFIG_HOME` changes the config root. `HERDR_APP_HOME` selects an app home directly and takes precedence.
 
 This folder holds your settings, keys, layouts, mods, generated agent guide and API types.
-It also holds mod data, shared state, window positions, this screen's focus and zoom, update notes and cached media, and telemetry while enabled.
+It also holds mod data, shared state, window positions, this screen's focus and zoom, release notes and cached media.
 Mods may store sensitive data here. Herdr does not encrypt this folder.
 The [installed guide's file map](../defaults/AGENTS.md#the-files) explains the files.
 
@@ -31,49 +34,31 @@ Removing the app home does not stop the core or erase its data.
 
 The app exposes a local control socket in its home so agents can inspect and drive the window.
 Treat access to that home as access to the window and its commands.
-Remote connections use SSH through the core.
+Remote connections use SSH through the core by default. Herd is optional and off by default.
+
+Herdr shows app and agent alerts in the app by default. Settings → Alerts can send them to the operating system instead.
+Mods can also post system notifications directly. The operating system may display their contents outside the app.
 
 ## Updates and signing
 
-> **Fork notice.** This part and [Telemetry](#telemetry) describe upstream's release; this fork sends no telemetry and no feedback, the app does not update itself, and it has no default release address.
+> **Fork notice.** This fork sends no telemetry or feedback. It has no default release address.
 > By default, the setup screen hides both "Install it for me" and "Update herdr-core" and downloads nothing; instead it shows manual build-from-source steps.
 > Only when a person sets `HERDR_RELEASES_URL` to a non-empty value do those buttons appear and use that address when clicked (including the macOS bundle completion after `hc update`).
 > A value that is empty after trimming spaces and trailing slashes counts as not set.
 
-Installed releases check the Herdr release service, download an update, and check its SHA-256 checksum against the release manifest before unpacking it.
-The app switches to the downloaded version on quit. Source builds do not update themselves.
-Core updates are handled separately by the core's updater.
+No build checks for updates, downloads release notes or media, or applies a staged update.
+The app reads bundled notes and can use existing local caches. Restarting only relaunches the app.
+The `updates` setting remains valid for compatibility. It cannot enable self-update.
 
-A checksum from the same service detects a damaged download; it is not an independent signature on the manifest.
-The app does not verify a separate cryptographic signature on update manifests.
-
-The release pipeline supports Apple Developer ID signing on macOS and Azure artifact signing on Windows when their credentials are configured.
-Without them, packages can be unsigned or ad hoc signed.
-On macOS the installer and updater verify certificate-signed bundles and preserve their signatures.
-Apple notarization is tested separately; it is not required for publishing a release.
-Do not assume every download is notarized or signed.
+Build newer versions from source. Keep package-managed cores under their package manager.
+Do not assume a build has a signature or Apple notarization.
 
 ## Telemetry
 
-Usage telemetry is **on by default**. Release builds send a small daily report to `https://telemetry.herdr.dev/v1/report` with a random install ID.
-Reports include app and core versions, OS and architecture, bucketed usage time and counts, known agent names, built-in layout names, mod counts, app command names, and fixed event counters.
-Custom layout names become `custom`; custom mod names are not sent.
-Terminal text, prompts, file contents, folder paths and free-text names are not included.
+This fork neither collects nor sends usage data. The `telemetry` setting and endpoint overrides cannot enable collection.
+The app leaves existing telemetry files alone.
 
-Turn it off in **Settings → Privacy**. That page also lets you inspect the report.
-Or set this field in your existing `settings.json`:
-
-```json
-{
-  "telemetry": false
-}
-```
-
-Turning it off deletes the local install ID and unsent reports. It cannot recall reports already sent.
-For one run, set `DO_NOT_TRACK=1` or `HERDR_TELEMETRY=0`. CI environments disable collection too.
-Ordinary source builds collect locally while enabled but do not send, unless pointed at a test endpoint with `HERDR_TELEMETRY_URL`.
-
-Telemetry being off does not stop update checks, mod network requests or feedback you choose to send.
-Feedback is drafted for you to review and send, not sent silently.
+Feedback opens a local draft. You choose what to post in a [fork issue](https://github.com/ryg40/tenant-herdr/issues).
+Report security flaws [privately](../SECURITY.md).
 
 [Back to Herdr](../README.md)

@@ -59,21 +59,13 @@ jobs:
             libvulkan-dev mesa-vulkan-drivers libfontconfig-dev libfreetype-dev \
             python3-pil
       - name: Install Bun
-        run: curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4"
+        run: |
+          curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4"
+          echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
       - name: Bun tests
         run: |
-          ~/.bun/bin/bun test \
-            scripts/changes.test.ts \
-            scripts/files.test.ts \
-            scripts/machine-add.test.ts \
-            scripts/picker.test.ts \
-            scripts/palette.test.ts \
-            scripts/agents.test.ts \
-            scripts/spaces.test.ts \
-            scripts/mod-storage.test.ts \
-            scripts/worktree.test.ts \
-            scripts/settings.test.ts \
-            scripts/tabs.test.ts
+          bun install --frozen-lockfile
+          bun run test:scripts
       # Both images include Node and Python 3. On macOS the image tests use the system
       # decoder, not Pillow (the macos-15 arm64 image does not promise it).
       - name: Local mod tests
@@ -93,19 +85,27 @@ jobs:
       - name: Rust tests
         if: ${{ !cancelled() }}
         run: |
+          packages=(-p herdr-app)
           only=()
-          if [ "$RUNNER_OS" != Linux ]; then
+          threads=()
+          # Upstream runs the shell suite only on Linux. Test native Mac pixels separately.
+          if [ "$RUNNER_OS" = Linux ]; then
+            packages+=(-p herdr-shell)
+            threads=(-- --test-threads 4)
+          else
             for t in tests/*.rs; do
               name=$(basename "$t" .rs)
               [ "$name" = shot_pixels ] || only+=(--test "$name")
             done
             only+=(--bins)
           fi
-          threads=()
-          if [ "$RUNNER_OS" = Linux ]; then
-            threads=(-- --test-threads 4)
-          fi
-          cargo test --locked --config 'profile.dev.package."*".opt-level=0' "${only[@]}" "${threads[@]}"
+          cargo test --locked "${packages[@]}" \
+            --config 'profile.dev.package."*".opt-level=0' \
+            --config 'profile.dev.package.herdr-shell.opt-level=0' \
+            "${only[@]}" "${threads[@]}"
+      - name: Test vendored gpui-base
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bash scripts/test-base --no-opt -- --test-threads 4
       # The Rust tests build target/debug/herdr-app for tests/*.rs. When they built none (a compile
       # failure, already red above), the check is skipped and the step says so.
       - name: Local mod checks
@@ -121,7 +121,11 @@ jobs:
         timeout-minutes: 5
         env:
           HERDR_SHOT_NATIVE_TEST: "1"
-        run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' --test shot_pixels
+        run: |
+          cargo test --locked -p herdr-app \
+            --config 'profile.dev.package."*".opt-level=0' \
+            --config 'profile.dev.package.herdr-shell.opt-level=0' \
+            --test shot_pixels
 
   # A job of its own: an advisory in a dependency must not hide the result of the tests.
   audit:
@@ -149,4 +153,28 @@ jobs:
             # rsa 0.10.0-rc.18: llrt_crypto asks for the sha2 feature that rsa 0.10.0 removed.
             --ignore RUSTSEC-2023-0071
           )
-          "$tmp/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit" audit --file Cargo.lock "${ignore[@]}"
+          audit="$tmp/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"
+          "$audit" audit --file Cargo.lock "${ignore[@]}"
+          "$audit" audit --file scripts/gpui-base.Cargo.lock
+
+  dependencies:
+    if: github.repository == 'ryg40/tenant-herdr'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check
+          arguments: --locked
+          rust-version: ${{ env.RUST_TOOLCHAIN }}
+      - name: Prepare locked GPUI test workspace
+        run: bash scripts/test-base --prepare
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check
+          arguments: --locked --config deny.toml
+          manifest-path: target/gpui-base-test-ws/Cargo.toml
+          rust-version: ${{ env.RUST_TOOLCHAIN }}

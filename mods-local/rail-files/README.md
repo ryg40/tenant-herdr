@@ -1,11 +1,14 @@
 # Rail files
 
-Herdr's shipped `files` mod (app 0.1.17) for the Files block of the right
+Herdr's shipped `files` mod (app 0.1.21) for the Files block of the right
 rail, with two local changes: a click on its header folds the block, and when
 the local editor and `tree` are on, the tree belongs to the space.
 A plain click opens a file in the editor only with `tree` and `column` on. The app replaces a shipped mod at each start, so the
 changes live in this copy. It draws the icons of the shipped mod
 (`mods/files/*.svg`).
+
+The Files and Changes panels share Git status scans for each repository on each machine.
+The tree pauses regular scans while the window lacks focus. The editor state watch stays active.
 
 ## Editor tree (per space)
 
@@ -40,8 +43,9 @@ the shared value `rail.folded`. The mark before the name is `▸` for a folded
 panel and `▾` for an open one. A copy of a mod that is no block below the
 layout node `right` has no mark and folds nothing.
 
-The layout must allow the small height: give each block `"min"` of its
-header height (42).
+Give each block a `"min"` of 42 to allow folding.
+For a panel without a frame, set `"props": { "bare": true }` in its content.
+Use `"min": 32` for the shorter header. The existing 42 px minimum keeps the taller header.
 
 ## Install
 

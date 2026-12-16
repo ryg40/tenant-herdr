@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, run, props, window, shared, setShared, updates, layout } from "herdr";
+import { theme, run, props, window, shared, setShared, layout } from "herdr";
 import { isHairline, HAIRLINE_SHAPES } from "../_lib/look.js";
 import { chromeStyle } from "./style.js";
 
@@ -54,7 +54,6 @@ export default class WorkspaceChrome extends View {
           .child(hairline ? glyph.flex_none() : glyph)
           .when(!collapsed, el => el.child(label));
       };
-      const ready = div().size(style.readyDotSize).rounded(style.readyDotRadius).bg(t.accent);
       return v_flex()
         .size_full()
         .bg(t.chrome)
@@ -66,8 +65,7 @@ export default class WorkspaceChrome extends View {
         .when(style.footerJustifyCenter, el => el.justify_center())
         .text_size(style.footerTextSize)
         .when(collapsed, el => el.px(0).items_center())
-        .child(row("settings", "settings", "Settings", "muted", () => run("app.settings"))
-          .when(Boolean(updates().app.ready), el => el.child(collapsed ? ready.absolute().top(5).right(6) : ready)))
+        .child(row("settings", "settings", "Settings", "muted", () => run("app.settings")))
         .child(row("machine", "plus", "Add machine", style.footerAddMachineColor, () => run("mod.open", { name: "machine-add" })));
     }
     const brandTile = hairline

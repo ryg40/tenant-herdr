@@ -535,7 +535,7 @@ export default class ChatPane extends View {
     this.lastHairline = null;
     this.lastViewMode = null;
     this.localHomeDir = this.isCheck ? null : (() => { try { return home(); } catch { return null; } })();
-    // Image input (tickets 486, 499): Linux and macOS, running chats and local Desktop Chat drafts.
+    // Image input: Linux and macOS, running chats and local Desktop Chat drafts.
     // A paste of an image (Ctrl+V, Cmd+V on macOS) and the picker keep a copy in
     // <appHome>/data/chat-pane/images/; Windows pastes text as before.
     this.appHomeDir = this.isCheck ? null : (() => { try { return appHome(); } catch { return null; } })();
