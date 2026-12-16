@@ -155,20 +155,17 @@ those files or the generated guide. The app rewrites them on start.
   space's machine. Read on dialog open; existing checkouts stay put. No clones
   needed, and the app does not read the TUI's config.toml.
 - Mods live in `mods/<name>/` with `main.js` for a view or `link.js` for
-  Ctrl/Cmd-clicked terminal links. They are trusted JavaScript with command
-  and network access. `mod.json` declares link rules. A personal layout's
+  Ctrl/Cmd-clicked terminal links. Mods are trusted JavaScript with command access.
+  All have network access except `nvim-editor`.
+  `mod.json` declares link rules. A personal layout's
   root `link_handlers` array selects the mods and their order.
   `"focusable": true` in `mod.json` lets `pane.go` move onto a copy; it receives
   `"focus"` from `nextCommand()` and focuses its own keyboard handle.
-<!-- HERDR-FORK: the `web` element of a `servo` build (src/web/element.rs). -->
-- In a `servo` build, a mod's `WebPage` loads web and inline addresses, and
-  files only from the folder it was made with; it opens no window and
-  downloads nothing. A native page ends with the mod copy that first shows
-  it (a save reloads the copy) or when the last reference to it goes; a
-  dropped variable alone does not end a page that an element still draws.
-  A page no block draws costs no frames.
-  The installed guide has the rules. The source tree's
-  `mods-local/browser/` is a browser mod on it, not shipped.
+<!-- HERDR-FORK: TextView options for file previews. -->
+- A mod's Markdown or HTML `TextView` can use `code_highlight()` for known languages.
+  The file preview in `nvim-editor` uses colors only for preview text up to 32 KiB.
+  On Linux, `local_images(base, root?)` resolves links and `..` in file system order.
+  A `file:` URL needs an empty host or `localhost`. The installed guide gives the file limits.
 <!-- HERDR-FORK: the shared modules folder mods/_lib. -->
 - Mods share modules through `mods/_lib/`, imported as `../_lib/<file>.js`;
   the installed guide has the rules.

@@ -148,18 +148,18 @@ the earlier app's Overview does:
   gets its turn, also when others come and go. A
   read that fails, exits non-zero, runs out of time, gives no line or more
   than 1,048,576 characters (not parsed) leaves no box.
-- **A new copy**: a panel or Hosts copy reads nothing (screens or `/proc`)
+- **A new copy**: a panel or Hosts copy reads nothing (screens or host load)
   in its first 5 seconds, also after a reload of the mod. With the 3-second
-  timeout, a screen read from before a reload ends before the new copy
-  reads. A `/proc` read has no timeout (see "One read per machine").
+  timeout for screens and the 4-second timeout for local macOS stats, those
+  reads from before a reload end before the new copy reads. A Linux `/proc`
+  read has no timeout (see "One read per machine").
 - **Two copies**: a copy does not know which layout block is its own. So
   the panel and Hosts copies share their reads and findings (module scope),
-  one copy makes every read (the screens while any panel block shows,
-  `/proc` while any Hosts block shows), and every copy draws them:
-  no agent and no machine is read twice, apart from the known overlaps
-  below. When that copy closes, or has not ticked for 2.5 seconds, another
-  copy takes over.
-- **One read per machine**: a `/proc` read of a machine starts only when
+  one copy makes every read (the screens while any panel block shows, host
+  load while any Hosts block shows), and every copy draws them: no agent and
+  no machine is read twice, apart from the known overlaps below. When that
+  copy closes, or has not ticked for 2.5 seconds, another copy takes over.
+- **One read per machine**: a host load read of a machine starts only when
   the machine has no read mark, or a mark at least 75 seconds old, also
   across a takeover. A mark ends with its read. After 75 seconds it counts
   as ended, so a read that a closed copy left behind does not block its
@@ -167,21 +167,24 @@ the earlier app's Overview does:
   app's command deadlines (on another machine, `hc exec --timeout 30` under
   a 35-second stop, tried twice), not a proven maximum: the app gives no
   end-to-end deadline and no cancel for a remote read, and `readTextFile`
-  has no timeout. A read writes its CPU and memory only while its mark is
-  still the machine's mark, so an old read never writes over a newer
-  reading.
-- **Known overlaps** of two `/proc` reads of one machine:
-  - After a save of the mod's files, a `/proc` read of the old version can
-    still run. The new version starts new shared state and does not see that
-    read, so it can start a second read of that machine.
+  has no timeout. A read writes its CPU and memory only while its mark and
+  connection epoch still match the machine, so an old or pre-reconnect read
+  never writes over a newer reading.
+- **Known overlaps** of two host load reads of one machine:
+  - After a save of the mod's files, a read of the old version can still
+    run. The new version starts new shared state and does not see that read,
+    so it can start a second read of that machine.
   - A read that stalls past 75 seconds can overlap the next read.
 
-  An overlap repeats both file reads of a round, `/proc/stat` and
+  On Linux, an overlap repeats both file reads of a round, `/proc/stat` and
   `/proc/meminfo`: on another machine one more remote command for each file
-  (see "What it reads"), on this computer one more read of each file. More
-  saves or stalls can repeat it more than once. The old reading stays out
-  of the cards: after a save it goes at most into the old version's shared
-  state, which no new copy draws; after a stall the mark check drops it.
+  (see "What it reads"), on this computer one more read of each file. On a
+  remote Mac after a save, an in-flight `hc exec` call (4-second remote
+  timeout plus 5-second wrapper grace) can overlap if the new copy starts
+  before it ends. More saves or stalls can repeat it more than once. The old
+  reading stays out of the cards: after a save it goes at most into the old
+  version's shared state, which no new copy draws; after a stall the mark
+  check drops it.
 - **Freshness**: the app counts up an agent's `seq` at each status change.
   An excerpt is kept only while its agent is blocked with the `seq` of the
   read, so an old question never shows as the one that waits.
@@ -189,19 +192,51 @@ the earlier app's Overview does:
 ## What it reads
 
 The mod opens no network connection of its own. Agents, terminals, spaces,
-panes, machines and the layout come from the `herdr` module. The one program
-it runs is `hc read`, for the excerpt (above). CPU and memory are
-`/proc/stat` and `/proc/meminfo` of each machine, read with `readTextFile`
-as the `sysstat` mod reads them. On this computer that is a plain file read.
-For another machine the app runs a bounded command there through herdr-core
-and its connection to that machine: `sh` with `head -c`, or PowerShell when
-`sh` cannot start (`src/mods.rs`). The reads come at most every 5
-seconds by the monotonic clock (a wall clock set back does not stop them),
-and only while a Hosts block shows (no hidden ancestor, each stack on the
-way selects it). So a Hosts component that is switched off, or covered by
-the Overview panel of an older stack layout, reads no `/proc`. An
-unreachable machine shows `—`. `proc.js` holds the three parsers of
-sysstat, under its MIT license.
+panes, machines and the layout come from the `herdr` module. Programs it
+runs through `exec`:
+
+- `hc read`, for the excerpt of a blocked agent (above).
+- On a Mac (local or remote), one POSIX `sh` call per reading with a
+  4-second timeout (see below).
+
+CPU and memory are probed once per machine and remembered until the machine
+disconnects or reconnects (when `machines()` marks it `unavailable`, drops
+it from `ready` to `loading`, or removes it from the list). An unsupported
+machine is probed again after one minute:
+
+- **Linux**: `/proc/stat` and `/proc/meminfo`, read with `readTextFile` as
+  the `sysstat` mod reads them (no extra process). On this computer that is
+  a plain file read; on another machine the app runs a bounded command there
+  through herdr-core (`src/mods.rs`). Once a machine returns `/proc` text,
+  it never starts a macOS command. A rejected `/proc` read (transport error)
+  does not fall back to macOS either. `proc.js` holds the three parsers of
+  sysstat, under its MIT license.
+- **macOS**: when a machine cleanly reports that neither `/proc/stat` nor
+  `/proc/meminfo` exists (`readTextFile` resolves to `null` for both), the
+  mod runs one `sh -c` call through `exec` (`{ timeout: 4000 }`, with
+  `{ on: machine }` for a remote Mac) that checks `uname -s = Darwin` and
+  runs `sysctl -n hw.memsize hw.pagesize`, `vm_stat`, and
+  `iostat -d -C -n 0 -c 2 -w 1` under `LC_ALL=C` and
+  `PATH=/usr/sbin:/usr/bin:/bin`. Once confirmed as Darwin, later ticks skip
+  `/proc` and call only this command. CPU is `100 - id` from `iostat`'s
+  second (1-second) sample across all cores (~18 ms CPU per read, running
+  off the UI thread). Memory total is `hw.memsize`; memory used counts
+  `(Anonymous pages - Pages purgeable) + Pages wired down + Pages occupied
+  by compressor` times page size, matching Activity Monitor's App Memory +
+  Wired + Compressed and leaving out reclaimable `File-backed pages` and
+  `Pages purgeable` (as Linux's `MemTotal - MemAvailable` does). `macos.js`
+  holds the macOS command and pure parsers.
+- **Other systems**: a machine with no `/proc` where `uname -s` is not
+  `Darwin` (or `sh` cannot start) is remembered as unsupported for one
+  minute, then probed again (a temporary failure can look the same).
+
+The reads come at most every 5 seconds by the monotonic clock (a wall clock
+set back does not stop them), and only while a Hosts block shows (no hidden
+ancestor, each stack on the way selects it). So a Hosts component that is
+switched off, or covered by the Overview panel of an older stack layout,
+reads no host load. A value that cannot be read shows `—` with an empty bar
+(never a false zero); a disconnected machine (`unavailable`) shows `Not
+connected` without meters.
 
 ## In the left rail (default)
 
@@ -355,12 +390,15 @@ nothing and runs no program.
 
 ## Install
 
-Linux is Tier 1. macOS is supported next. Windows is not supported.
+Linux and macOS are supported (both as the local app and as remote machines). Windows is not supported.
 
 Install with `scripts/mods-local install` from this checkout: it copies each mod of
-`mods-local/` (`browser` only with `--with-browser`), the shared modules of `mods-local/_lib/`,
+`mods-local/`, the shared modules of `mods-local/_lib/`,
 the local themes and the missing layout templates into the app home (`~/.config/herdr-app` by
-default), and saves what it replaces for `scripts/mods-local rollback`. Close the app first,
+default), and saves what it replaces for `scripts/mods-local rollback`.
+The two right-rail panels `todo-panel` and `timeline-panel` come without a flag when a
+layout template needs them and their folder is missing. Otherwise, and for each later
+update, they need `--with-todo-panel` or `--with-timeline-panel`. Close the app first,
 and read `scripts/mods-local diff` before (it writes nothing).
 `scripts/mods-local --help` names the limits.
 Then add the three blocks to a personal layout (the templates of `layouts-local/` have them). The folder name `overview` is in the code

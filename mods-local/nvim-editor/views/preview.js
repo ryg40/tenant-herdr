@@ -1,23 +1,47 @@
 // The stack hides the terminal, not the Neovim process. Only a modified buffer needs an RPC.
 import { div } from "gpui-kit";
-import { h_flex, v_flex, TextView } from "gpui-base";
-import { exec, notify, readTextFile, settings, theme, watchFolder } from "herdr";
+import { h_flex, v_flex, ScrollHandle, TextView } from "gpui-base";
+import { exec, fonts, home, notify, readTextFile, settings, spaces, theme, watchFolder, window } from "herdr";
 import { isHairline, HAIRLINE_SHAPES as S } from "../../_lib/look.js";
 import { hexColor, imagesAsLinks, openExternalUrl } from "../../_lib/markdown.js";
-import { folderOf, frontMatter, linkTarget } from "../../_lib/editor/preview.js";
+import { folderOf, frontMatter, headingLine, imageRoot, linkTarget, localImage, previewKind, previewLine } from "../../_lib/editor/preview.js";
 import { changed } from "../store.js";
 import { reportEditorCall } from "./status.js";
 
-function content(kind, text) {
-  if (text.includes("\0")) return { error: "Cannot preview a binary file." };
-  return { text: kind === "markdown" ? imagesAsLinks(frontMatter(text)) : text };
+// The highlighter runs during layout. QuickJS has no TextEncoder; one percent escape is one UTF-8 byte.
+const COLOR_BYTES = 32 * 1024;
+const canColor = (text) => text.length <= COLOR_BYTES && encodeURIComponent(text).replace(/%../g, ".").length <= COLOR_BYTES;
+
+// A display choice only. The native loader still checks the opened directory and each target.
+// GNU realpath: this runs only where LOCAL_IMAGES is true.
+async function inHome(root) {
+  try {
+    const result = await exec("realpath", ["-e", "-z", "--", home(), root], { timeout: 5_000 });
+    const [base, folder, end] = result.stdout.split("\0");
+    return result.code === 0 && end === "" && (folder === base || folder.startsWith(base === "/" ? base : base + "/"));
+  } catch { return false; }
 }
 
-async function load({ path, kind }) {
+// The native loader of local images exists only in the Linux build of the shell: it finds the
+// opened folder through /proc/self/fd (vendor/gpui-kit/crates/shell/src/materialize/text_view.rs).
+// Elsewhere, local Markdown images stay links.
+const LOCAL_IMAGES = () => window()?.platform === "linux";
+
+async function content(file, text) {
+  if (text.includes("\0")) return { error: "Cannot preview a binary file." };
+  const source = text;
+  if (file.kind === "markdown") {
+    const local = text.includes("![") && LOCAL_IMAGES() && await (file.inHome ??= inHome(file.root));
+    text = imagesAsLinks(frontMatter(text), local ? localImage : undefined);
+  }
+  return { source, text };
+}
+
+async function load(file) {
   try {
-    const text = await readTextFile(path);
+    const text = await readTextFile(file.path);
     if (text == null) return { error: "No saved file to preview." };
-    return content(kind, text);
+    return content(file, text);
   } catch (error) {
     return { error: String(error).includes("1 MiB") ? "The file exceeds 1 MiB." : "Cannot read the saved file as text." };
   }
@@ -31,7 +55,8 @@ function current(copy, file) {
 
 function show(file, result, cx) {
   const old = file.result;
-  if (old?.text === result.text && old?.error === result.error && old?.fallback === result.fallback) return;
+  if (old?.text === result.text && old?.source === result.source && old?.error === result.error
+    && old?.fallback === result.fallback && old?.tick === result.tick && old?.state === result.state) return;
   file.result = result;
   cx.notify();
 }
@@ -49,10 +74,11 @@ async function buffer(copy, file, cx, request) {
       return show(file, { error: "The buffer exceeds 1 MiB." }, cx);
     }
     if (reply.ok && reply.path === file.path && Number.isInteger(reply.tick) && typeof reply.text === "string") {
-      if (reply.tick < file.state.tick || reply.tick < file.shown) return;
+      const result = await content(file, reply.text);
+      if (!wanted() || reply.tick < file.state.tick || reply.tick < file.shown) return;
       file.shown = reply.tick;
       file.disk = false;
-      return show(file, content(file.kind, reply.text), cx);
+      return show(file, { ...result, tick: reply.tick }, cx);
     }
     if (!file.disk) {
       file.disk = true;
@@ -72,7 +98,7 @@ async function reload(copy, file, cx) {
   file.read++;
   if (reading.has(path)) return;
   while (file?.path === path && file.disk && current(copy, file)) {
-    const read = file.read;
+    const { read, state } = file;
     reading.add(path);
     const result = await load(file);
     reading.delete(path);
@@ -80,7 +106,7 @@ async function reload(copy, file, cx) {
       file = copy.own.file;
       continue;
     }
-    return show(file, { ...result, fallback: file.modified }, cx);
+    return show(file, { ...result, state, fallback: file.modified }, cx);
   }
 }
 
@@ -110,14 +136,23 @@ export function init(copy, cx) {
   cx.spawn(async (cx) => {
     while (!copy.own.closed) {
       const { key, preview, state } = copy.editor;
+      // Source or a missing preview leaves the last reading position intact.
+      const position = copy.own.position;
+      if (position && (position.key !== key || (preview?.active && position.path !== preview.path))) {
+        position.handle.release();
+        copy.own.position = null;
+      }
       let file = copy.own.file;
       if (file && !current(copy, file)) {
         file.watch?.cancel();
         file = copy.own.file = null;
       }
       if (preview?.active) {
+        copy.own.position ??= { key, path: preview.path, handle: ScrollHandle.new() };
         if (!file) {
-          file = copy.own.file = { ...preview, key, pid: state.pid, read: 0, disk: !preview.modified, request: 0, shown: 0 };
+          const folder = spaces().find((space) => space.id === copy.editor.space)?.folder;
+          const root = imageRoot(preview.path, folder);
+          file = copy.own.file = { ...preview, key, root, pid: state.pid, read: 0, disk: !preview.modified, request: 0, shown: 0 };
           cx.spawn(() => follow(copy, file, cx));
         }
         if (file.state !== state) {
@@ -137,24 +172,53 @@ export function init(copy, cx) {
 
 export function close(copy) {
   copy.own.closed = true;
+  copy.own.position?.handle.release();
   copy.own.file?.watch?.cancel();
 }
 
+// The handler of the system: `open` on macOS, `xdg-open` on Linux. macOS `open` documents no "--",
+// and xdg-open honors it only with an opt-in variable. So only an absolute path or a mailto URL
+// goes in: no value starts with "-".
 async function openSystem(target) {
+  const opener = window()?.platform === "macos" ? "open" : "xdg-open";
   try {
-    if ((await exec("xdg-open", [target])).code === 0) return;
+    if (/^(?:\/|mailto:)/i.test(target) && (await exec(opener, [target])).code === 0) return;
   } catch { /* report the failure below */ }
-  notify({ title: "Editor", body: "Could not open the link or file with xdg-open.", level: "warning" });
+  notify({ title: "Editor", body: `Could not open the link or file with ${opener}.`, level: "warning" });
 }
 
 async function followLink(copy, file, href, cx) {
+  if (!current(copy, file)) return;
+  const click = file.click = {};
+  const latest = () => current(copy, file) && file.click === click;
+  const { handle } = copy.own.position;
+  const markdown = file.kind === "markdown" && typeof handle.scroll_to_line === "function";
+  if (href.startsWith("#")) {
+    if (markdown && file.result?.source) {
+      const line = headingLine(file.result.source, href);
+      if (line) {
+        handle.scroll_to_line(previewLine(file.result.source, line), "top");
+        cx.notify();
+      }
+    }
+    return;
+  }
   const target = await linkTarget(href, file.path, async (path) => (await exec("test", ["-f", path])).code === 0);
-  if (!target || !current(copy, file)) return;
+  if (!target || !latest()) return;
   // The kit restricts cx.open_url to HTTP(S), even though the shared filter accepts mailto.
   if (target.url) return /^mailto:/i.test(target.url) ? openSystem(target.url) : openExternalUrl(target.url, cx);
+  const hash = href.indexOf("#");
+  if (markdown && hash >= 0 && previewKind(target.path) === "markdown") {
+    try {
+      const text = await readTextFile(target.path);
+      const line = text != null && headingLine(text, href.slice(hash));
+      if (line) target.line = line;
+    } catch { /* Still open the file without a position. */ }
+    if (!latest()) return;
+  }
   const editor = copy.editor;
   const reply = await copy.call(target);
-  if (current(copy, file)) reportEditorCall(editor, reply);
+  if (latest()) reportEditorCall(editor, reply);
 }
 
 export function render(copy) {
@@ -173,7 +237,7 @@ export function render(copy) {
     .border_b(S.border).border_color(t.border).bg(t.chrome).text_size(S.fontSize.small).text_color(t.muted);
   const source = !copy.editor.features.chrome;
   if (html || source) body.child(bar()
-    .child(div().flex_1().min_w(0).whitespace_normal().child(html ? "Reader mode: no stylesheets, scripts or images." : "Preview"))
+    .child(div().flex_1().min_w(0).whitespace_normal().child(html ? "Reader mode: no stylesheets, scripts or remote images." : "Preview"))
     .when(html && !!result && !result.error, (el) => el.child(button("Open in browser", (cx) => cx.spawn(() => openSystem(path)))))
     .when(source, (el) => el.child(button("Source", () => copy.command("preview")))));
   if (result?.fallback) body.child(bar().child("Preview omits unsaved changes."));
@@ -184,8 +248,37 @@ export function render(copy) {
     inline_code_background: hexColor(t.raised), code_block_radius: hairline ? S.radius.card : 8,
     code_text_size: size, paragraph_gap: 8,
   };
-  const id = `editor-preview-${file.key}-${path}`;
-  const view = html ? TextView.html(id, result.text, style) : TextView.markdown(id, result.text, style);
+  // A large replacement parses asynchronously. Do not leave saved text under a cleared fallback notice.
+  const id = `editor-preview-${file.key}-${result.fallback ? "fallback" : "document"}-${path}`;
+  let view = html ? TextView.html(id, result.text, style) : TextView.markdown(id, result.text, style);
+  if (typeof view.local_images === "function") {
+    view.local_images(folderOf(path), file.root ?? folderOf(path));
+  } else if (!html && result.text.includes("![")) {
+    // Older binaries can only show Markdown images as links.
+    view = TextView.markdown(id, result.links ??= imagesAsLinks(result.text), style);
+  }
+  if (typeof view.code_highlight === "function" && (result.highlight ??= canColor(result.text))) view.code_highlight();
+  // Linux needs bold and italic faces. The bundled Geist has only Regular.
+  if (html && window()?.platform === "linux") {
+    if (!copy.own.htmlFont) {
+      const installed = fonts();
+      copy.own.htmlFont = ["Liberation Sans", "Noto Sans", "DejaVu Sans"].find((name) => installed.includes(name)) ?? "JetBrains Mono";
+    }
+    view.font_family(copy.own.htmlFont);
+  }
+  const position = copy.own.position;
+  if (typeof position?.handle.scroll_to_line === "function") {
+    view.track_scroll(position.handle);
+    const { state } = copy.editor, { cursor } = state;
+    // Wait for this state's disk read or the matching draft, never the saved fallback.
+    const ready = file.modified ? result.tick === state.tick : result.state === state;
+    if (!html && cursor.line && position.line !== cursor.line && ready) {
+      if (position.line || cursor.line !== 1) {
+        position.handle.scroll_to_line(previewLine(result.source, cursor.line), position.line ? "visible" : "top");
+      }
+      position.line = cursor.line;
+    }
+  }
   return body.child(view.selectable(true).scrollable(true).flex_1().min_h(0).w_full().px(S.padX).py(8)
     .on_link_click((href, cx) => cx.spawn((cx) => followLink(copy, file, href, cx))));
 }

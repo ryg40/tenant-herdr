@@ -46,11 +46,13 @@ function agyHome() {
 // A `sleep` that holds `file` open as its fd 3, with `name` as argv[0]: "agy" passes for the agy CLI.
 async function holder(file, name) {
   const child = spawn("bash", ["-c", 'exec 3<"$1"; exec -a "$2" sleep 30', "holder", file, name], { stdio: "ignore" });
+  // Only Linux can signal readiness through /proc. Elsewhere the reader must refuse any PID.
+  if (process.platform !== "linux") return child;
   for (let i = 0; i < 100; i += 1) {
     try {
       if (fs.readFileSync(`/proc/${child.pid}/cmdline`, "utf-8").startsWith(`${name}\0`)) break;
     } catch {
-      // Not started yet, or no /proc on this system.
+      // Not started yet.
     }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }

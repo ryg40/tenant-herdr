@@ -66,6 +66,8 @@ mod component_registry;
 mod input_tokens;
 // HERDR: syntax highlighting shipped with script editors.
 mod syntax;
+// HERDR-FORK: the host supplies the editor palette on each theme change.
+pub use syntax::set_text_view_syntax;
 pub use input_tokens::{
     InlineTokenCallbacks, inline_token_click_data, inline_token_context_data,
     inline_token_hover_data, input_token_state_methods, textarea_token_state_methods,
@@ -80,6 +82,9 @@ pub(crate) mod error;
 pub mod host;
 pub mod host_modules;
 pub(crate) mod materialize;
+#[cfg(all(feature = "render-test-support", target_os = "linux"))]
+#[doc(hidden)]
+pub use materialize::local_image as test_local_image;
 pub mod metrics;
 pub(crate) mod path;
 pub mod plugin;

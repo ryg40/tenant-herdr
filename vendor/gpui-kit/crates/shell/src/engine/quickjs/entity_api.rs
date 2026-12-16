@@ -1220,6 +1220,18 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
             Ok(())
         }),
     )?;
+    // HERDR-FORK: the next tracked Markdown layout binds this to its own text.
+    let scroll_to_line = runtime.clone();
+    globals.set(
+        "__scroll_to_line",
+        Func::from(move |ctx: Ctx<'_>, handle: EntityHandle, line: usize, top: bool| -> JsResult<()> {
+            let scroll = alive(&ctx, &scroll_to_line)?
+                .entities().scroll(handle)
+                .ok_or_else(|| Exception::throw_type(&ctx, "this scroll handle has been released"))?;
+            scroll.line.set(Some((line, top, std::time::Instant::now())));
+            Ok(())
+        }),
+    )?;
     let discard_scroll = runtime.clone();
     globals.set(
         "__scroll_release",

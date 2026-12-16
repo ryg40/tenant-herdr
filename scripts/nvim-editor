@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Set up the private Neovim for the Herdr editor (Linux).
+"""Set up the private Neovim for the Herdr editor.
 
     scripts/nvim-editor setup [--nvim] [--lazyvim] [--dry-run]
     scripts/nvim-editor doctor
@@ -14,7 +14,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import socket
 import subprocess
@@ -26,9 +26,12 @@ from urllib.request import urlopen
 APP = "tenant-herdr-nvim"
 ROOT = Path(__file__).resolve().parents[1] / "mods-local/nvim-editor/nvim"
 VERSION = "0.13.0"
-ARCHIVE = f"https://github.com/neovim/neovim/releases/download/v{VERSION}/nvim-linux-x86_64.tar.gz"
-# GitHub releases/tags/v0.13.0, digest of the nvim-linux-x86_64.tar.gz asset.
-SHA256 = "c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0"
+# GitHub releases/tags/v0.13.0: the official archive of each system and machine (os.uname()), and
+# the digest of that asset. The archive holds one folder of the same name.
+RELEASES = {
+    ("Linux", "x86_64"): ("nvim-linux-x86_64", "c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0"),
+    ("Darwin", "arm64"): ("nvim-macos-arm64", "e7370c530d093f0e3091fb49a0251f541bfa2dcadc09f39acc78521e0f011c47"),
+}
 LAZY_TAG = "v11.17.5"
 # lazy-lock.json has names but not repository URLs. Use the full set with
 # chrome and tree off so changing either setting never needs a download.
@@ -72,13 +75,22 @@ def folder(kind, default):
     return target
 
 
+def runtime_folder():
+    # The same folder as editorRoots in mods-local/_lib/editor/paths.js. On macOS the app gets no
+    # shell variable but PATH, so both sides ignore XDG_RUNTIME_DIR there.
+    root = Path(os.environ.get("XDG_RUNTIME_DIR") or "")
+    if sys.platform != "darwin" and root.is_absolute():
+        return root / APP
+    return Path(f"/tmp/{APP}-{os.getuid()}")
+
+
 def check_recovery(state):
     swap = state / "swap"
     if swap.exists() and any(swap.iterdir()):
         raise ValueError(f"recover or remove the swap files in {swap} before cleaning")
-    root = Path(os.environ.get("XDG_RUNTIME_DIR") or "")
-    runtime = root / APP if root.is_absolute() else Path(f"/tmp/{APP}-{os.getuid()}")
-    if not runtime.exists():
+    runtime = runtime_folder()
+    # The app starts no editor in a folder that is a link or belongs to another user.
+    if runtime.is_symlink() or not runtime.is_dir() or runtime.stat().st_uid != os.getuid():
         return
     for path in runtime.iterdir():
         if not path.is_socket():
@@ -92,12 +104,25 @@ def check_recovery(state):
             raise ValueError(f"close the editor at {path} before cleaning")
 
 
-def clean(folders, dry_run, force):
+def contains(parent, path):
+    # A case-insensitive volume can give one folder two spellings. Compare device and inode.
+    for candidate in (path, *path.parents):
+        try:
+            if parent.samefile(candidate):
+                return True
+        except FileNotFoundError:
+            continue  # A missing config can still have a parent that clean would remove.
+    return False
+
+
+def clean(folders, config, dry_run, force):
     # Check every target before deleting the first. Do not follow an XDG
     # redirect outside HOME, even if the destination also ends in APP.
     home = Path.home().resolve()
     for path in folders:
-        if home.parent == home or not path.is_relative_to(home) or (path.exists() and not path.is_dir()):
+        if home.parent == home or home not in path.parents:
+            raise ValueError(f"refusing to remove {path}")
+        if path.exists() and (not path.is_dir() or contains(path, config) or contains(config, path)):
             raise ValueError(f"refusing to remove {path}")
     if not force:
         check_recovery(folders[1])
@@ -108,6 +133,26 @@ def clean(folders, dry_run, force):
                 shutil.rmtree(path)
 
 
+def release():
+    system, machine = os.uname().sysname, os.uname().machine
+    if (system, machine) not in RELEASES:
+        supported = ", ".join(" ".join(key) for key in RELEASES)
+        raise ValueError(f"setup --nvim has no pinned Neovim for {system} {machine} (only {supported}). "
+                         "Install Neovim 0.12.7 or later on PATH instead")
+    return RELEASES[system, machine]
+
+
+def members(tar, top):
+    # Python before 3.10.12 has no tar extraction filter (a Mac has 3.9), so check each member here:
+    # only folders and regular files inside `top`, without set-id bits or write bits for others.
+    for member in tar.getmembers():
+        parts = PurePosixPath(member.name).parts
+        if not (member.isdir() or member.isfile()) or not parts or parts[0] != top or ".." in parts:
+            raise ValueError(f"unexpected entry in the Neovim archive: {member.name}")
+        member.mode &= 0o755
+        yield member
+
+
 def install_nvim(dest, dry_run):
     binary = dest / "bin/nvim"
     if dest.exists() and not (binary.is_file() and os.access(binary, os.X_OK)):
@@ -115,21 +160,28 @@ def install_nvim(dest, dry_run):
     if dest.exists():
         print(f"Already present: {binary}")
         return
-    print(f"{ARCHIVE} -> {dest} (sha256 {SHA256})", flush=True)
+    top, sha256 = release()
+    url = f"https://github.com/neovim/neovim/releases/download/v{VERSION}/{top}.tar.gz"
+    print(f"{url} -> {dest} (sha256 {sha256})", flush=True)
     if dry_run:
         return
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         archive = Path(tmp) / "nvim.tar.gz"
-        with urlopen(ARCHIVE, timeout=60) as response, archive.open("wb") as f:
+        with urlopen(url, timeout=60) as response, archive.open("wb") as f:
             shutil.copyfileobj(response, f)
         with archive.open("rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
-        if digest != SHA256:
+            checksum = hashlib.sha256()
+            while chunk := f.read(1024 * 1024):
+                checksum.update(chunk)
+            digest = checksum.hexdigest()
+        if digest != sha256:
             raise ValueError(f"Neovim SHA-256 mismatch: {digest}")
+        # The data filter as well where Python has it.
+        extra = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
         with tarfile.open(archive) as tar:
-            tar.extractall(tmp, filter="data")
-        (Path(tmp) / "nvim-linux-x86_64").rename(dest)
+            tar.extractall(tmp, members=list(members(tar, top)), **extra)
+        (Path(tmp) / top).rename(dest)
     print(binary)
 
 
@@ -209,7 +261,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("setup")
-    setup.add_argument("--nvim", action="store_true", help="install the pinned Linux x86_64 binary")
+    setup.add_argument("--nvim", action="store_true", help="install the pinned official binary (Linux x86_64 or macOS arm64)")
     setup.add_argument("--lazyvim", action="store_true", help="restore the pinned plugins")
     commands.add_parser("doctor")
     clear = commands.add_parser("clean", description="Remove private data, state (including swap files) and cache.")
@@ -227,7 +279,7 @@ def main():
     if config in (data, state, cache):
         raise ValueError("config must not share a folder with data, state or cache")
     if args.command == "clean":
-        return clean([data, state, cache], args.dry_run, args.force)
+        return clean([data, state, cache], config, args.dry_run, args.force)
 
     dest = data / f"nvim-{VERSION}"
     binary = dest / "bin/nvim"

@@ -1,6 +1,6 @@
 # Editor (`nvim-editor`)
 
-The editor runs one Neovim server per local Linux space. The server stays in herdr-core when the window closes.
+The editor runs one Neovim server per local space on Linux and macOS. The server stays in herdr-core when the window closes.
 Native GPUI views draw the tabs, path, status and side panel around a terminal grid.
 
 ## Turn it on
@@ -35,19 +35,19 @@ A send already waiting for a draft still runs to completion or timeout.
 
 ## Keys and commands
 
-The global bindings in `defaults-local/keys.json` work in panes and in the editor.
+The global bindings in `defaults-local/keys.json` (Linux) and `defaults-local/keys.macos.json` (macOS) work in panes and in the editor.
 The app keeps these shortcuts even when the editor is off.
 
-| Key | Command | Action |
-| --- | --- | --- |
-| `alt-shift-e` | `nvim-editor.toggle` | Start, show or hide the editor |
-| `alt-shift-f` | `nvim-editor.focus` | Move focus between the editor and the previous pane |
-| `alt-shift-p` | `nvim-editor.pickr` | Toggle block selection |
-| `alt-shift-s` | `nvim-editor.send-now` | Send the marks now |
-| `alt-shift-q` | `nvim-editor.queue` | Add the marks to the queue |
-| `alt-shift-v` | `nvim-editor.preview` | Switch between Preview and Source |
-| None | `nvim-editor.enable` | Turn the master on |
-| None | `nvim-editor.disable` | Turn the master off |
+| Linux | macOS | Command | Action |
+| --- | --- | --- | --- |
+| `alt-shift-e` | `cmd-shift-e` | `nvim-editor.toggle` | Start, show or hide the editor |
+| `alt-shift-f` | `cmd-shift-j` | `nvim-editor.focus` | Move focus between the visible terminal of the editor and the previous pane |
+| `alt-shift-p` | `cmd-shift-k` | `nvim-editor.pickr` | Toggle block selection |
+| `alt-shift-s` | `cmd-shift-s` | `nvim-editor.send-now` | Send the marks now |
+| `alt-shift-q` | `cmd-shift-u` | `nvim-editor.queue` | Add the marks to the queue |
+| `alt-shift-v` | `cmd-shift-v` | `nvim-editor.preview` | Switch between Preview and Source |
+| None | None | `nvim-editor.enable` | Turn the master on |
+| None | None | `nvim-editor.disable` | Turn the master off |
 
 - **Files:** The tree uses the space folder, regardless of focus. Without one, it uses a live terminal's folder in that space or your home folder.
   Open folders and selection persist per space in `rail-files.spaces`.
@@ -66,9 +66,12 @@ The app keeps these shortcuts even when the editor is off.
 ## File preview
 
 Click **Preview** on the tab line for a `.md`, `.markdown`, `.html` or `.htm` file.
+With native bars off, use `alt-shift-v` on Linux or `cmd-shift-v` on macOS.
 Click **Source** to return to the running Neovim.
+The focus command cannot target the hidden terminal during Preview.
 The shared key `editor.preview` remembers the mode per space.
-Tab and tree clicks show other supported files in that mode. Other files show Neovim.
+Clicks on tabs, tree entries and links show other supported files in that mode.
+Neovim shows other files without taking keyboard focus; click the editor or press `alt-shift-f` (`cmd-shift-j` on macOS) to focus it.
 
 - Preview shows the unsaved buffer. It requests the text again 200 ms after the last change.
   For a buffer above 1 MiB, Preview shows a size warning instead.
@@ -78,12 +81,34 @@ Tab and tree clicks show other supported files in that mode. Other files show Ne
 - Without unsaved changes, Preview reads the saved UTF-8 file up to 1 MiB.
   It reloads after a save or an outside change. Preview never writes the file.
 - Select and copy text in the view. Scroll with the mouse or touchpad.
-- Markdown shows leading YAML as code. Supported Markdown images appear as links.
-- HTML reader mode omits stylesheets, scripts and images. **Open in browser** uses `xdg-open` on the saved file.
+- Markdown shows leading YAML as code. In both formats, code blocks in known languages use the editor colors for preview text up to 32 KiB.
+  Larger previews show plain code.
+- HTML reader mode omits stylesheets, scripts and remote images. **Open in browser** uses `xdg-open` (Linux) or `open` (macOS) on the saved file.
+- On Linux, both formats show local images relative to the file.
+  Images must stay inside the space folder, even through symbolic links.
+  Outside the space, the file's folder sets the limit instead. That folder or space must be inside your home folder.
+  The loader drops the query and fragment, then decodes percent escapes once.
+  The file system resolves symbolic links and `..` in path order. A `file:` URL needs an empty host or `localhost`.
+  Each image must be a regular file up to 8 MiB. The view skips SVG files that reference other files.
+  A missing or refused image can leave a blank space.
+  Supported Markdown images stay links for remote targets or an image root outside your home folder.
+  On macOS, local Markdown images stay links: the image loader of the app exists only on Linux.
+  `nvim-editor` has no network grant. Preview starts no network request.
+  On older app builds, code stays plain and supported local Markdown images also appear as links.
+- Markdown opens with the cursor line as close to the top as the end of the file permits.
+  When the cursor moves, Preview leaves a fully visible line in place. Otherwise it puts the line near the top.
+  After you scroll by hand, both formats keep your place through reloads, saves and a switch to Source and back.
+  Preview keeps the offset in an edited block, even if the file briefly goes empty.
+  Lines added above your place inside the same list, table or code block move the text down by those lines.
+  Changing spaces or opening another file in Preview clears your place. Opening it in Source does not.
+  HTML does not follow the cursor.
+- In Markdown, `#name` jumps to a heading and `#top` jumps to the start.
+  A repeated name gets the next free suffix (`-1`, `-2` and so on), as on GitHub.
+  A link such as `other.md#name` opens the file at the line of that heading in the saved text.
+  Older builds without `scroll_to_line` ignore heading fragments and do not keep the position.
 - Web and mail links use the system handlers. Local links open existing files in the editor, relative to the displayed file.
 - For an older layout, use the layout command in step 2 under **Turn it on** to add `editor-preview`.
   Until then the button stays hidden and the command does nothing.
-- Settings > Editor does not list `preview` yet. Changing any switch there resets `preview` to its default of on.
 
 ## Pickr and the side panel
 
@@ -164,14 +189,14 @@ For example, with no manual removals, 220 later sends replace the 20 previews an
 
 Without setup, the editor uses the plain config and shows a notice if LazyVim is on.
 The switch does not install plugins. Setup downloads code from GitHub.
-Use Git, Python with tar extraction filters and a compatible Neovim. The tested host version is 0.12.7.
+Use Git, Python 3.9 or later and a compatible Neovim. The tested versions are 0.12.7 on Linux and 0.13.0 from Homebrew on macOS.
 The editor runs on Neovim 0.13.0 and prefers the isolated binary when present. Otherwise it uses `nvim` on `PATH`.
 The only 0.13-specific change is the event for the modified flag: `OptionSet modified` instead of `BufModifiedSet`.
 
 ```sh
 scripts/nvim-editor setup --dry-run  # List the pinned repositories
 scripts/nvim-editor setup --lazyvim  # Same as setup without flags
-scripts/nvim-editor setup --nvim     # Only the SHA-256 checked Linux x86_64 release
+scripts/nvim-editor setup --nvim     # Only the SHA-256 checked release for Linux x86_64 or macOS arm64
 scripts/nvim-editor setup --nvim --lazyvim
 scripts/nvim-editor doctor           # Test startup with this environment, not the app settings
 scripts/nvim-editor clean --dry-run  # Run the same checks as clean without removing files
@@ -193,7 +218,7 @@ The mod runs `hc` to start a terminal and send messages. It runs `nvim` with `NV
 It uses `nvim --server` for requests. The terminal labels are `tenant.editor.space` and `tenant.editor.key`.
 The editor stores state and send requests under `<appHome>/data/nvim-editor/`.
 The mod also updates the layout file through `layout.set` when it adds or removes editor terminal blocks.
-It uses local tools including `sh` and `mkdir` for environment and folder checks.
+It uses local tools including `sh`, `mkdir` and `find` for environment and folder checks.
 The mod makes no network requests. It does not use the owner's Neovim config.
 
 The space key keeps up to 40 characters from `[A-Za-z0-9_-]` in the ID.
@@ -201,7 +226,7 @@ A hyphen and eight hexadecimal digits follow. They encode the FNV-1a hash of the
 
 | Data | Location |
 | --- | --- |
-| Socket | `<XDG_RUNTIME_DIR>/tenant-herdr-nvim/<key>.sock`; fallback folder `/tmp/tenant-herdr-nvim-<uid>/` |
+| Socket | `<XDG_RUNTIME_DIR>/tenant-herdr-nvim/<key>.sock`; fallback folder `/tmp/tenant-herdr-nvim-<uid>/`, always on macOS |
 | State | `<appHome>/data/nvim-editor/state/<key>.json` |
 | Outbox | `<appHome>/data/nvim-editor/outbox/<key>--<ms>-<n>.json`. The importer moves malformed requests, messages over 100,000 UTF-8 bytes and requests for a full queue to `bad/`. A storage failure leaves the request in the outbox. |
 | Queue | Controller local storage keys `queue` (requests and receipts) and `queue.owner` (current controller) |
@@ -220,7 +245,7 @@ To test another Neovim, run `TENANT_EDITOR_TEST_NVIM=<path> node --test mods-loc
 
 ## What v0 leaves out
 
-- Remote spaces, Windows and macOS are outside the tested scope.
+- Remote spaces and Windows are outside the tested scope.
 - Neovim draws the text, command line, messages and completion popup. There is no native text grid or symbol path.
 - `pane.go` skips the editor. A space switch can briefly show the previous editor.
   Deleting a space leaves its editor running.

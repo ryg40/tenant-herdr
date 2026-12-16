@@ -88,17 +88,21 @@ without deriving an origin from the machine name:
 
    Before `page` runs on the remote machine, `probe <origin> <remote port>` on
    this computer checks `/healthz` of `servr` through the forward with
-   `Host: 127.0.0.1:<remote port>` and no page path or token. On Linux it
-   accepts a match only when the listening socket on the forward port belongs
-   to the current user (`/proc/net/tcp` and `/proc/net/tcp6`); where
-   `/proc/net/tcp` does not exist (macOS), it compares `/healthz` identity
-   facts (`port`, `pid`, `uid`, `schema`, sorted `modules`) without checking
-   the local socket owner. Only when those identity facts equal what `route`
-   saw on that machine does the panel ask that machine for the page grant and
-   open `<forward origin><path>#<session id>`. Because `servr` treats a
-   forwarded loopback request as local, a forward to `servr` needs one browser
-   login at `<forward origin>/login` (setting the session cookie on that
-   origin) before `servr` passes `/_walkr/compare/g/<hex>` to Walkr.
+   `Host: 127.0.0.1:<remote port>` and no page path or token. The reader checks
+   the local listener's owner with `/proc/net/tcp` and `/proc/net/tcp6` on Linux.
+   On a Mac, `/usr/sbin/lsof` must show a listener of the current user at
+   exactly each address of the forward. That protects the forward: macOS lets
+   no other normal user bind the same exact address and port. A wildcard
+   listener (`*`) does not count. So a forward named `localhost` needs both
+   `127.0.0.1` and `[::1]` listeners; `ssh -L` binds both by default.
+   If the reader cannot verify this, the panel asks for no grant.
+   The reader also compares the `/healthz` identity facts (`port`, `pid`, `uid`,
+   `schema`, sorted `modules`) with the facts from `route` on that machine.
+   Only a match lets the panel ask that machine for the page grant and
+   open `<forward origin><path>#<session id>`.
+   `servr` treats a forwarded loopback request as local. Log in once at
+   `<forward origin>/login` to set the session cookie for that origin.
+   Then `servr` passes `/_walkr/compare/g/<hex>` to Walkr.
 3. **Note:** otherwise no page opens and the row shows the cause (no public
    page and no forward, invalid forward setting, forward does not answer,
    forward reaches another server, invalid or refused servr config, or Walkr
@@ -319,12 +323,15 @@ records are ignored on read and not shown.
 
 ## Install
 
-Linux is Tier 1. macOS is supported next. Windows is not supported.
+Linux and macOS are supported. Windows is not supported.
 
 Install with `scripts/mods-local install` from this checkout: it copies each mod of
-`mods-local/` (`browser` only with `--with-browser`), the shared modules of `mods-local/_lib/`,
+`mods-local/`, the shared modules of `mods-local/_lib/`,
 the local themes and the missing layout templates into the app home (`~/.config/herdr-app` by
-default), and saves what it replaces for `scripts/mods-local rollback`. Close the app first,
+default), and saves what it replaces for `scripts/mods-local rollback`.
+The two right-rail panels `todo-panel` and `timeline-panel` come without a flag when a
+layout template needs them and their folder is missing. Otherwise, and for each later
+update, they need `--with-todo-panel` or `--with-timeline-panel`. Close the app first,
 and read `scripts/mods-local diff` before (it writes nothing).
 `scripts/mods-local --help` names the limits.
 

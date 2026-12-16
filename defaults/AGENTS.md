@@ -975,8 +975,12 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   see `chatMode` under “Props” in `mods/chat-pane/README.md`. The field
   shows only on the four chat themes; Claude Code gets it only while its
   `PermissionRequest` hook offers free text. Else use the options or the
-  terminal. Chat mode reads an agy terminal read-only: it sends nothing.
+  terminal. Chat mode reads an agy terminal read-only (automatic discovery needs Linux `/proc`): it sends nothing.
 <!-- HERDR-FORK: the Role models panel (mods-local/spaces-status/README.md). -->
+- Only the owner changes an account in the Role models panel. All spaces
+  on that computer use the new account for new panes in that family.
+  Running panes keep their accounts. See “Account dropdowns” in
+  `mods/spaces-status/README.md`. Agents must not call `herdr-role-set --active`.
 - For the model table rows and thinking levels that the Role models panel
   of `spaces-status` offers, see “What it does” in
   `mods/spaces-status/README.md`; for the red line that turns `Start` off,
@@ -986,16 +990,27 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   object `editor.features`. The `nvim-editor` mod applies them only when
   `enabled` is true (off by default). Use `nvim-editor.enable` or
   `nvim-editor.disable` to change that switch without opening Settings.
-  The fork binds `alt-shift-e` to `nvim-editor.toggle`, `alt-shift-f` to
-  `nvim-editor.focus`, `alt-shift-p` to `nvim-editor.pickr`, `alt-shift-s` to
-  `nvim-editor.send-now`, `alt-shift-q` to `nvim-editor.queue` and
-  `alt-shift-v` to `nvim-editor.preview`. The app keeps these shortcuts when the editor is off.
+  The fork binds `alt-shift-e` (`cmd-shift-e` on macOS) to `nvim-editor.toggle`,
+  `alt-shift-f` (`cmd-shift-j` on macOS) to `nvim-editor.focus`,
+  `alt-shift-p` (`cmd-shift-k` on macOS) to `nvim-editor.pickr`,
+  `alt-shift-s` (`cmd-shift-s` on macOS) to `nvim-editor.send-now`,
+  `alt-shift-q` (`cmd-shift-u` on macOS) to `nvim-editor.queue` and
+  `alt-shift-v` (`cmd-shift-v` on macOS) to `nvim-editor.preview`. The app keeps these shortcuts when the editor is off.
   Preview toggles between Neovim and rendered Markdown or HTML in the editor column.
   Preview shows unsaved buffers up to 1 MiB. A larger buffer gets a size warning.
   If Neovim is busy or the request fails, Preview shows a notice with the saved file
   (if readable within 1 MiB) or an error line.
   It needs the `editor-preview` block and the `preview` switch (on by default).
-  Settings > Editor does not list this switch yet. Changing another switch there restores its default.
+  Settings > Editor > File preview controls this switch. With native bars off, use `alt-shift-v` (`cmd-shift-v` on macOS).
+  Markdown follows the cursor line and supports heading links like `#name` and `other.md#name`.
+  Both keep your place across saves and Source until the space changes or another file gets a preview.
+  The focus command cannot target the hidden terminal during Preview.
+  In Preview, a link or tree click that shows Neovim leaves keyboard focus in the current pane.
+  For preview text up to 32 KiB, code blocks in known languages use editor colors.
+  Larger previews show plain code. On Linux, Preview allows local images inside the space folder,
+  or the file's folder for a file outside the space. If that folder is outside the home
+  folder, supported Markdown images stay links. On macOS, local Markdown images stay links
+  because the app's local image loader exists only on Linux. Preview starts no network request.
   For setup and layout requirements, see `mods/nvim-editor/README.md`.
 <!-- HERDR-FORK: the local mod artifacts (mods-local/artifacts/README.md). -->
 - When the mod `artifacts` is installed (from the source tree's
@@ -1142,11 +1157,14 @@ in init, `.track_focus(this.h).on_key_down((e, cx) => …)`, `this.h.focus()`.
 in `init`, attach `.track_scroll(this.scroll)`, then call
 `this.scroll.scroll_to_item(index)` to reveal a zero-based direct child with
 only the movement needed. Requests run once after layout; visible children stay put.
+A scrollable `TextView` takes the same handle but ignores `scroll_to_item`.
+Use `scroll_to_line` for Markdown source lines. HTML ignores line requests.
+Call `release()` when the view no longer needs the handle.
 Lazy lists: `list` and `uniform_list` come from `gpui-kit`, where `div` is;
 `v_virtual_list` and `h_virtual_list` come from `gpui-base`. They need a
 definite height from their container: a `flex_1()` chain with no explicit
 `h(n)` anywhere lays out at zero and draws nothing. `track_scroll` works on a
-plain scroll area and the virtual-list pair; `list` and `uniform_list` keep
+plain scroll area, a scrollable `TextView` and the virtual-list pair; `list` and `uniform_list` keep
 their own position, so pair a `Scrollbar` of the same id instead.
 `.on_drop((event, cx) => …)` on a plain layout element receives external files as
 `event.paths` (absolute paths).
@@ -1189,26 +1207,23 @@ colors such as `{ link: theme().ansi4, heading_color: theme().ansi3 }` and
 pixel sizes such as `paragraph_gap: 8`, `heading_sizes: [16, 14.5]`,
 `code_block_radius: 3`. An omitted or `null` field keeps the theme's value; an
 unknown field or a bad value throws a `TypeError`.
-<!-- HERDR-FORK: the `web` element of a `servo` build (src/web/element.rs). -->
-A build with the `servo` feature (Linux) adds `WebPage(url, folder?)` and
-`Web(page)` to `gpui-component`: a web page in a block. It loads `http:`,
-`https:`, `data:` and `blob:` addresses, exact `about:blank` and
-`about:srcdoc`, and `file:` only inside `folder`, an existing folder in the
-home folder or the app's home (symlinks followed); any other address is
-refused: `navigate` returns false and `error()` says why. No window opens: a page's `window.open` or
-`target=_blank` link loads in the same page when its address is allowed.
-Nothing is downloaded. `refused()` names the page's last refusal:
-`{ kind: "navigation" | "new-window", scheme, count }`. Sites' cookies and
-storage stay in `web-profile/` of the app's home, made at the first page,
-private to the user and used by one app at a time. A native page lives
-until the mod copy that first shows it ends (a save, another layout, a
-removed block or its closed window) or the last reference to its `WebPage`
-goes: a mod that only drops its variable while an element still draws the
-page does not end it at once.
-While no block draws it (a hidden block, another tab) Servo draws no frame
-of it; shown again, it draws its last frame, then current ones. A browser mod built on
-it (a bar with back, forward, reload, the address and the title) is in the
-source tree's `mods-local/browser/`; it is not shipped.
+With `.scrollable(true).track_scroll(this.scroll)`, both formats keep the first visible block and offset across new ids, time away and temporary empty text.
+HTML tracks blocks inside containers. Edits keep the block or a same-kind replacement in its place.
+Otherwise expect a nearby surviving block or the start.
+For Markdown, `this.scroll.scroll_to_line(line, "visible")` takes a one-based source line.
+The default, `"visible"`, leaves a fully visible line in place after layout. Otherwise it aligns the line as high as possible.
+Use `"top"` to align every time. Only the last request runs. It expires after three seconds without parsed text.
+Both formats offer two options, off by default:
+- `code_highlight(value?: boolean)` uses the editor colors for code blocks
+  with a known language. Call it without an argument to turn it on.
+- `local_images(base: string, root?: string)` enables local images on Linux.
+  Use absolute folders. Relative targets resolve from `base`; `root` defaults to `base`.
+  Absolute paths and `file:` URLs with no host or with `localhost` also work.
+  The loader drops the query and fragment, then decodes percent escapes once.
+  The file system resolves symbolic links and `..` in path order. The real file must
+  stay under the opened `root` directory, inside the user's home and the script's read grant.
+  Only regular files up to 8 MiB qualify. The loader refuses SVG file references
+  and raster images above 16,777,216 pixels. Remote images still need an HTTP(S) GET grant.
 
 ### The `herdr` module
 
@@ -1255,8 +1270,7 @@ All of it is in `herdr.d.ts`. In short:
 - Limits of `runResult` that stay: a command that a mod started with it still
   runs when the mod closes or reloads before the window takes the request (as
   with `run`). The promise can stay open when the window goes away with the
-  request in its queue. For `mods-local/browser/`, `"handled"` means that the
-  view got the link, not that the page loaded.
+  request in its queue.
 - Overlays: `openOverlay({ mod, props, kind: "dialog" | "popup" | "window", width, height, at, frame })`
   returns an id; the mod gets `props().overlay` and closes itself with
   `closeOverlay(id)`; Esc closes the top dialog or popup. `frame: "none"`
@@ -1311,7 +1325,8 @@ All of it is in `herdr.d.ts`. In short:
   sees it; setting re-renders all), `nextCommand()` (key commands for this
   mod: `cx.spawn(async (cx) => { for (;;) { const c = await nextCommand(); …; cx.notify(); } })`).
 
-Mods are trusted code: commands and network access (including `fetch`) are unrestricted.
+Mods are trusted code. Commands are unrestricted. Network access (including `fetch`)
+is unrestricted except for `nvim-editor`, which has no network grant.
 Other built-ins: `localStorage` (shared by mod and props), `console.log`, `fetch`,
 `import * as fs from "fs/promises"` (read in home, write under `~/.config/herdr-app`).
 

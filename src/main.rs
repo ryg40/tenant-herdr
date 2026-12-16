@@ -4,8 +4,6 @@
 mod badge;
 mod bench;
 mod commands;
-// HERDR-FORK: the catalog of mod components (the `web` element with `servo`).
-mod components;
 mod control;
 mod core_bin;
 mod files;
@@ -45,9 +43,6 @@ mod update_notes;
 mod vt;
 mod win32_keys;
 mod window;
-// HERDR-FORK: Servo, the web engine of the `servo` feature (Linux).
-#[cfg(all(target_os = "linux", feature = "servo"))]
-mod web;
 
 use gpui::*;
 
@@ -100,9 +95,6 @@ fn link_check_path(args: &[String]) -> Option<&std::path::Path> {
 }
 
 fn main() {
-    // HERDR-FORK: before any TLS client; see src/web/mod.rs.
-    #[cfg(all(target_os = "linux", feature = "servo"))]
-    web::install_crypto_provider();
     let args: Vec<String> = std::env::args().collect();
     #[cfg(target_os = "macos")]
     macos_check::startup(&args);
@@ -127,8 +119,7 @@ fn main() {
                 }
             }
         }
-        // HERDR-FORK: the app's component catalog, so `check` knows the `web` element.
-        gpui_shell::host::main_with_components(components::catalog());
+        gpui_shell::host::main_with_components(gpui_shell::FrozenComponentRegistry::default());
         return;
     }
     if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
@@ -141,10 +132,6 @@ fn main() {
         None => {}
         Some("-h" | "--help" | "help") => return print!("{HELP}"),
         Some("--skill") => return print!("{}", include_str!("SKILL.md")),
-        // HERDR-FORK: a Servo build names the Servo it links.
-        #[cfg(all(target_os = "linux", feature = "servo"))]
-        Some("-V" | "--version" | "version") => return println!("herdr-app {} ({})", env!("CARGO_PKG_VERSION"), web::version()),
-        #[cfg(not(all(target_os = "linux", feature = "servo")))]
         Some("-V" | "--version" | "version") => return println!("herdr-app {}", env!("CARGO_PKG_VERSION")),
         Some(other) => {
             eprint!("herdr-app: unknown argument {other:?}\n\n{HELP}");
@@ -246,9 +233,6 @@ fn main() {
                 Err(need) => setup::open(need, requests, cx),
             }
         });
-    // HERDR-FORK: Servo ends on its own thread, waited for at most 2 s (src/web/engine.rs).
-    #[cfg(all(target_os = "linux", feature = "servo"))]
-    web::engine::finish();
 }
 
 /// The main window, on a connected core.

@@ -60,8 +60,17 @@ try:
 except ImportError:  # no file locks here: the hook writes nothing
     fcntl = None
 
+# The clock of the order, the same for every process since the boot: CLOCK_MONOTONIC. On Linux it
+# is the clock of time.monotonic(); on macOS that one starts at 0 in each Python 3.9 process.
+_CLOCK = getattr(time, "CLOCK_MONOTONIC", None)
+
+
+def clock():
+    return time.clock_gettime(_CLOCK) if _CLOCK is not None else time.monotonic()
+
+
 # The start of this run: its place in the order of the hook's events, taken before any slow step.
-STARTED = time.monotonic()
+STARTED = clock()
 # The boot of this computer as this run sees it: order times of another boot do not compare.
 BOOT = time.time() - STARTED
 
@@ -101,7 +110,7 @@ def agent_tty():
     """The terminal device of the Claude Code process that runs this hook, or None (also after the deadline)."""
     pid = os.getppid()
     for _ in range(MAX_PARENTS):
-        left = END - time.monotonic()
+        left = END - clock()
         if pid <= 1 or left <= 0:
             return None
         info = process(pid, left)
@@ -153,7 +162,7 @@ def take_turn(path):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd
         except BlockingIOError:
-            if time.monotonic() >= END:
+            if clock() >= END:
                 os.close(fd)
                 return None
             time.sleep(0.01)
@@ -223,7 +232,7 @@ def report(fd, tty, fields, event, session):
     if last is False:
         # The last event is unknown. A mark of now: every run that started before it (the one that
         # wrote the note too) writes nothing, and the next events report again.
-        write_note(fd, {"t": time.monotonic(), "boot": BOOT, "event": None, "session": None})
+        write_note(fd, {"t": clock(), "boot": BOOT, "event": None, "session": None})
         return False
     if newer_wrote(last, event, session):
         return True

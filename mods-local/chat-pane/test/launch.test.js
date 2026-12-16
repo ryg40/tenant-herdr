@@ -309,6 +309,19 @@ test("a Claude Code first Send passes the session hook with --settings before --
   }
 });
 
+test("claude-session.py orders the runs of its hook by one clock of all processes: a later run starts later", () => {
+  // A run writes nothing over the record of an event that started after it. On macOS, Python 3.9
+  // starts time.monotonic() at 0 in each process: a later run there could count as earlier.
+  const hook = path.join(import.meta.dirname, "..", "claude-session.py");
+  const started = () => Number(execFileSync("python3", ["-I", "-c",
+    "import importlib.util, sys; s = importlib.util.spec_from_file_location('hook', sys.argv[1]); "
+    + "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(repr(m.STARTED))", hook], { encoding: "utf8" }));
+  const first = started();
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+  const second = started();
+  assert.ok(second - first >= 0.15, `${first} then ${second}`);
+});
+
 test("a Claude Code first Send starts nothing when claude-session.py is not on the machine of the space", async () => {
   // The two machines differ: the file is only on the other one, so a check on the wrong machine finds it.
   const local = "/app-home/mods/chat-pane/claude-session.py";
@@ -617,7 +630,9 @@ test("an image draft opens during a save and preserves both sends after the old 
   const next = Promise.withResolvers();
   let pane = "old";
   const images = createImageStore({ exec: (bin, args) => {
-    if (args[4] === "sent" && args.length > 5) {
+    // A write of the sent record: its arguments after the app home (Linux script or macOS program).
+    const at = args.indexOf(home);
+    if (args[at + 1] === "sent" && args.length > at + 2) {
       if (pane === "old") {
         abandoned.resolve(() => run(bin, args));
         return new Promise(() => {}); // Closing the pane cancels the reply, not necessarily the command.
@@ -626,7 +641,8 @@ test("an image draft opens during a save and preserves both sends after the old 
     }
     return run(bin, args);
   } });
-  await images.open(home);
+  // Without a folder no write starts, and the wait below would never end.
+  assert.ok((await images.open(home)).dir, "the folder opens");
   images.endSent(images.beginSent({ terminal: "t1", text: "earlier" }), true);
   const finishOldWrite = await abandoned.promise;
   pane = "new";

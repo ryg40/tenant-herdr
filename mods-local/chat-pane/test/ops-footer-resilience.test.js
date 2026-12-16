@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,7 +55,7 @@ test("damaged ops-footer settings and damaged cache files do not break the chat 
   writeFileSync(path.join(cacheDir, "antigravity-usage.json"), "not json at all\0\xff");
   writeFileSync(path.join(cacheDir, "usage.json"), JSON.stringify({
     at: now - 60_000,
-    limits: [{ kind: "session", percent: 25, resets_at: new Date(now + 3_600_000).toISOString() }],
+    limits: [{ kind: "weekly_all", percent: 25, resets_at: new Date(now + 3_600_000).toISOString() }],
   }));
   const agyBadPath = path.join(cacheDir, "agy-session-conv1.json");
   writeFileSync(agyBadPath, '{"context_window_size": NaN, "broken');
@@ -90,7 +90,8 @@ test("damaged ops-footer settings and damaged cache files do not break the chat 
 });
 
 test("chat footer reads Claude slot 3 with active 3 and survives damaged slot 3 files", (t) => {
-  const scratch = mkdtempSync(path.join(os.tmpdir(), "chat-ops-footer-claude3-"));
+  // The preferences reader hides the numbered meters if HOME contains a link such as /var on macOS.
+  const scratch = mkdtempSync(path.join(realpathSync(os.tmpdir()), "chat-ops-footer-claude3-"));
   t.after(() => rmSync(scratch, { recursive: true, force: true }));
 
   const storeDir = path.join(scratch, ".local/state/claude-accounts");
@@ -104,19 +105,19 @@ test("chat footer reads Claude slot 3 with active 3 and survives damaged slot 3 
   writeFileSync(path.join(storeDir, "state.json"), JSON.stringify({ active: "3" }));
   writeFileSync(path.join(cacheDir, "usage-1.json"), JSON.stringify({
     at: now - 120_000,
-    limits: [{ kind: "session", percent: 10, resets_at: resetIso }],
+    limits: [{ kind: "weekly_all", percent: 10, resets_at: resetIso }],
   }));
   writeFileSync(path.join(cacheDir, "usage-2.json"), JSON.stringify({
     at: now - 120_000,
-    limits: [{ kind: "session", percent: 20, resets_at: resetIso }],
+    limits: [{ kind: "weekly_all", percent: 20, resets_at: resetIso }],
   }));
   writeFileSync(path.join(cacheDir, "usage-3.json"), JSON.stringify({
     at: now - 120_000,
-    limits: [{ kind: "session", percent: 30, resets_at: resetIso }],
+    limits: [{ kind: "weekly_all", percent: 30, resets_at: resetIso }],
   }));
   writeFileSync(path.join(cacheDir, "rate-limits-3.json"), JSON.stringify({
     at: now - 30_000,
-    limits: { five_hour: { used_percentage: 35, resets_at: resetSec } },
+    limits: { seven_day: { used_percentage: 35, resets_at: resetSec } },
   }));
 
   const stdout = execFileSync("python3", ["-I", READER_PATH], {

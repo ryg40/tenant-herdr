@@ -28,9 +28,9 @@ and its chat mode share one 30 px header bar and flip between each other in one 
 
 - Command: `flat-tabs.toggle-chat` (toggles chat mode on the focused live agent pane, falling back
   to the active space's set coordinator when the focused tab has no agent pane).
-- Default key: `ctrl-shift-m`. `scripts/mods-local install` adds `"ctrl-shift-m":
-  "flat-tabs.toggle-chat"` to `"global"` in `keys.json` when `keys.json` exists and neither that
-  key nor that command is bound there; it never changes or removes an existing binding.
+- Default key: `cmd-shift-m` on a Mac and `ctrl-shift-m` on Linux. For a custom `keys.json`,
+  `scripts/mods-local install` adds the binding to `global` only if neither the key nor
+  `flat-tabs.toggle-chat` already has a binding there.
 
 ## Limits
 

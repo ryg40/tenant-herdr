@@ -37,6 +37,13 @@ test("a space on another machine, an empty id and a value that is no id have no 
   }
 });
 
+test("on macOS the socket folder is the one that scripts/nvim-editor uses, and the longest socket path fits there", () => {
+  const roots = editorRoots({ appHome: APP, home: "/Users/u", xdg: { runtimeDir: "/var/folders/x/T", uid: "4294967294", system: "Darwin" } });
+  assert.equal(roots.runtime, "/tmp/tenant-herdr-nvim-4294967294");
+  const socket = editorPaths(roots, "x".repeat(5000)).socket;
+  assert.ok(Buffer.byteLength(socket) <= 103, socket);
+});
+
 test("a folder of the environment counts only as an absolute path", () => {
   for (const bad of ["", "relative", "../run", null, undefined, "/run\n/evil"]) {
     const roots = editorRoots({ appHome: "/app", home: "/home/u", xdg: { runtimeDir: bad, stateHome: bad, dataHome: bad, uid: "1000" } });

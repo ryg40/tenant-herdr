@@ -1299,13 +1299,39 @@ def check_listener_tables(tcp4_text, tcp6_text, host, port, expected_uid):
     return "ok" if all(uid == expected_uid for uid in uids) else "refused"
 
 
+def mac_listener_owner_state(host, port):
+    """On a Mac, netstat shows no TCP table to a program that is not from Apple, such as this app,
+    and lsof shows only the sockets of the current user. So each address that `host` names
+    (`localhost`: both) needs a listener of this user at exactly that address; a wildcard does not
+    count. XNU refuses another non-root user a bind to the exact address and port that our socket
+    holds, also with SO_REUSEADDR or SO_REUSEPORT (in_pcbbind, in6_pcbbind), and a connection
+    takes the listener of its exact address before a wildcard one (in_pcblookup_hash)."""
+    import subprocess
+
+    need = {"127.0.0.1": ("127.0.0.1",), "[::1]": ("[::1]",), "localhost": ("127.0.0.1", "[::1]")}.get(host)
+    try:
+        result = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpufn"],
+                                capture_output=True, timeout=2, text=True)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return "refused"
+    data = result.stdout
+    if result.returncode == 1 and not data and not result.stderr:
+        return "none"
+    # Each process (p) must be this user (u) and name at least one file (f) with an address (n).
+    if (need is None or result.returncode or result.stderr
+            or not re.fullmatch(rf"(?:p[0-9]+\nu{os.getuid()}\n(?:f[0-9]+\nn[^\n]+\n)+)+", data)):
+        return "refused"
+    names = re.findall(r"^n(.+)$", data, re.M)
+    return "ok" if all(f"{ip}:{port}" in names for ip in need) else "refused"
+
+
 def listener_owner_state(host, port):
-    """On Linux (/proc/net/tcp), returns 'ok', 'none', or 'refused'; where /proc/net/tcp does not exist (macOS), 'skip'."""
+    """Only a verified listener may receive a page grant, even when /healthz matches."""
+    if sys.platform == "darwin":
+        return mac_listener_owner_state(host, port)
     try:
         tcp4 = read_proc_file(PROC_TCP)
-    except FileNotFoundError:
-        return "refused" if sys.platform.startswith("linux") else "skip"
-    except Refused:
+    except (FileNotFoundError, Refused):
         return "refused"
     if not hasattr(os, "getuid"):
         return "refused"
@@ -1362,8 +1388,8 @@ def route_info(http_seconds=PAGE_HTTP_SECONDS):
 def probe_forward(origin, remote_port_text, http_seconds=PAGE_HTTP_SECONDS):
     """Asks `/healthz` through a loopback forward `origin` with
     `Host: 127.0.0.1:<remote_port>`, sending no token and no page path, and returns
-    `{"identity": ...}` or `{"none": reason}`. On Linux, accepts a match only when
-    every listening socket on the forward port belongs to the current user."""
+    `{"identity": ...}` or `{"none": reason}`. Accepts a match only when
+    listener_owner_state proves that the forward listener belongs to the current user."""
     if not isinstance(origin, str) or not isinstance(remote_port_text, str):
         return {"none": "invalid"}
     match = LOOPBACK_ORIGIN.match(origin)
@@ -1384,7 +1410,7 @@ def probe_forward(origin, remote_port_text, http_seconds=PAGE_HTTP_SECONDS):
     if status == 200 and body is not None:
         found = servr_identity_from(body, remote_port)
         if found is not None:
-            if listener_owner_state(host, forward_port) not in ("ok", "skip"):
+            if listener_owner_state(host, forward_port) != "ok":
                 return {"none": "refused"}
             return {"identity": found}
     return {"none": "server"}

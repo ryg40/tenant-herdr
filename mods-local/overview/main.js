@@ -11,8 +11,9 @@
 //   "hosts"  the Hosts component of the left rail: a card for each machine, with its agents, CPU,
 //            memory and ports.
 // Agents, spaces and panes come from the herdr module, CPU and memory from /proc through
-// readTextFile (as the sysstat mod reads them), ports from the shared state "live-ports". The one
-// program it runs is `hc read`, for the last screen lines of a blocked agent (excerpt.js).
+// readTextFile on Linux (proc.js) or from sysctl, vm_stat and iostat through exec on macOS
+// (macos.js), ports from the shared state "live-ports". `hc read` reads the last screen lines of
+// a blocked agent (excerpt.js).
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { agents, terminals, panes, spaces, machines, layout, props, run, theme, shared, setShared, settings, readTextFile, checking, notify, exec } from "herdr";
@@ -20,6 +21,7 @@ import { rowsOf, sections, track, withSince, age, sectionOf, readChanged } from 
 import { toRead, readArgs, excerptOf, excerptLines, current, SCREEN_MS, READ_TIMEOUT } from "./excerpt.js";
 import { hostList, hostLabel, hostKey, agentsLine } from "./hosts.js";
 import { cpuTimes, cpuPercent, memory } from "./proc.js";
+import { MAC_STATS_SCRIPT, MAC_TIMEOUT_MS, parseMacStats, missingShError } from "./macos.js";
 import { PANEL_ID, pathTo, panelBlock, hostsBlock, isShown, anyShown, toggle, closeOwn, closeOnFocus, narrowSidebar, panelInSidebar, entryClick, unfoldWidth, ownPanel, fitCommand, listsNeed } from "./rail.js";
 import { SAMPLE } from "./sample.js";
 import { isHairline, HAIRLINE_SHAPES as S } from "../_lib/look.js";
@@ -89,6 +91,28 @@ const zoomOf = () => {
 const designed = (px) => px / zoomOf();
 const own = (name) => `mods/${MOD}/${name}.svg`;
 const chrome = (name) => `mods/workspace-chrome/${name}.svg`;
+
+// Memory usage percentage (0..100), or null when unknown or invalid.
+const memPercent = (mem) => (
+  mem && typeof mem.used === "number" && typeof mem.total === "number"
+    && Number.isFinite(mem.used) && Number.isFinite(mem.total) && mem.total > 0
+    ? Math.max(0, Math.min(100, (100 * mem.used) / mem.total))
+    : null
+);
+
+// Clears a machine's cached path and readings on disconnect/reconnect so it is probed fresh next
+// time, and bumps `epoch` so any earlier in-flight read drops its stale result.
+function resetHost(st) {
+  const had = st.cpu !== null || st.mem !== null || st.source !== null || st.prev !== null || st.error;
+  st.prev = null;
+  st.at = 0;
+  st.cpu = null;
+  st.mem = null;
+  st.error = false;
+  st.source = null;
+  st.epoch += 1;
+  return had;
+}
 
 // The head line's indicators, in the earlier app's order; each is left out at zero.
 const STATS = [
@@ -183,17 +207,87 @@ export default class Overview extends View {
   }
 
   readAll(now, cx) {
-    // Hidden, a view reads nothing: no screen without a shown panel block, no /proc without a shown
-    // Hosts block. Any shown block of the view counts, not only the first: no copy can tell which
-    // block is its own.
+    // Hidden, a view reads nothing: no screen without a shown panel block, no host stats without a
+    // shown Hosts block. Any shown block of the view counts, not only the first: no copy can tell
+    // which block is its own.
     const tree = layout();
     if (anyShown(tree, panelBlock(MOD))) this.readScreens(now, cx);
-    if (!anyShown(tree, hostsBlock(MOD))) return;
-    if (now - this.hub.lastRead < READ_MS) return;
+    const hostsShown = anyShown(tree, hostsBlock(MOD));
+    const hasLoad = Object.keys(this.hub.load).length > 0;
+    const due = hostsShown && now - this.hub.lastRead >= READ_MS;
+    if (!due) {
+      // Even between read ticks or while Hosts is hidden, track link drops/reconnects so a
+      // reconnected machine is probed again instead of keeping a stale path.
+      if (hasLoad) this.syncMachineLinks(machines(), cx);
+      return;
+    }
     this.hub.lastRead = now;
     const list = spaces();
-    for (const h of hostList({ spaces: list, rows: rowsOf({ agents: agents(), spaces: list }), machines: machines() })) {
-      if (h.link !== "unavailable") this.read(h.machine, now, cx);
+    const machineList = machines();
+    const hosts = hostList({ spaces: list, rows: rowsOf({ agents: agents(), spaces: list }), machines: machineList });
+    this.syncHostList(machineList, hosts, cx);
+    for (const h of hosts) {
+      if (h.link !== "unavailable") {
+        const listed = machineList.some((m) => (m?.name ?? null) === h.machine);
+        this.read(h.machine, h.link, listed, now, cx);
+      }
+    }
+  }
+
+  // Watches machines() for disconnects ("unavailable"), reconnects ("ready" -> "loading"), or
+  // removal of a previously listed machine, and resets its remembered path.
+  syncMachineLinks(machineList, cx) {
+    const byKey = new Map();
+    for (const m of Array.isArray(machineList) ? machineList : []) {
+      byKey.set(hostKey(m?.name ?? null), m?.layout ?? null);
+    }
+    let changed = false;
+    for (const [key, st] of Object.entries(this.hub.load)) {
+      if (byKey.has(key)) {
+        const next = byKey.get(key);
+        if (next === "unavailable" || (st.link === "ready" && next === "loading")) {
+          if (resetHost(st)) changed = true;
+        }
+        st.link = next;
+        st.listed = true;
+      } else if (st.listed) {
+        if (resetHost(st)) changed = true;
+        st.link = null;
+        st.listed = false;
+      }
+    }
+    if (changed) {
+      this.hub.version++;
+      cx.notify();
+    }
+  }
+
+  // Syncs cached host entries against the full current host list: resets disconnected/reconnecting
+  // machines and drops machines that left the list.
+  syncHostList(machineList, hosts, cx) {
+    this.syncMachineLinks(machineList, cx);
+    const present = new Set(hosts.map((h) => h.key));
+    let changed = false;
+    for (const [key, st] of Object.entries(this.hub.load)) {
+      if (present.has(key)) continue;
+      if (resetHost(st)) changed = true;
+      if (!st.busy) delete this.hub.load[key];
+      else {
+        st.link = null;
+        st.listed = false;
+      }
+    }
+    for (const h of hosts) {
+      const st = this.hub.load[h.key];
+      if (!st) continue;
+      if (h.link === "unavailable" || (st.link === "ready" && h.link === "loading")) {
+        if (resetHost(st)) changed = true;
+      }
+      st.link = h.link;
+    }
+    if (changed) {
+      this.hub.version++;
+      cx.notify();
     }
   }
 
@@ -217,32 +311,93 @@ export default class Overview extends View {
     if (this.hub?.owner === this) this.hub.owner = null;
   }
 
-  read(machine, now, cx) {
-    const st = (this.hub.load[hostKey(machine)] ??= { prev: null, at: 0, cpu: null, mem: null, error: false, busy: null });
-    // One /proc read per machine at a time in this hub: a read starts only when the machine has no
+  read(machine, link, listed, now, cx) {
+    const st = (this.hub.load[hostKey(machine)] ??= {
+      prev: null, at: 0, cpu: null, mem: null, error: false,
+      busy: null, source: null, link, listed, epoch: 0,
+    });
+    st.link = link;
+    st.listed = listed;
+    // A temporary failure can look like an unsupported host. Probe again after a minute.
+    if (st.source === "none") {
+      if (now - st.at < 60_000) return;
+      st.source = null;
+    }
+    // One host read per machine at a time in this hub: a read starts only when the machine has no
     // mark, or a mark older than HOST_READ_MS, which counts as ended (a heuristic: see there).
     if (st.busy && now - st.busy.at < HOST_READ_MS) return;
-    const token = { at: now };
+    const epoch = st.epoch;
+    const source = st.source;
+    const token = { at: now, epoch };
     st.busy = token;
     cx.spawn(async (cx) => {
-      const file = (path) => readTextFile(path, { on: machine }).catch(() => null);
-      const [stat, info] = await Promise.all([file("/proc/stat"), file("/proc/meminfo")]);
-      // An old read never writes over a newer reading: a read writes only while its token is
-      // still the machine's mark; else it drops its reading.
-      if (st.busy !== token) return;
-      st.busy = null;
-      const times = cpuTimes(stat);
-      // performance.now(), as the read interval: a wall clock set back does not make an old
-      // reading look recent.
-      const at = performance.now();
-      st.cpu = cpuPercent(at - st.at <= STALE_MS ? st.prev : null, times);
-      st.prev = times;
-      st.at = at;
-      st.mem = memory(info);
-      st.error = !times && !st.mem;
+      try {
+        // An old or pre-reconnect read never writes over a newer reading.
+        const fresh = () => st.busy === token && st.epoch === epoch;
+        if (source === "macos") {
+          await this.readMac(machine, st, fresh, cx);
+          return;
+        }
+        // Linux path (and first probe): plain /proc reads with no extra process on Linux. Keep
+        // missing files (resolved null) distinct from transport errors (rejected), so a read error
+        // on Linux never launches a macOS command.
+        const file = (path) => readTextFile(path, { on: machine })
+          .then((text) => ({ ok: true, text }), () => ({ ok: false, text: null }));
+        const [stat, info] = await Promise.all([file("/proc/stat"), file("/proc/meminfo")]);
+        if (!fresh()) return;
+        if (source === null && stat.ok && info.ok && stat.text === null && info.text === null) {
+          // Neither /proc/stat nor /proc/meminfo exists on this machine: probe macOS commands.
+          await this.readMac(machine, st, fresh, cx);
+          return;
+        }
+        if (typeof stat.text === "string" || typeof info.text === "string") {
+          st.source = "proc";
+        }
+        const times = cpuTimes(stat.text);
+        // performance.now(), as the read interval: a wall clock set back does not make an old
+        // reading look recent.
+        const at = performance.now();
+        st.cpu = cpuPercent(at - st.at <= STALE_MS ? st.prev : null, times);
+        st.prev = times;
+        st.at = at;
+        st.mem = memory(info.text);
+        st.error = !times && !st.mem;
+        this.hub.version++;
+        cx.notify();
+      } finally {
+        if (st.busy === token) st.busy = null;
+      }
+    });
+  }
+
+  // One bounded macOS stats call through exec (locally or `{ on: machine }` remotely).
+  async readMac(machine, st, fresh, cx) {
+    const opts = machine ? { timeout: MAC_TIMEOUT_MS, on: machine } : { timeout: MAC_TIMEOUT_MS };
+    let parsed;
+    try {
+      parsed = parseMacStats(await exec("sh", ["-c", MAC_STATS_SCRIPT], opts));
+    } catch (err) {
+      if (!fresh()) return;
+      if (st.source === null && missingShError(err)) st.source = "none";
+      st.at = performance.now();
+      st.cpu = null;
+      st.mem = null;
+      st.prev = null;
+      st.error = true;
       this.hub.version++;
       cx.notify();
-    });
+      return;
+    }
+    if (!fresh()) return;
+    if (parsed.darwin === true) st.source = "macos";
+    else if (parsed.darwin === false) st.source = st.source === "macos" ? null : "none";
+    st.cpu = parsed.cpu;
+    st.mem = parsed.mem;
+    st.prev = null;
+    st.at = performance.now();
+    st.error = parsed.cpu === null && parsed.mem === null;
+    this.hub.version++;
+    cx.notify();
   }
 
   // Drops the excerpts whose agent left the blocked spell of their read and the read times of 5 s
@@ -750,8 +905,8 @@ export default class Overview extends View {
   hostIcon(ctx, h, st) {
     const { t, hairline } = ctx;
     const link = this.linkColor(t, h, hairline);
-    const mem = st?.mem ? (100 * st.mem.used) / st.mem.total : null;
-    const pct = (label, v) => (v === null || v === undefined ? "" : ` · ${label} ${Math.round(v)}%`);
+    const mem = memPercent(st?.mem);
+    const pct = (label, v) => (typeof v === "number" && Number.isFinite(v) ? ` · ${label} ${Math.round(v)}%` : "");
     const tip = `${h.label} · ${this.hostLine(h)}${h.link === "unavailable" ? "" : `${pct("CPU", st?.cpu)}${pct("MEM", mem)}`}`;
     return div().id(`host-icon-${h.key || "local"}`).relative().size(28).flex_none().flex().items_center().justify_center()
       .rounded(hairline ? S.radius.control : 8).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -772,7 +927,7 @@ export default class Overview extends View {
     const { t, mono, hairline } = ctx;
     const link = this.linkColor(t, h, hairline);
     const line = this.hostLine(h);
-    const mem = st?.mem ? (100 * st.mem.used) / st.mem.total : null;
+    const mem = memPercent(st?.mem);
     if (hairline) {
       const chip = (text) => div().max_w_full().px(6).h(18).flex().items_center().rounded(S.radius.chip).border_1().border_color(t.border).font_family(mono).text_size(10.5).text_color(t.muted).child(div().min_w(0).truncate().child(text));
       return v_flex().id(`host-${h.key || "local"}`).flex_none().min_w(0).overflow_hidden().p(8).gap(5).rounded(S.radius.card).bg(t.surface).border_1().border_color(t.border)
@@ -800,20 +955,24 @@ export default class Overview extends View {
   }
 
   // A bar from 0 to 100 %: the accent, the blocked color from 90 % (as sysstat colors its figures).
+  // Unknown values keep the fixed label width, full empty track and right-aligned "—" so rows and
+  // cards stay aligned in both hairline and pill themes.
   meter(ctx, label, pct) {
     const { t, mono, hairline } = ctx;
-    const hot = pct !== null && pct >= 90;
+    const known = typeof pct === "number" && Number.isFinite(pct);
+    const clamped = known ? Math.max(0, Math.min(100, Math.round(pct))) : null;
+    const hot = known && pct >= 90;
     if (hairline) {
-      return h_flex().gap(S.gap).items_center().text_size(S.fontSize.small).font_family(mono)
-        .child(div().w(28).flex_none().text_color(t.dim).child(label))
-        .child(div().flex_1().h(S.progress).rounded(S.radius.panel).bg(t.border).overflow_hidden()
-          .when(pct !== null, (el) => el.child(div().h_full().rounded(S.radius.panel).bg(hot ? t.blocked : t.foreground).w(`${Math.max(2, Math.min(100, Math.round(pct)))}%`))))
-        .child(div().w(34).flex_none().text_right().text_color(hot ? t.blocked : t.muted).child(pct === null ? "—" : `${Math.round(pct)}%`));
+      return h_flex().min_w(0).gap(S.gap).items_center().text_size(S.fontSize.small).font_family(mono)
+        .child(div().w(28).flex_none().whitespace_nowrap().text_color(t.dim).child(label))
+        .child(div().flex_1().min_w(0).h(S.progress).rounded(S.radius.panel).bg(t.border).overflow_hidden()
+          .when(known, (el) => el.child(div().h_full().rounded(S.radius.panel).bg(hot ? t.blocked : t.foreground).w(`${Math.max(2, clamped)}%`))))
+        .child(div().w(34).flex_none().whitespace_nowrap().text_right().text_color(hot ? t.blocked : known ? t.muted : t.dim).child(known ? `${clamped}%` : "—"));
     }
-    return h_flex().gap(8).items_center().text_size(10.5).font_family(mono)
-      .child(div().w(30).flex_none().text_color(t.dim).child(label))
-      .child(div().flex_1().h(5).rounded_full().bg(t.raised).overflow_hidden()
-        .when(pct !== null, (el) => el.child(div().h_full().rounded_full().bg(hot ? t.blocked : t.accent).w(`${Math.max(2, Math.min(100, Math.round(pct)))}%`))))
-      .child(div().w(34).flex_none().text_right().text_color(hot ? t.blocked : t.ansi6).child(pct === null ? "—" : `${Math.round(pct)}%`));
+    return h_flex().min_w(0).gap(8).items_center().text_size(10.5).font_family(mono)
+      .child(div().w(30).flex_none().whitespace_nowrap().text_color(t.dim).child(label))
+      .child(div().flex_1().min_w(0).h(5).rounded_full().bg(t.raised).overflow_hidden()
+        .when(known, (el) => el.child(div().h_full().rounded_full().bg(hot ? t.blocked : t.accent).w(`${Math.max(2, clamped)}%`))))
+      .child(div().w(34).flex_none().whitespace_nowrap().text_right().text_color(hot ? t.blocked : known ? t.ansi6 : t.dim).child(known ? `${clamped}%` : "—"));
   }
 }

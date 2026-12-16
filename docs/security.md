@@ -15,19 +15,6 @@ The producer port of the `owner-rail` mod on the loopback address has no authent
 Use it on a single-user machine only.
 Another local process that takes the port first can show a false card and read the typed answer.
 
-## Web pages
-
-The `servo` build feature is optional, Linux only and off by default. A default build has no web element.
-In a `servo` build, the web engine runs inside the app process.
-A page can load `http:` and `https:` addresses, also on loopback and in private networks: there is no address filter.
-So a page can send a request to a local service.
-The service can refuse a request by its `Origin` header, but some requests carry none.
-If page script can read the answer is another question: a request can have an effect when script cannot read the answer.
-A local HTML file that you open may read its own folder through `file:` and send it out through `https:`.
-The `browser` mod is installed only with `--with-browser`.
-It loads an `http:` or `https:` link that you Ctrl-click in a terminal only when the layout names `browser` in `link_handlers` and a browser view is shown.
-Herdr adds that name itself, one time, to a personal layout that is open (not to a shipped layout), when it can save that layout.
-
 ## What stays on disk
 
 The default app home is `~/.config/herdr-app`, including on macOS and Windows (under your user home).

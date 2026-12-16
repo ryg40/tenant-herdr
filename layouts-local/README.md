@@ -48,19 +48,22 @@ No mod edits a layout file. The app still saves click state (see below), and mod
 ## Install
 
 Install with `scripts/mods-local install` from this checkout: it copies each mod of
-`mods-local/` (the opt-in mods only with their flag: `browser` with `--with-browser`, the panels
+`mods-local/` (the opt-in panels
 `todo-panel` with `--with-todo-panel` and `timeline-panel` with `--with-timeline-panel`; a panel
 whose folder is missing comes without its flag, also with `--no-defaults`, when install writes
 `tenant-hairline.json`, which names both, or when the home's `tenant-hairline.json` names it: the
 app does not offer a layout whose mod is missing; a panel folder that is there changes only with
 its flag), the shared modules of `mods-local/_lib/`, the local themes and the missing layout
-templates into the app home (`~/.config/herdr-app` by default), adds
-`"ctrl-shift-m": "flat-tabs.toggle-chat"` to `keys.json` one time when that file exists, neither
-the key nor the command is bound there and no chord starts with the key, writes the
-fork defaults of `defaults-local/` that the home does not have (with the start layout
-`tenant-hairline`; see `defaults-local/README.md`), and saves
-what it replaces for `scripts/mods-local rollback`. Close the app first,
-and read `scripts/mods-local diff` before (it writes nothing).
+templates into the app home (`~/.config/herdr-app` by default).
+It installs missing fork defaults, including the start layout `tenant-hairline`
+(see `defaults-local/README.md`). It saves what it replaces for `scripts/mods-local rollback`.
+
+On a Mac, the fork uses `keys.macos.json` as the source for the home's `keys.json`.
+The tool keeps personal bindings. It can add only the shortcut for `flat-tabs.toggle-chat`:
+`cmd-shift-m` on a Mac or `ctrl-shift-m` elsewhere. It adds it once if neither the key nor the
+command has a binding and no chord starts with the key.
+
+Close the app first. Run `scripts/mods-local diff` to see the plan without changing files.
 `scripts/mods-local --help` names the limits.
 
 Templates are neutral (no host names, personal paths, or account names). The install adds a template only when `layouts/` of the app home does not have it, so it never overwrites a personal layout. A home that has an older `tenant-hairline.json` keeps it. To get the new form, close the app, move that file out of `layouts/`, and run `scripts/mods-local install`: it writes the template, because the file is missing (the clicks of the layout stay in `layouts/.state/`). Or keep the file: first install the two panels with `scripts/mods-local install --with-todo-panel --with-timeline-panel` (`layout-plan` adds a block only for an installed panel, and the older file does not name them), then run `scripts/mods-local layout-plan tenant-hairline`, then the same with `--apply`: it adds the two panel blocks at the end of `right-panels`, and the `quota` weight stays. For a personal layout, `scripts/mods-local layout-plan NAME` prints the change that takes a retired `role-set` block out of `layouts/NAME.json` and makes its hairline twin `NAME-hairline.json`; it writes them only with `--apply`.

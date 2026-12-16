@@ -2,7 +2,6 @@
   "inputs": [
     "Cargo.lock",
     "Cargo.toml",
-    "crates/freetype-sys-compat/Cargo.toml",
     "crates/ghostty-sys/Cargo.toml",
     "defaults/icons/LICENSES.md",
     "vendor/gpui-kit/Cargo.toml",
@@ -30,7 +29,6 @@
     "vendor/quickjs-jit-runtime/LICENSE",
     "vendor/quickjs-jit-sys/Cargo.toml",
     "vendor/quickjs-jit-sys/LICENSE",
-    "vendor/stylo_derive/Cargo.toml",
     "vendor/taffy/Cargo.toml",
     "about.toml",
     "scripts/notices.ts",
@@ -133,7 +131,7 @@
       ]
     },
     {
-      "name": "FreeType 2.13.2 with its zlib 1.2.13 (built by freetype-sys 0.20.1 when pkg-config finds no FreeType 2.13 or later; Servo's text code uses it)",
+      "name": "FreeType 2.13.2 with its zlib 1.2.13 (built by freetype-sys 0.20.1 when pkg-config finds no FreeType 2.13 or later)",
       "source": "https://github.com/PistonDevelopers/freetype-sys/tree/59b294ddb339e59bb07f4625771a237fa9bd8999",
       "files": [
         "licenses/FreeType-credit.txt",
@@ -142,32 +140,6 @@
         "licenses/FreeType-bdf-README.txt",
         "licenses/FreeType-pcf-README.txt",
         "licenses/FreeType-zlib.txt"
-      ]
-    },
-    {
-      "name": "SpiderMonkey with ICU4C 78, irregexp, fdlibm, double-conversion, lz4, fmt, gemmology, xsimd and xsum (the prebuilt static library of mozjs_sys 153.7.0-0, for the servo feature)",
-      "source": "https://github.com/servo/mozjs/tree/98b5cfe02dbe00f347aa85fe0cc6bb66791f6342/mozjs-sys; ICU4C: https://github.com/unicode-org/icu/blob/21d1eb0f306e1141c10931e914dfc038c06121da/LICENSE",
-      "files": [
-        "licenses/SpiderMonkey.txt",
-        "licenses/MPL-2.0.txt",
-        "licenses/SpiderMonkey-file-notices.txt",
-        "licenses/SpiderMonkey-ICU.txt",
-        "licenses/SpiderMonkey-irregexp-V8.txt",
-        "licenses/SpiderMonkey-fdlibm.txt",
-        "licenses/SpiderMonkey-double-conversion.txt",
-        "licenses/SpiderMonkey-lz4.txt",
-        "licenses/SpiderMonkey-fmt.txt",
-        "licenses/SpiderMonkey-gemmology.txt",
-        "licenses/SpiderMonkey-xsimd.txt",
-        "licenses/SpiderMonkey-xsum.txt"
-      ]
-    },
-    {
-      "name": "HarfBuzz 8.4.0 (built by harfbuzz-sys 0.8.0 for the servo feature)",
-      "source": "https://github.com/servo/rust-harfbuzz/tree/0d3ac4d874ed81a637c05f90d29ce4024b72c745/harfbuzz-sys",
-      "files": [
-        "licenses/HarfBuzz.txt",
-        "licenses/HarfBuzz-ms-use.txt"
       ]
     },
     {

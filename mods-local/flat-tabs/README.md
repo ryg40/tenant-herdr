@@ -149,9 +149,9 @@ Tests: `scripts/test-mods --unit` (or `node --test test/*.test.js` in this folde
 terminal pane in and out of chat mode (`chat-pane` in "Folded history" view, paired with the
 **Chat** / **Terminal** button in `pane-local`):
 
-- **Default key**: `ctrl-shift-m`. `scripts/mods-local install` adds `"ctrl-shift-m":
-  "flat-tabs.toggle-chat"` to `"global"` in `keys.json` when `keys.json` exists and neither that
-  key nor that command is bound there; it never changes or removes an existing binding.
+- **Default key**: `cmd-shift-m` on a Mac and `ctrl-shift-m` on Linux. For a custom `keys.json`,
+  `scripts/mods-local install` adds the binding to `global` only if neither the key nor
+  `flat-tabs.toggle-chat` already has a binding there.
 - **Target rule**: when the active tab is zoomed on a registered chat-mode pane (or focused on an
   unzoomed chat-mode pane), `flat-tabs.toggle-chat` flips back to its terminal pane (closing only
   the chat pane and restoring the tab's pre-flip pane count and zoom state). Otherwise it enters
@@ -221,10 +221,10 @@ shared with `spaces-status`):
 
 ## Install
 
-Linux is Tier 1. macOS is supported next. Windows is not supported.
+Linux and macOS are supported. Windows is not supported.
 
 Install with `scripts/mods-local install` from this checkout: it copies each mod of
-`mods-local/` (the opt-in `browser` only with `--with-browser`; the panels `todo-panel` and
+`mods-local/` (the opt-in panels `todo-panel` and
 `timeline-panel` with `--with-todo-panel` and `--with-timeline-panel`, or without its flag a
 missing panel that `tenant-hairline.json` names, when install writes that template or the home has
 it, also with `--no-defaults`), the shared modules of `mods-local/_lib/`, the local themes, the missing layout templates

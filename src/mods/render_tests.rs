@@ -988,6 +988,174 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn text_view_tracks_a_source_line_across_edits_and_remounts(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, VisualTestContext, point, px};
+    use std::{cell::RefCell, rc::Rc};
+
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View, div } from "gpui-kit";
+import { ScrollHandle, TextView, v_flex } from "gpui-base";
+export default class Document extends View {
+  init() {
+    this.scroll = ScrollHandle.new();
+    this.step = 0;
+    const blocks = Array.from({length: 350}, (_, i) => "Paragraph " + i);
+    blocks[251] = Array.from({length: 150}, (_, i) => "- Item " + i).join("\n");
+    blocks[260] = blocks[300] = "---";
+    this.text = blocks.join("\n\n");
+  }
+  render() {
+    if (!this.step) this.scroll.scroll_to_line(501);
+    if (this.step === 5) this.scroll.scroll_to_line(85, "visible");
+    return v_flex().w(320).h(200)
+      .child(div().id("next").w(100).h(32).on_click((_, cx) => {
+        if (++this.step === 1) this.text = "Inserted\n\n".repeat(30) + this.text;
+        if (this.step === 3) this.text = this.text.replace("Item 120", "Edited").replace("Item 149", "Item 149\n\nAdded");
+        if (this.step === 4) this.text = this.text.replace("Paragraph 255", "Above").replace("Paragraph 330", "Below");
+        if (this.step === 5) this.text = this.text.replace("Paragraph 345", "Far edit");
+        cx.notify();
+      }).child("Next"))
+      .child(TextView.markdown(this.step < 2 ? "before" : "after", this.text)
+        .scrollable(true).track_scroll(this.scroll).flex_1().min_h(0).w_full());
+  }
+}
+"#).unwrap();
+    let latest = Rc::new(RefCell::new(None));
+    let _observe = cx.update(|cx| cx.observe_new::<gpui_base::TextViewState>({
+        let latest = latest.clone();
+        move |_, _, cx| *latest.borrow_mut() = Some(cx.entity().downgrade())
+    }));
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    let mut positions = Vec::new();
+    for step in 0..6 {
+        if step != 0 {
+            context.simulate_click(point(px(20.), px(16.)), Modifiers::default());
+        }
+        for _ in 0..4 {
+            context.update(|window, cx| {
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            context.run_until_parked();
+        }
+        let state = latest.borrow().as_ref().unwrap().upgrade().unwrap();
+        state.read_with(&context, |state, _| {
+            let list = state.list_state();
+            if step < 3 {
+                let index = if step == 0 { 250 } else { 280 };
+                let item = list.bounds_for_item(index).expect("target paragraph");
+                let view = list.viewport_bounds();
+                assert!(item.bottom() > view.top() && item.top() < view.bottom(), "step {step}: {item:?} outside {view:?}");
+            } else {
+                let top = list.logical_scroll_top();
+                positions.push((top.item_ix, top.offset_in_item));
+            }
+            // Read inside the list, then at the second rule after the insertion.
+            if step == 2 {
+                list.scroll_to(gpui::ListOffset { item_ix: 281, offset_in_item: px(800.) });
+            } else if step == 3 {
+                list.scroll_to(gpui::ListOffset { item_ix: 331, offset_in_item: px(0.) });
+            } else if step == 4 {
+                list.scroll_to(gpui::ListOffset { item_ix: 40, offset_in_item: px(5.) });
+            }
+        });
+    }
+    assert_eq!(positions, [(281, px(800.)), (331, px(0.)), (40, px(5.))],
+        "edited list, repeated rule and visible line");
+}
+
+#[gpui::test]
+fn text_view_reports_a_markdown_parser_panic(cx: &mut TestAppContext) {
+    use gpui::AppContext as _;
+    cx.update(gpui_shell::init);
+    // markdown-rs#275: a panic in to_mdast, not a normal parse error.
+    let state = cx.new(|cx| gpui_base::TextViewState::markdown("a\n===\n---\nb\n===", cx));
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| assert!(state.parse_error().is_some_and(|error| !error.is_empty())));
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn text_view_local_images_stay_in_the_document_root(cx: &mut TestAppContext) {
+    use std::{fs, os::unix::fs::symlink};
+    let home = Staged::new();
+    let root = home.0.join("book");
+    let base = root.join("pages");
+    fs::create_dir_all(&base).unwrap();
+    let png = root.join("real image.png");
+    image::RgbaImage::new(2, 1).save(&png).unwrap();
+    fs::copy(&png, home.0.join("outside.png")).unwrap();
+    symlink(home.0.join("outside.png"), base.join("escape.png")).unwrap();
+    // Resolving `..` before the link would select the allowed copy beside it.
+    symlink(home.0.join("mods"), base.join("link")).unwrap();
+    fs::copy(&png, base.join("outside.png")).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(base.join("pipe")).status().unwrap().success());
+    fs::copy(&png, base.join("large.png")).unwrap();
+    fs::OpenOptions::new().write(true).open(base.join("large.png")).unwrap().set_len(8 * 1024 * 1024 + 1).unwrap();
+    fs::write(base.join("file.svg"), format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><image href="{}" width="2" height="1"/></svg>"#,
+        png.display()
+    )).unwrap();
+    let grant = Capabilities::new().read_roots([home.0.clone()]);
+    let renderer = cx.update(|cx| cx.svg_renderer());
+    let load = |url| gpui_shell::test_local_image(&grant, &home.0, &base, &root, url, renderer.clone());
+    assert!(load("../real%20image.png?query#fragment").is_ok());
+    for target in ["../../outside.png", "escape.png", "link/../outside.png", "pipe", "large.png", "file.svg"] {
+        assert!(load(target).is_err(), "allowed {target}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn text_view_refuses_an_image_root_outside_home_even_with_a_read_grant(cx: &mut TestAppContext) {
+    let staged = Staged::new();
+    let grant = Capabilities::new().read_roots([staged.0.clone()]);
+    let home = staged.0.join("mods");
+    let root = staged.0.join("frame");
+    image::RgbaImage::new(2, 1).save(root.join("image.png")).unwrap();
+    let renderer = cx.update(|cx| cx.svg_renderer());
+    assert!(gpui_shell::test_local_image(&grant, &home, &root, &root, "image.png", renderer).is_err());
+}
+
+#[gpui::test]
+fn text_view_remote_image_without_a_grant_starts_no_request(cx: &mut TestAppContext) {
+    use gpui::{VisualTestContext, http_client::{AsyncBody, FakeHttpClient, Response}};
+    use std::sync::Arc;
+
+    cx.update(gpui_shell::init);
+    let calls = Arc::new(AtomicU64::new(0));
+    let recorded = calls.clone();
+    let client = FakeHttpClient::create(move |_| {
+        recorded.fetch_add(1, Ordering::Relaxed);
+        async { Ok(Response::builder().status(404).body(AsyncBody::from(Vec::<u8>::new())).unwrap()) }
+    });
+    cx.update(|cx| cx.set_http_client(client));
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { View } from "gpui-kit";
+import { TextView } from "gpui-base";
+export default class Document extends View {
+  render() {
+    return TextView.html("doc", '<img src="https://images.example/image.png">').local_images("/").size_full();
+  }
+}
+"#).unwrap();
+    gpui_shell::policy::set_default(Policy::new());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
+    let mut context = VisualTestContext::from_window(window.into(), cx);
+    for _ in 0..4 {
+        context.update(|window, cx| window.draw(cx).clear(cx));
+        context.run_until_parked();
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[gpui::test]
 fn animated_images_advance_with_explicit_and_implicit_ids(cx: &mut TestAppContext) {
     use gpui::{Styled as _, http_client::{AsyncBody, FakeHttpClient, Response}};
     use image::{Delay, Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
@@ -1303,1395 +1471,4 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     let tree = describe_with_values(cx, &staged, "mods/workspace-status", two, None).unwrap();
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
-}
-
-// HERDR-FORK: the `web` element of the `servo` feature (src/web/element.rs).
-// The title decides the view: "away" leaves the element out.
-const WEB_MOD: &str = r#"
-import { View, div } from "gpui-kit";
-import { WebPage, Web } from "gpui-component";
-export default class Page extends View {
-  init() { this.page = WebPage("data:text/html,<title>Hi</title>"); }
-  render() {
-    const title = this.page.title() ?? "untitled";
-    const shown = title === "away" ? div() : div().w(200).h(100).child(new Web(this.page));
-    return div().child("title:" + title).child(shown);
-  }
-}
-"#;
-
-#[cfg(all(target_os = "linux", feature = "servo"))]
-mod web {
-    use super::*;
-    use crate::web::element::tests::Probe;
-    use gpui::VisualTestContext;
-    // HERDR-FORK: the composition and clipboard keys (render_tests/web/text.rs).
-    mod text;
-
-    /// A window that shows the mod at `source`, drawn once, and the page
-    /// its first layout made.
-    pub(super) struct Shown {
-        pub(super) runtime: Rc<ShellRuntime>,
-        pub(super) root: gpui::Entity<gpui_shell::ShellRoot>,
-        pub(super) context: VisualTestContext,
-        pub(super) probe: Probe,
-        _staged: Staged,
-    }
-
-    pub(super) fn shown(cx: &mut TestAppContext, source: &str) -> Shown {
-        // As `mods::init`: the catalog's initializer binds the page's keys.
-        cx.update(|cx| gpui_shell::init_with_components(cx, &crate::components::catalog()));
-        let staged = Staged::new();
-        std::fs::write(staged.0.join("main.js"), source).unwrap();
-        let runtime = ShellRuntime::new_isolated_with_components(crate::components::catalog()).unwrap();
-        let window = cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
-        let root = window.update(cx, |view, _, _| view.0.clone()).unwrap();
-        let mut context = VisualTestContext::from_window(window.into(), cx);
-        draw(&mut context);
-        // The owner's install ran after the draw: the page is made.
-        context.run_until_parked();
-        let probe = Probe::latest().expect("the mod made a page state");
-        Shown { runtime, root, context, probe, _staged: staged }
-    }
-
-    /// A draw that GPUI does not present, as for a key on a dirty window.
-    pub(super) fn draw(context: &mut VisualTestContext) {
-        context.update(|window, cx| window.draw(cx).clear(cx));
-    }
-
-    /// Something else made the mod's view dirty, so a draw paints it again.
-    fn dirty(root: &gpui::Entity<gpui_shell::ShellRoot>, context: &mut VisualTestContext) {
-        context.update(|_, cx| {
-            let view = root.read(cx).content().entity_id();
-            cx.notify(view);
-        });
-    }
-
-    /// A display frame: the frame callbacks, then the draw it presents.
-    pub(super) fn display_frame(context: &mut VisualTestContext) {
-        context.run_until_parked();
-        context.update(|window, cx| {
-            window.simulate_next_frame(cx);
-            window.draw(cx).clear(cx);
-        });
-    }
-
-    fn description(root: &gpui::Entity<gpui_shell::ShellRoot>, context: &mut VisualTestContext) -> String {
-        context.update(|_, cx| {
-            let view = root.read(cx).content().clone().downcast::<gpui_shell::ScriptView>().ok().unwrap();
-            view.read(cx).snapshot().map(|snapshot| snapshot.debug_tree()).unwrap_or_default()
-        })
-    }
-
-    #[gpui::test]
-    fn a_web_element_takes_one_frame_per_frame_callback(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        let scale = s.context.update(|window, _| window.scale_factor());
-        let device = ((200. * scale).round() as u32, (100. * scale).round() as u32);
-        assert_eq!(s.probe.wanted(), Some((device.0, device.1, scale)), "made at the element's size");
-        let start = Probe::takes();
-        for presented in 1..=5 {
-            assert!(s.probe.deliver(device.0, device.1));
-            s.context.run_until_parked();
-            // A draw before the display frame takes nothing.
-            dirty(&s.root, &mut s.context);
-            draw(&mut s.context);
-            assert_eq!(Probe::takes(), start + presented - 1);
-            display_frame(&mut s.context);
-            assert_eq!(Probe::takes(), start + presented);
-            assert!(s.probe.has_image());
-            // A new frame between two draws that GPUI does not present.
-            assert!(s.probe.deliver(device.0, device.1));
-            s.context.run_until_parked();
-            dirty(&s.root, &mut s.context);
-            draw(&mut s.context);
-            assert_eq!(Probe::takes(), start + presented, "no second take before the next display frame");
-            assert_eq!(s.probe.images_held(), 1, "replaced images leave");
-        }
-    }
-
-    #[gpui::test]
-    fn a_page_event_runs_the_view_again_and_a_frame_does_not(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        display_frame(&mut s.context);
-        let renders = s.runtime.read_metrics().script_renders();
-        s.probe.report_title("Hello");
-        display_frame(&mut s.context);
-        assert!(description(&s.root, &mut s.context).contains("title:Hello"));
-        assert_eq!(s.runtime.read_metrics().script_renders(), renders + 1, "one run for the change");
-        let (width, height, _) = s.probe.wanted().unwrap();
-        let before = Probe::takes();
-        for _ in 0..100 {
-            assert!(s.probe.deliver(width, height));
-            display_frame(&mut s.context);
-        }
-        assert_eq!(Probe::takes(), before + 100);
-        assert_eq!(s.runtime.read_metrics().script_renders(), renders + 1, "frames run no script");
-    }
-
-    #[gpui::test]
-    fn an_unmounted_page_hides_and_its_owners_end_closes_it(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        assert_eq!(s.probe.shown(), Some(true));
-        s.probe.report_title("away");
-        display_frame(&mut s.context);
-        assert!(description(&s.root, &mut s.context).contains("title:away"));
-        // The frame after the one without the element drops its mount.
-        display_frame(&mut s.context);
-        assert_eq!(s.probe.shown(), Some(false), "no element shows it: hidden");
-        s.probe.report_title("back");
-        display_frame(&mut s.context);
-        assert_eq!(s.probe.shown(), Some(true), "laid out again: shown");
-        // The mod copy ends with its window; the engine then frees the page.
-        drop(s.root);
-        s.context.update(|window, _| window.remove_window());
-        s.context.run_until_parked();
-        assert_eq!(s.probe.shown(), None, "the owner's end closed the page");
-        assert_eq!(Probe::engine_turn(), (0, 0), "its place and pixels went back");
-        drop(s.probe);
-        assert!(Probe::latest().is_none(), "the copy's state went with it");
-    }
-
-    #[gpui::test]
-    fn a_page_kept_at_module_level_closes_with_the_copy_that_showed_it(cx: &mut TestAppContext) {
-        let source = r#"
-import { View, div } from "gpui-kit";
-import { WebPage, Web } from "gpui-component";
-const page = WebPage("data:text/html,module");
-export default class Page extends View {
-  render() { return div().w(200).h(100).child(new Web(page)); }
-}
-"#;
-        let mut s = shown(cx, source);
-        assert_eq!(s.probe.shown(), Some(true));
-        drop(s.root);
-        s.context.update(|window, _| window.remove_window());
-        s.context.run_until_parked();
-        assert_eq!(s.probe.shown(), None, "its page closed with the copy");
-        assert_eq!(Probe::engine_turn(), (0, 0));
-        drop(s.probe);
-        assert!(Probe::latest().is_some(), "though the module still holds the state");
-    }
-
-    // HERDR-FORK: a saved mod file (hot reload) ends the old copy's page.
-    #[gpui::test]
-    fn a_hot_reload_closes_the_old_copys_page_and_the_new_copy_makes_its_own(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        assert_eq!(s.probe.shown(), Some(true));
-        let (pages, _) = Probe::engine_turn();
-        let (runtime, root) = (s.runtime.clone(), s.root.clone());
-        s.context.update(|window, cx| runtime.reload_now(&root, window, cx)).unwrap();
-        display_frame(&mut s.context);
-        s.context.run_until_parked();
-        assert_eq!(s.probe.shown(), None, "the old copy's page closed");
-        let new = Probe::latest().expect("the new copy made a page state");
-        assert_eq!(new.shown(), Some(true), "the new copy made its own page");
-        assert_eq!(Probe::engine_turn().0, pages, "the old page's place came back");
-    }
-
-    // HERDR-FORK: a line the mod adds before the element moves it to another id.
-    #[gpui::test]
-    fn a_page_whose_element_moved_to_another_id_shows_again_without_other_redraws(cx: &mut TestAppContext) {
-        let source = r#"
-import { View, div } from "gpui-kit";
-import { WebPage, Web } from "gpui-component";
-export default class Page extends View {
-  init() { this.page = WebPage("data:text/html,moved"); }
-  render() {
-    const lines = this.page.title() === "line" ? [div().child("a line")] : [];
-    return div().children(lines).child(div().w(200).h(100).child(new Web(this.page)));
-  }
-}
-"#;
-        let mut s = shown(cx, source);
-        display_frame(&mut s.context);
-        assert_eq!(s.probe.shown(), Some(true));
-        // The line comes: the element's old mount ends with this draw.
-        s.probe.report_title("line");
-        display_frame(&mut s.context);
-        display_frame(&mut s.context);
-        assert_eq!(s.probe.shown(), Some(true), "the moved element shows the page");
-    }
-
-    /// Shows a frame of `probe`'s page, so the pointer finds an image.
-    fn show_frame(probe: &Probe, context: &mut VisualTestContext) {
-        assert!(probe.deliver_wanted());
-        display_frame(context);
-        assert!(probe.has_image());
-    }
-
-    /// Clicks the page: it takes the keyboard.
-    fn click(s: &mut Shown) -> gpui::Point<gpui::Pixels> {
-        show_frame(&s.probe, &mut s.context);
-        let center = s.probe.center().expect("the element painted");
-        s.context.simulate_click(center, gpui::Modifiers::none());
-        assert!(s.probe.has_keyboard(), "a click gives the page the keyboard");
-        // A window draws after a focus change; its focus path then has the page.
-        draw(&mut s.context);
-        center
-    }
-
-    #[gpui::test]
-    fn a_click_gives_the_page_the_keyboard_and_its_keys(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        Probe::inputs();
-        click(&mut s);
-        let sent = Probe::inputs();
-        assert_eq!(s.probe.focus().map(|(_, focused)| focused), Some(true), "{sent:?}");
-        assert!(sent.iter().any(|e| e == "button Down Primary"), "{sent:?}");
-        assert!(sent.iter().any(|e| e == "button Up Primary"), "{sent:?}");
-        s.context.simulate_keystrokes("a");
-        // GPUI's test keystrokes have no key-up: the platform's does.
-        s.context.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse("a").unwrap(),
-        });
-        let sent = Probe::inputs();
-        assert!(sent.iter().any(|e| e.starts_with("key down Character(\"a\")")), "{sent:?}");
-        assert!(sent.iter().any(|e| e.starts_with("key up Character(\"a\")")), "{sent:?}");
-        // GPUI sends no key for a modifier: the keys held reach the page.
-        s.context.simulate_modifiers_change(gpui::Modifiers::control());
-        s.context.simulate_modifiers_change(gpui::Modifiers::control_shift());
-        let routed = Probe::route();
-        assert_eq!(routed.modifiers, servo::Modifiers::CONTROL | servo::Modifiers::SHIFT, "{routed:?}");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(routed.modifiers, servo::Modifiers::empty(), "{routed:?}");
-    }
-
-    gpui::actions!(web_tests, [Configured, Declined]);
-
-    #[gpui::test]
-    fn a_configured_binding_wins_over_the_page_and_tab_stays_in_it(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        let taken = Rc::new(Cell::new(0));
-        let count = taken.clone();
-        s.context.update(|_, cx| {
-            cx.bind_keys([gpui::KeyBinding::new("ctrl-shift-t", Configured, None)]);
-            cx.on_action(move |_: &Configured, _| count.set(count.get() + 1));
-        });
-        click(&mut s);
-        Probe::inputs();
-        s.context.simulate_keystrokes("ctrl-shift-t");
-        assert_eq!(taken.get(), 1, "the app's binding took it");
-        let sent = Probe::inputs();
-        assert!(!sent.iter().any(|e| e.starts_with("key")), "no key went to both: {sent:?}");
-        // The mod root's Tab would move the focus; the page takes it.
-        s.context.simulate_keystrokes("tab");
-        let sent = Probe::inputs();
-        assert!(sent.iter().any(|e| e.starts_with("key down Named(Tab)")), "{sent:?}");
-        assert!(s.probe.has_keyboard(), "Tab left the focus in the page");
-    }
-
-    #[gpui::test]
-    fn the_page_takes_the_wheel_after_typing_without_a_move(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        let center = click(&mut s);
-        s.context.simulate_keystrokes("a");
-        assert_eq!(s.probe.waiting().1, None);
-        // Rule (c): GPUI hides hover after a key; the wheel still scrolls.
-        s.context.simulate_event(gpui::ScrollWheelEvent {
-            position: center,
-            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -1.0)),
-            ..Default::default()
-        });
-        let scale = s.context.update(|window, _| window.scale_factor());
-        let line = f64::from(crate::web::input::pointer::LINE * scale);
-        assert_eq!(s.probe.waiting().1, Some(-line));
-    }
-
-    #[gpui::test]
-    fn the_page_hears_that_it_lost_the_keyboard(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        // GPUI reports focus paths for an active window only.
-        s.context.update(|window, _| window.activate_window());
-        click(&mut s);
-        let (taken, _) = s.probe.focus().unwrap();
-        s.context.update(|window, cx| window.blur(cx));
-        draw(&mut s.context);
-        s.context.run_until_parked();
-        assert!(!s.probe.has_keyboard());
-        assert_eq!(s.probe.focus(), Some((taken + 1, false)));
-        // The window stops being the active one and comes back: so does the
-        // page's keyboard.
-        click(&mut s);
-        let (taken, _) = s.probe.focus().unwrap();
-        s.context.deactivate_window();
-        draw(&mut s.context);
-        assert!(!s.probe.has_keyboard());
-        assert_eq!(s.probe.focus(), Some((taken + 1, false)));
-        s.context.update(|window, _| window.activate_window());
-        draw(&mut s.context);
-        s.context.run_until_parked();
-        assert!(s.probe.has_keyboard());
-        assert_eq!(s.probe.focus(), Some((taken + 2, true)));
-    }
-
-    /// The keys the inert engine got, as `down <key>` and `up <key>`.
-    fn keys_sent() -> Vec<String> {
-        keys_in(&Probe::inputs())
-    }
-
-    /// The keys among `events`, as `key down <key>` and `key up <key>`.
-    fn keys_in(events: &[String]) -> Vec<String> {
-        events
-            .iter()
-            .filter(|e| e.starts_with("key "))
-            .map(|e| e.split(' ').take(3).collect::<Vec<_>>().join(" "))
-            .collect()
-    }
-
-    /// Whether each key that went down went up after it, and no up came
-    /// without a down.
-    fn paired(keys: &[String]) -> bool {
-        let mut down: Vec<&str> = Vec::new();
-        for key in keys {
-            let mut parts = key.split(' ');
-            let (_, state, name) = (parts.next(), parts.next(), parts.next().unwrap_or(""));
-            match state {
-                Some("down") if !down.contains(&name) => down.push(name),
-                Some("down") => {}
-                Some("up") => {
-                    let Some(at) = down.iter().position(|held| *held == name) else {
-                        return false;
-                    };
-                    down.remove(at);
-                }
-                _ => return false,
-            }
-        }
-        down.is_empty()
-    }
-
-    fn key_up(context: &mut VisualTestContext, keystroke: &str) {
-        context.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse(keystroke).unwrap(),
-        });
-    }
-
-    #[gpui::test]
-    fn an_app_shortcut_takes_the_down_and_the_page_gets_no_up(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        s.context.update(|_, cx| {
-            cx.bind_keys([gpui::KeyBinding::new("ctrl-shift-t", Configured, None)]);
-            cx.on_action(|_: &Configured, _| {});
-        });
-        click(&mut s);
-        Probe::inputs();
-        s.context.simulate_keystrokes("ctrl-shift-t");
-        key_up(&mut s.context, "ctrl-shift-t");
-        assert_eq!(keys_sent(), Vec::<String>::new(), "neither the down nor its up");
-    }
-
-    #[gpui::test]
-    fn a_chord_replayed_after_its_release_leaves_no_key_down(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        s.context.update(|_, cx| {
-            cx.bind_keys([gpui::KeyBinding::new("ctrl-k x", Configured, None)]);
-            cx.on_action(|_: &Configured, _| {});
-        });
-        click(&mut s);
-        Probe::route();
-        // GPUI holds Ctrl+K as a chord's first key; it goes up meanwhile,
-        // and so does Ctrl: the window holds no key.
-        s.context.simulate_keystrokes("ctrl-k");
-        key_up(&mut s.context, "ctrl-k");
-        let routed = Probe::route();
-        assert_eq!(keys_in(&routed.events), Vec::<String>::new(), "held by GPUI, its up not forwarded");
-        // Y ends the chord: GPUI replays Ctrl+K's down only, then Y.
-        s.context.simulate_keystrokes("y");
-        let routed = Probe::route();
-        let y = routed.steps.iter().position(|step| step.command.starts_with("key down Character(\"y\")")).expect("Y reached the page");
-        // Rule (M5): where the replay ends, before Y, Servo holds no key and
-        // no modifier: a replay that carried Ctrl, which is up now, left
-        // none held.
-        let replayed = y.checked_sub(1).map(|before| &routed.steps[before]);
-        assert!(replayed.is_none_or(|step| (step.keys, step.modifiers) == (0, servo::Modifiers::empty())), "{routed:?}");
-        // The replay keeps a modifier of its key that is not the app's: K
-        // went down with Ctrl, which no binding takes alone.
-        let with_ctrl = routed.sent.iter().any(|event| matches!(event, servo::InputEvent::Keyboard(key)
-            if key.event.code == servo::Code::KeyK && key.event.state == servo::KeyState::Down && key.event.modifiers.contains(servo::Modifiers::CONTROL)));
-        assert!(with_ctrl, "{routed:?}");
-        let mut keys = keys_in(&routed.events);
-        key_up(&mut s.context, "y");
-        keys.extend(keys_in(&Probe::route().events));
-        assert!(paired(&keys), "every key that went down went up: {keys:?}");
-        // Rule (F2, review 8 A): a replay gives the page no modifier the
-        // app holds, neither with the keys held now nor with those its key
-        // went down with.
-        let taken = Rc::new(Cell::new(0));
-        let count = taken.clone();
-        s.context.update(|_, cx| {
-            cx.clear_key_bindings();
-            cx.bind_keys([
-                gpui::KeyBinding::new("shift", Configured, None),
-                gpui::KeyBinding::new("k", Declined, None),
-                gpui::KeyBinding::new("k x", Configured, None),
-                gpui::KeyBinding::new("shift-a", Declined, None),
-                gpui::KeyBinding::new("shift-a b", Configured, None),
-            ]);
-            cx.on_action(move |_: &Configured, _| count.set(count.get() + 1));
-            cx.on_action(|_: &Declined, cx| cx.propagate());
-        });
-        // K, declined, also begins `k x` and waits for its timeout; Shift,
-        // the app's, goes down meanwhile. GPUI replays K: the page gets it
-        // without Shift, and Shift's release runs the app's action.
-        s.context.simulate_keystrokes("k");
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        flush_pending(&mut s.context);
-        key_up(&mut s.context, "k");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert!(key_went(&routed, servo::Code::KeyK), "the replay reached the page: {routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        assert_eq!(taken.get(), 1, "{routed:?}");
-        // Shift+A, with Shift the app's, begins `shift-a b`: GPUI holds it
-        // and replays it at its timeout. The page gets A without the Shift
-        // it went down with; GPUI counted A as other input, so no action
-        // takes Shift.
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_keystrokes("shift-a");
-        flush_pending(&mut s.context);
-        key_up(&mut s.context, "shift-a");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert!(key_went(&routed, servo::Code::KeyA), "the replay reached the page: {routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        assert_eq!(taken.get(), 1, "{routed:?}");
-        assert_eq!((routed.keys, routed.modifiers), (0, servo::Modifiers::empty()), "{routed:?}");
-        // Rule (F2, review 9): the same with Shift released before the
-        // replay, in review 9's order: Shift+A goes down and up, Shift goes
-        // up, an unbound Y ends the chord. Shift was the app's as A went
-        // down, so the replay comes without it, though the app's claim
-        // ended at Shift's release; A and Y still reach the page.
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_keystrokes("shift-a");
-        key_up(&mut s.context, "shift-a");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        s.context.simulate_keystrokes("y");
-        key_up(&mut s.context, "y");
-        let routed = Probe::route();
-        assert!(key_went(&routed, servo::Code::KeyA) && key_went(&routed, servo::Code::KeyY), "{routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        assert_eq!((routed.keys, routed.modifiers), (0, servo::Modifiers::empty()), "{routed:?}");
-        // Rule (F2, review 10 A): a replay takes the record of its own
-        // keystroke, not of an earlier one of the same key. A, then Shift
-        // alone while the chord waits (the app's: any modifier can go on
-        // with it), then Shift+A, which ends `a shift-a`, declined, and
-        // begins `a shift-a b`. Shift goes up before the timeout; GPUI
-        // replays Shift+A only: the page gets A without Shift.
-        s.context.update(|_, cx| {
-            cx.clear_key_bindings();
-            cx.bind_keys([
-                gpui::KeyBinding::new("a shift-a", Declined, None),
-                gpui::KeyBinding::new("a shift-a b", Configured, None),
-            ]);
-        });
-        s.context.simulate_keystrokes("a");
-        key_up(&mut s.context, "a");
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_keystrokes("shift-a");
-        key_up(&mut s.context, "shift-a");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        flush_pending(&mut s.context);
-        let routed = Probe::route();
-        assert!(key_went(&routed, servo::Code::KeyA), "the replay reached the page: {routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        assert_eq!((routed.keys, routed.modifiers), (0, servo::Modifiers::empty()), "{routed:?}");
-        // Rule (F2, review 10 B): a key past a chord's first four takes the
-        // modifiers kept back as the later keys went down, not today's
-        // keymap. `a b c d shift-e x`, no lone Shift binding: Shift alone
-        // while the chord waits is the app's, Shift+E goes down with it,
-        // Shift goes up, and Y ends the chord. GPUI replays A to E: the page
-        // gets E without Shift, then Y.
-        s.context.update(|_, cx| {
-            cx.clear_key_bindings();
-            cx.bind_keys([gpui::KeyBinding::new("a b c d shift-e x", Configured, None)]);
-        });
-        for key in ["a", "b", "c", "d"] {
-            s.context.simulate_keystrokes(key);
-            key_up(&mut s.context, key);
-        }
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_keystrokes("shift-e");
-        key_up(&mut s.context, "shift-e");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        s.context.simulate_keystrokes("y");
-        key_up(&mut s.context, "y");
-        let routed = Probe::route();
-        assert!(key_went(&routed, servo::Code::KeyE) && key_went(&routed, servo::Code::KeyY), "{routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        assert_eq!((routed.keys, routed.modifiers), (0, servo::Modifiers::empty()), "{routed:?}");
-    }
-
-    const TWO_PAGES: &str = r#"
-import { View, div } from "gpui-kit";
-import { WebPage, Web } from "gpui-component";
-export default class Page extends View {
-  init() { this.a = WebPage("data:text/html,a"); this.b = WebPage("data:text/html,b"); }
-  render() {
-    return div().flex()
-      .child(div().w(200).h(100).child(new Web(this.a)))
-      .child(div().w(200).h(100).child(new Web(this.b)));
-  }
-}
-"#;
-
-    #[gpui::test]
-    fn a_shortcut_that_moves_the_focus_to_another_page_gives_it_no_up(cx: &mut TestAppContext) {
-        let mut s = shown(cx, TWO_PAGES);
-        let [a, b] = <[Probe; 2]>::try_from(Probe::made()).ok().expect("two pages");
-        s.context.update(|window, _| window.activate_window());
-        s.context.update(|_, cx| {
-            cx.bind_keys([gpui::KeyBinding::new("ctrl-shift-n", Configured, None)]);
-            cx.on_action(|_: &Configured, _| {});
-        });
-        show_frame(&a, &mut s.context);
-        show_frame(&b, &mut s.context);
-        s.context.simulate_click(a.center().unwrap(), gpui::Modifiers::none());
-        draw(&mut s.context);
-        assert!(a.has_keyboard());
-        Probe::inputs();
-        // The app's binding takes the down and moves the focus to b; then
-        // the key goes up.
-        s.context.simulate_keystrokes("ctrl-shift-n");
-        let to_b = b.focus_handle().expect("b was laid out");
-        s.context.update(|window, cx| to_b.focus(window, cx));
-        draw(&mut s.context);
-        s.context.run_until_parked();
-        assert!(b.has_keyboard() && !a.has_keyboard());
-        key_up(&mut s.context, "ctrl-shift-n");
-        assert_eq!(keys_sent(), Vec::<String>::new(), "b got no up of a key it never got");
-        // Rule (F3): the app takes Alt+H, Alt goes up, and a click on the
-        // other page while H is still down does not end the repeat record:
-        // H's next down, unmarked as X11 repeats it, is the app's repeat.
-        s.context.update(|_, cx| cx.bind_keys([gpui::KeyBinding::new("alt-h", Configured, None)]));
-        s.context.simulate_keystrokes("alt-h");
-        s.context.simulate_click(a.center().unwrap(), gpui::Modifiers::none());
-        draw(&mut s.context);
-        assert!(a.has_keyboard() && !b.has_keyboard());
-        key_down(&mut s.context, "h", Some("h"));
-        key_up(&mut s.context, "h");
-        assert_eq!(keys_sent(), Vec::<String>::new(), "a got no press of the app's key");
-    }
-
-    #[gpui::test]
-    fn a_lone_modifier_an_app_binding_takes_never_reaches_the_page(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        let taken = Rc::new(Cell::new(0));
-        let count = taken.clone();
-        s.context.update(|_, cx| {
-            cx.bind_keys([gpui::KeyBinding::new("shift", Configured, None)]);
-            cx.on_action(move |_: &Configured, _| count.set(count.get() + 1));
-        });
-        click(&mut s);
-        Probe::route();
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        assert_eq!(taken.get(), 1, "the app's binding took Shift");
-        let routed = Probe::route();
-        assert_eq!(keys_in(&routed.events), Vec::<String>::new(), "the page got no Shift: {routed:?}");
-        assert_eq!(routed.modifiers, servo::Modifiers::empty());
-        // A lone modifier no binding takes reaches the page, down and up.
-        s.context.simulate_modifiers_change(gpui::Modifiers::control());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        let keys = keys_in(&routed.events);
-        assert_eq!(keys, vec!["key down Named(Control)".to_owned(), "key up Named(Control)".to_owned()]);
-        assert_eq!(routed.modifiers, servo::Modifiers::empty());
-        // Rule (F2, review 8 A): GPUI can hold a lone release as a chord's
-        // first key, with no change of the keys held and no observer after
-        // it; the page takes the release before GPUI matches it. With
-        // `shift ctrl` bound, Ctrl after that Shift is the app's too: the
-        // chord runs once, and the page gets neither.
-        s.context.update(|_, cx| {
-            cx.clear_key_bindings();
-            cx.bind_keys([gpui::KeyBinding::new("shift ctrl", Configured, None)]);
-        });
-        for modifier in [gpui::Modifiers::shift(), gpui::Modifiers::control()] {
-            s.context.simulate_modifiers_change(modifier);
-            s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        }
-        let routed = Probe::route();
-        assert_eq!(taken.get(), 2, "the chord ran: {routed:?}");
-        assert!(never_held(&routed, servo::Modifiers::CONTROL) && no_shift(&routed), "{routed:?}");
-        // A Shift that only begins `shift x`, then an unbound Y: GPUI
-        // replays the lone stroke, named `shift`, before Y. The page gets Y
-        // and no Shift: a replayed lone modifier is no key.
-        s.context.update(|_, cx| {
-            cx.clear_key_bindings();
-            cx.bind_keys([gpui::KeyBinding::new("shift x", Configured, None)]);
-        });
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        s.context.simulate_keystrokes("y");
-        key_up(&mut s.context, "y");
-        let routed = Probe::route();
-        assert!(key_went(&routed, servo::Code::KeyY), "{routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        // A declined lone Shift that also begins a chord waits for the
-        // chord's timeout, then GPUI replays it. Its release ended the app's
-        // claim: with the bindings gone, the next Shift reaches the page.
-        s.context.update(|_, cx| {
-            cx.clear_key_bindings();
-            cx.bind_keys([
-                gpui::KeyBinding::new("shift", Declined, None),
-                gpui::KeyBinding::new("shift x", Configured, None),
-            ]);
-            cx.on_action(|_: &Declined, cx| cx.propagate());
-        });
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        flush_pending(&mut s.context);
-        s.context.update(|_, cx| cx.clear_key_bindings());
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        let routed = Probe::route();
-        assert!(routed.modifiers.contains(servo::Modifiers::SHIFT), "the fresh Shift reached the page: {routed:?}");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        assert_eq!(Probe::route().modifiers, servo::Modifiers::empty());
-        assert_eq!(taken.get(), 2);
-    }
-
-    #[gpui::test]
-    fn a_release_the_full_queue_refused_resets_the_page_and_keeps_its_focus(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        click(&mut s);
-        Probe::route();
-        s.context.simulate_keystrokes("a");
-        let routed = Probe::route();
-        assert_eq!(routed.keys, 1, "a is down in Servo: {routed:?}");
-        let (epoch, _) = s.probe.focus().unwrap();
-        // Rule (M1): the queue refuses the release; a reset takes its place.
-        s.probe.fill();
-        key_up(&mut s.context, "a");
-        let (after, focused) = s.probe.focus().unwrap();
-        assert!(after > epoch && focused, "a newer reset that keeps the focus");
-        assert!(s.probe.has_keyboard());
-        let routed = Probe::route();
-        assert!(routed.events.iter().any(|e| e.starts_with("key up Character(\"a\")")), "{routed:?}");
-        assert_eq!((routed.keys, routed.modifiers, routed.buttons), (0, servo::Modifiers::empty(), 0));
-        // The page still takes keys, with nothing left from before.
-        s.context.simulate_keystrokes("b");
-        key_up(&mut s.context, "b");
-        let routed = Probe::route();
-        let keys = keys_in(&routed.events);
-        assert!(keys.iter().any(|k| k.starts_with("key down Character(\"b\")")), "B goes down: {routed:?}");
-        assert!(keys.iter().any(|k| k.starts_with("key up Character(\"b\")")), "B goes up: {routed:?}");
-        assert!(paired(&keys), "{routed:?}");
-        assert_eq!(routed.keys, 0);
-    }
-
-    #[gpui::test]
-    fn a_key_pairs_by_its_physical_key_and_repeats_for_its_first_receiver(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        s.context.update(|_, cx| {
-            cx.bind_keys([gpui::KeyBinding::new("alt-h", Configured, None)]);
-            cx.on_action(|_: &Configured, _| {});
-        });
-        click(&mut s);
-        Probe::route();
-        // GPUI on Linux names Shift+1 `!`, with no Shift on the keystroke,
-        // and the up after Shift went up `1` (M4).
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_event(gpui::KeyDownEvent {
-            keystroke: gpui::Keystroke { modifiers: gpui::Modifiers::none(), key: "!".into(), key_char: Some("!".into()) },
-            is_held: false,
-            prefer_character_input: false,
-        });
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        key_up(&mut s.context, "1");
-        let routed = Probe::route();
-        assert!(routed.events.iter().any(|e| e.starts_with("key down Character(\"!\")")), "{routed:?}");
-        // The up pairs with that down by its physical key, whatever it names.
-        let digit = |state: &str| routed.events.iter().filter(|e| e.starts_with(state) && e.ends_with("Digit1")).count();
-        assert_eq!((digit("key down"), digit("key up")), (1, 1), "{routed:?}");
-        assert_eq!((routed.keys, routed.modifiers), (0, servo::Modifiers::empty()), "{routed:?}");
-        // The app's binding takes Alt+H; Alt goes up and H repeats, as X11
-        // repeats: a new down, not marked held. The repeat is the app's.
-        s.context.simulate_keystrokes("alt-h");
-        s.context.simulate_event(gpui::KeyDownEvent {
-            keystroke: gpui::Keystroke::parse("h").unwrap(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        key_up(&mut s.context, "h");
-        let routed = Probe::route();
-        assert_eq!(keys_in(&routed.events), Vec::<String>::new(), "{routed:?}");
-        // A new press of H after its up is the page's.
-        s.context.simulate_keystrokes("h");
-        key_up(&mut s.context, "h");
-        let keys = keys_in(&Probe::route().events);
-        assert_eq!(keys, vec!["key down Character(\"h\")".to_owned(), "key up Character(\"h\")".to_owned()]);
-    }
-
-    /// A key down as GPUI on Linux reports it: no Shift on a symbol.
-    fn key_down(context: &mut VisualTestContext, key: &str, key_char: Option<&str>) {
-        context.simulate_event(gpui::KeyDownEvent {
-            keystroke: gpui::Keystroke { modifiers: gpui::Modifiers::none(), key: key.into(), key_char: key_char.map(str::to_owned) },
-            is_held: false,
-            prefer_character_input: false,
-        });
-    }
-
-    #[gpui::test]
-    fn a_key_whose_name_changes_between_its_down_and_its_up_leaves_no_key_down(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        click(&mut s);
-        Probe::route();
-        let (epoch, _) = s.probe.focus().unwrap();
-        // French fr(basic) puts `;` and `.` on one key: with Shift it goes
-        // down as `.`; Shift goes up first, and the key goes up as `;` (F4).
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        key_down(&mut s.context, ".", Some("."));
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        assert_eq!(Probe::route().keys, 1, "the key is down in Servo");
-        key_up(&mut s.context, ";");
-        let routed = Probe::route();
-        assert_eq!((routed.keys, routed.modifiers), (0, servo::Modifiers::empty()), "{routed:?}");
-        assert!(!routed.events.iter().any(|e| e.starts_with("key up") && e.ends_with("Semicolon")), "the up pairs with nothing and is not forwarded: {routed:?}");
-        // Rule (R2): the recovery releases the keys only, with no reset,
-        // and the same key pressed again reaches the page.
-        assert_eq!(s.probe.focus(), Some((epoch, true)), "no reset");
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        key_down(&mut s.context, ".", Some("."));
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        key_up(&mut s.context, ";");
-        let routed = Probe::route();
-        assert!(routed.events.iter().any(|e| e.starts_with("key down") && e.ends_with("Period")), "the key reached the page again: {routed:?}");
-        assert_eq!((routed.keys, routed.modifiers, routed.buttons), (0, servo::Modifiers::empty(), 0), "{routed:?}");
-        assert!(s.probe.has_keyboard());
-    }
-
-    #[gpui::test]
-    fn at_the_bound_of_held_keys_the_page_releases_them_and_takes_the_next(cx: &mut TestAppContext) {
-        use crate::web::input::modifiers::MAX_DOWN;
-        let mut s = shown(cx, WEB_MOD);
-        click(&mut s);
-        Probe::route();
-        let (epoch, _) = s.probe.focus().unwrap();
-        // As many distinct keys as the bound, held.
-        for n in 0..MAX_DOWN {
-            key_down(&mut s.context, &format!("key{n}"), None);
-        }
-        let routed = Probe::route();
-        assert_eq!(routed.keys, MAX_DOWN, "{routed:?}");
-        // One more: the keys held go up, then the new one goes down.
-        key_down(&mut s.context, &format!("key{MAX_DOWN}"), None);
-        let routed = Probe::route();
-        let ups = routed.events.iter().filter(|e| e.starts_with("key up")).count();
-        assert_eq!(ups, MAX_DOWN, "the earlier keys went up: {routed:?}");
-        let last_up = routed.events.iter().rposition(|e| e.starts_with("key up"));
-        let new_down = routed.events.iter().rposition(|e| e.starts_with("key down"));
-        assert!(new_down > last_up, "the new key reached the page after the ups: {routed:?}");
-        assert_eq!(routed.keys, 1, "{routed:?}");
-        let (after, focused) = s.probe.focus().unwrap();
-        assert!(after > epoch && focused && s.probe.has_keyboard(), "the page keeps the keyboard");
-    }
-
-    #[gpui::test]
-    fn a_modifier_the_page_holds_goes_up_whatever_the_queue_or_an_older_wheel_turn_does(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        let center = click(&mut s);
-        Probe::route();
-        // Rule (F1): Shift goes down, the wheel turns with it, Shift goes
-        // up; the engine takes the wheel from its slot only after that.
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_event(gpui::ScrollWheelEvent {
-            position: center,
-            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -1.0)),
-            modifiers: gpui::Modifiers::shift(),
-            ..Default::default()
-        });
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert!(routed.events.iter().any(|e| e.starts_with("wheel")), "{routed:?}");
-        assert_eq!(routed.modifiers, servo::Modifiers::empty(), "the older turn brought no Shift back: {routed:?}");
-        // A lone Shift that a binding can take is the app's, also when the
-        // binding declines it: the page hears nothing of it. The full queue
-        // refuses the change of the keys held at its release: the page is
-        // reset, its focus kept.
-        s.context.update(|_, cx| {
-            cx.bind_keys([gpui::KeyBinding::new("shift", Declined, None)]);
-            cx.on_action(|_: &Declined, cx| cx.propagate());
-        });
-        s.context.simulate_keystrokes("a");
-        assert_eq!(Probe::route().keys, 1, "a key held in the page");
-        let (epoch, _) = s.probe.focus().unwrap();
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.probe.fill();
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let (after, focused) = s.probe.focus().unwrap();
-        assert!(after > epoch && focused && s.probe.has_keyboard(), "a reset that keeps the focus");
-        let routed = Probe::route();
-        assert_eq!((routed.keys, routed.modifiers, routed.buttons), (0, servo::Modifiers::empty(), 0), "nothing held: {routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-    }
-
-    /// Whether Servo got `modifier` in no step of `routed`: no key event
-    /// names it or carries it (its set changes only by key events), and it
-    /// does not hold it at the end.
-    fn never_held(routed: &crate::web::engine::Routed, modifier: servo::Modifiers) -> bool {
-        let names = |key: &servo::Key| match key {
-            servo::Key::Named(servo::NamedKey::Shift) => servo::Modifiers::SHIFT,
-            servo::Key::Named(servo::NamedKey::Control) => servo::Modifiers::CONTROL,
-            servo::Key::Named(servo::NamedKey::Alt) => servo::Modifiers::ALT,
-            servo::Key::Named(servo::NamedKey::Meta) => servo::Modifiers::META,
-            _ => servo::Modifiers::empty(),
-        };
-        !routed.sent.iter().any(|event| {
-            matches!(event, servo::InputEvent::Keyboard(key)
-                if key.event.modifiers.intersects(modifier) || names(&key.event.key).intersects(modifier))
-        }) && !routed.modifiers.intersects(modifier)
-    }
-
-    fn no_shift(routed: &crate::web::engine::Routed) -> bool {
-        never_held(routed, servo::Modifiers::SHIFT)
-    }
-
-    /// A kind of pointer event a check expects in what was routed.
-    #[derive(Clone, Copy)]
-    enum Pointer {
-        Move,
-        Press,
-        Release,
-        Wheel,
-    }
-
-    impl Pointer {
-        fn is(self, event: &servo::InputEvent) -> bool {
-            match (self, event) {
-                (Pointer::Move, servo::InputEvent::MouseMove(_)) | (Pointer::Wheel, servo::InputEvent::Wheel(_)) => true,
-                (Pointer::Press, servo::InputEvent::MouseButton(button)) => button.action == servo::MouseButtonAction::Down,
-                (Pointer::Release, servo::InputEvent::MouseButton(button)) => button.action == servo::MouseButtonAction::Up,
-                _ => false,
-            }
-        }
-    }
-
-    /// Whether `routed` had a pointer event of each of `kinds`, and Servo
-    /// gave none of its pointer events `modifier`.
-    fn pointer_without(routed: &crate::web::engine::Routed, modifier: servo::Modifiers, kinds: &[Pointer]) -> bool {
-        kinds.iter().all(|kind| routed.sent.iter().any(|event| kind.is(event)))
-            && routed.pointer_held.iter().all(|held| !held.intersects(modifier))
-    }
-
-    /// The set Servo gave each button release of `routed`, in order: the
-    /// pointer events of `sent` and the sets of `pointer_held` pair up.
-    fn at_releases(routed: &crate::web::engine::Routed) -> Vec<servo::Modifiers> {
-        let pointer = routed.sent.iter().filter(|event| {
-            matches!(event, servo::InputEvent::MouseButton(_) | servo::InputEvent::MouseMove(_) | servo::InputEvent::Wheel(_) | servo::InputEvent::MouseLeftViewport(_))
-        });
-        assert_eq!(pointer.clone().count(), routed.pointer_held.len(), "{routed:?}");
-        pointer.zip(&routed.pointer_held).filter(|(event, _)| Pointer::Release.is(event)).map(|(_, held)| *held).collect()
-    }
-
-    /// Whether the key of `code` went down and up in `routed`.
-    fn key_went(routed: &crate::web::engine::Routed, code: servo::Code) -> bool {
-        let went = |state: servo::KeyState| {
-            routed.sent.iter().any(|event| matches!(event, servo::InputEvent::Keyboard(key) if key.event.code == code && key.event.state == state))
-        };
-        went(servo::KeyState::Down) && went(servo::KeyState::Up)
-    }
-
-    /// GPUI's chord waits to its timeout: the test clock moves on by the
-    /// time GPUI reports left, and what GPUI then replays runs.
-    fn flush_pending(context: &mut VisualTestContext) {
-        let left = context.update(|window, cx| {
-            window.pending_input().and_then(|pending| pending.timeout()).map(|timeout| timeout.remaining(cx))
-        });
-        context.executor().advance_clock(left.expect("a chord waits for its timeout"));
-        context.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn a_modifier_used_with_the_pointer_has_one_receiver(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        // GPUI reports focus paths for an active window only.
-        s.context.update(|window, _| window.activate_window());
-        let center = click(&mut s);
-        Probe::route();
-        // Rule (F2): Shift, bound to nothing, pressed during a drag reaches
-        // the page at once.
-        let left = gpui::MouseButton::Left;
-        s.context.simulate_mouse_down(center, left, gpui::Modifiers::none());
-        s.context.simulate_mouse_move(gpui::point(center.x + gpui::px(5.), center.y), Some(left), gpui::Modifiers::none());
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        let routed = Probe::route();
-        assert!(routed.modifiers.contains(servo::Modifiers::SHIFT), "{routed:?}");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        s.context.simulate_mouse_up(center, left, gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!((routed.modifiers, routed.buttons), (servo::Modifiers::empty(), 0), "{routed:?}");
-        // Rule (F2, review 7): with a binding of lone Shift, Shift is the
-        // app's: a click with Shift held runs the app's action once and the
-        // page gets no Shift.
-        let taken = Rc::new(Cell::new(0));
-        let count = taken.clone();
-        s.context.update(|_, cx| {
-            cx.bind_keys([gpui::KeyBinding::new("shift", Configured, None)]);
-            cx.on_action(move |_: &Configured, _| count.set(count.get() + 1));
-        });
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_click(center, gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(taken.get(), 1, "{routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        assert_eq!(routed.buttons, 0, "{routed:?}");
-        // The same when Shift went down before the page got the keyboard.
-        s.context.update(|window, cx| window.blur(cx));
-        draw(&mut s.context);
-        s.context.run_until_parked();
-        assert!(!s.probe.has_keyboard());
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_click(center, gpui::Modifiers::shift());
-        assert!(s.probe.has_keyboard());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(taken.get(), 2, "{routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        // A key held as Shift goes down alone: the key's up carries no
-        // Shift, and the app takes Shift at its release.
-        draw(&mut s.context);
-        key_down(&mut s.context, "a", Some("a"));
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        key_up(&mut s.context, "shift-a");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(taken.get(), 3, "{routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        assert_eq!(routed.keys, 0, "{routed:?}");
-        // Shift with a key: the page gets Shift with the key and holds it
-        // until Shift goes up; GPUI then makes no lone keystroke, and the
-        // app's action does not run.
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_event(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("shift-a").unwrap(), is_held: false, prefer_character_input: false });
-        key_up(&mut s.context, "shift-a");
-        let routed = Probe::route();
-        let shift_down = routed.sent.iter().any(|event| matches!(event, servo::InputEvent::Keyboard(key)
-            if key.event.state == servo::KeyState::Down && key.event.key == servo::Key::Named(servo::NamedKey::Shift)));
-        assert!(shift_down, "{routed:?}");
-        assert!(routed.modifiers.contains(servo::Modifiers::SHIFT), "{routed:?}");
-        // Rule (F2, review 8 B): no pointer event sees it all the same: a
-        // move, a click and a wheel turn while Shift is still down find
-        // Servo without it, and the next key gets it again.
-        s.context.simulate_mouse_move(gpui::point(center.x + gpui::px(3.), center.y), None, gpui::Modifiers::shift());
-        s.context.simulate_click(center, gpui::Modifiers::shift());
-        s.context.simulate_event(gpui::ScrollWheelEvent {
-            position: center,
-            delta: gpui::ScrollDelta::Lines(gpui::point(0.0, -1.0)),
-            modifiers: gpui::Modifiers::shift(),
-            ..Default::default()
-        });
-        let routed = Probe::route();
-        let all = [Pointer::Move, Pointer::Press, Pointer::Release, Pointer::Wheel];
-        assert!(pointer_without(&routed, servo::Modifiers::SHIFT, &all), "{routed:?}");
-        let shift_key = |key: &str| gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse(key).unwrap(), is_held: false, prefer_character_input: false };
-        s.context.simulate_event(shift_key("shift-b"));
-        key_up(&mut s.context, "shift-b");
-        let routed = Probe::route();
-        assert!(key_went(&routed, servo::Code::KeyB) && routed.modifiers.contains(servo::Modifiers::SHIFT), "{routed:?}");
-        // A press, then a key that lends the page Shift again, then a move
-        // with no button: the release that ends the press finds Servo
-        // without Shift too.
-        s.context.simulate_mouse_down(center, left, gpui::Modifiers::shift());
-        s.context.simulate_event(shift_key("shift-c"));
-        key_up(&mut s.context, "shift-c");
-        s.context.simulate_mouse_move(center, None, gpui::Modifiers::shift());
-        let routed = Probe::route();
-        assert_eq!(routed.buttons, 0, "{routed:?}");
-        assert!(pointer_without(&routed, servo::Modifiers::SHIFT, &[Pointer::Press, Pointer::Release, Pointer::Move]), "{routed:?}");
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(taken.get(), 3, "{routed:?}");
-        assert_eq!((routed.modifiers, routed.keys, routed.buttons), (servo::Modifiers::empty(), 0, 0), "{routed:?}");
-        // Rule (F2, review 9): a release the router makes itself sees no
-        // Shift either. A press, then a key that lends the page Shift:
-        // Servo holds Shift and the button. The full queue refuses the
-        // reclaim of a move with no button; the page is reset, and the
-        // router ends the press, then the keys. The release finds Servo
-        // without Shift.
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_mouse_down(center, left, gpui::Modifiers::shift());
-        s.context.simulate_event(shift_key("shift-c"));
-        let routed = Probe::route();
-        assert!(routed.modifiers.contains(servo::Modifiers::SHIFT) && routed.buttons == 1, "{routed:?}");
-        s.probe.fill();
-        s.context.simulate_mouse_move(center, None, gpui::Modifiers::shift());
-        let routed = Probe::route();
-        let ups = at_releases(&routed);
-        assert!(!ups.is_empty() && ups.iter().all(|held| !held.contains(servo::Modifiers::SHIFT)), "{routed:?}");
-        assert_eq!((routed.modifiers, routed.keys, routed.buttons), (servo::Modifiers::empty(), 0, 0), "{routed:?}");
-        key_up(&mut s.context, "shift-c");
-        s.context.simulate_mouse_up(center, left, gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!((routed.modifiers, routed.keys, routed.buttons), (servo::Modifiers::empty(), 0, 0), "{routed:?}");
-        // Shift, then Ctrl, held before the page gets the keyboard: Shift,
-        // which a binding can take, stays the app's; Ctrl, bound to
-        // nothing, reaches the page with the click. GPUI counted Ctrl as
-        // other input, so no action takes Shift.
-        s.context.update(|window, cx| window.blur(cx));
-        draw(&mut s.context);
-        s.context.run_until_parked();
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::control_shift());
-        s.context.simulate_click(center, gpui::Modifiers::control_shift());
-        assert!(s.probe.has_keyboard());
-        let routed = Probe::route();
-        let control = servo::Modifiers::CONTROL;
-        assert!(!routed.pointer_held.is_empty() && routed.pointer_held.iter().all(|held| *held == control), "{routed:?}");
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(taken.get(), 3, "{routed:?}");
-        assert!(no_shift(&routed), "{routed:?}");
-        // A reset while the app's Shift is held keeps it the app's: the full
-        // queue refuses a key's up, the page is reset, and a click before
-        // Shift's release carries no Shift; its release runs the action.
-        draw(&mut s.context);
-        key_down(&mut s.context, "a", Some("a"));
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.probe.fill();
-        key_up(&mut s.context, "a");
-        Probe::route();
-        s.context.simulate_click(center, gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(taken.get(), 4, "{routed:?}");
-        assert!(no_shift(&routed) && pointer_without(&routed, servo::Modifiers::SHIFT, &[Pointer::Press, Pointer::Release]), "{routed:?}");
-        // A second notice of the same keys (Wayland) keeps Shift the app's.
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::shift());
-        s.context.simulate_click(center, gpui::Modifiers::shift());
-        s.context.simulate_modifiers_change(gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(taken.get(), 5, "{routed:?}");
-        assert!(no_shift(&routed) && pointer_without(&routed, servo::Modifiers::SHIFT, &[Pointer::Press, Pointer::Release]), "{routed:?}");
-    }
-
-    const UNDER_A_STOP: &str = r#"
-import { View, div } from "gpui-kit";
-import { WebPage, Web } from "gpui-component";
-export default class Page extends View {
-  init() { this.page = WebPage("data:text/html,a"); }
-  render() {
-    return div().relative().w(200).h(100)
-      .child(div().absolute().top(0).left(0).w(200).h(100).child(new Web(this.page)))
-      .child(div().absolute().top(0).left(150).w(50).h(100).on_mouse_up("left", (e, cx) => cx.stop_propagation()));
-  }
-}
-"#;
-
-    #[gpui::test]
-    fn a_release_an_element_in_front_stops_or_no_element_saw_ends_the_press(cx: &mut TestAppContext) {
-        let mut s = shown(cx, UNDER_A_STOP);
-        show_frame(&s.probe, &mut s.context);
-        let center = s.probe.center().unwrap();
-        let on_stop = gpui::point(center.x + gpui::px(75.), center.y);
-        Probe::route();
-        // Rule (M3): the release over the element that stops it still ends
-        // the press.
-        s.context.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::none());
-        assert_eq!(Probe::route().buttons, 1);
-        s.context.simulate_mouse_up(on_stop, gpui::MouseButton::Left, gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(routed.buttons, 0, "{routed:?}");
-        // A move with no button down while the page holds a press: no
-        // element saw its release, and the press ends.
-        s.context.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::none());
-        assert_eq!(Probe::route().buttons, 1);
-        s.context.simulate_mouse_move(center, None, gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(routed.buttons, 0, "{routed:?}");
-        assert!(s.probe.has_keyboard(), "the page keeps the keyboard");
-    }
-
-    /// A window root whose own listener, painted before the mod, stops every
-    /// release in the capture phase, before any listener of the mod's
-    /// elements runs: as an element behind the page that stops it.
-    struct StopsReleases(gpui::Entity<gpui_shell::ShellRoot>);
-    impl gpui::Render for StopsReleases {
-        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
-            use gpui::{ParentElement as _, Styled as _};
-            let stop = gpui::canvas(|_, _, _| (), |_, _, window, _| {
-                window.on_mouse_event(|_: &gpui::MouseUpEvent, phase, _, cx| {
-                    if phase == gpui::DispatchPhase::Capture {
-                        cx.stop_propagation();
-                    }
-                });
-            });
-            gpui::div().size_full().child(stop.absolute().size_full()).child(self.0.clone())
-        }
-    }
-
-    #[gpui::test]
-    fn a_release_an_element_behind_the_page_stops_first_still_ends_the_press(cx: &mut TestAppContext) {
-        cx.update(|cx| gpui_shell::init_with_components(cx, &crate::components::catalog()));
-        let staged = Staged::new();
-        std::fs::write(staged.0.join("main.js"), WEB_MOD).unwrap();
-        let runtime = ShellRuntime::new_isolated_with_components(crate::components::catalog()).unwrap();
-        let window = cx.add_window(|window, cx| StopsReleases(runtime.try_load(&staged.0, window, cx).unwrap()));
-        let mut context = VisualTestContext::from_window(window.into(), cx);
-        draw(&mut context);
-        context.run_until_parked();
-        let probe = Probe::latest().expect("the mod made a page state");
-        show_frame(&probe, &mut context);
-        let center = probe.center().unwrap();
-        let left = gpui::MouseButton::Left;
-        Probe::route();
-        context.simulate_mouse_down(center, left, gpui::Modifiers::none());
-        draw(&mut context);
-        context.simulate_keystrokes("a");
-        let routed = Probe::route();
-        assert_eq!((routed.buttons, routed.keys), (1, 1), "{routed:?}");
-        let pressed = button_point(&routed, servo::MouseButtonAction::Down).expect("the press reached the page");
-        // Rule (F5): the root stops the release before the page sees it; the
-        // page's next pointer event, here a move that still reports the
-        // button, finds the capture gone and ends the press, and not the
-        // page's key.
-        context.simulate_mouse_up(center, left, gpui::Modifiers::none());
-        context.simulate_mouse_move(center, Some(left), gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!((routed.buttons, routed.keys), (0, 1), "{routed:?}");
-        // Rule (review 7 minor): the release that recovers the hidden up is
-        // out of click distance of the press, though the pointer is there.
-        let scale = context.update(|window, _| window.scale_factor());
-        let radius = crate::web::input::buttons::CLICK_DISTANCE * scale * scale;
-        let released = button_point(&routed, servo::MouseButtonAction::Up).expect("a release reached the page");
-        assert!((released - pressed).length() > radius, "{pressed:?} {released:?}");
-        // A move with no button while the page holds a press ends the press
-        // too, and only the press.
-        context.simulate_mouse_down(center, left, gpui::Modifiers::none());
-        assert_eq!(Probe::route().buttons, 1);
-        context.simulate_mouse_move(center, None, gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!((routed.buttons, routed.keys), (0, 1), "{routed:?}");
-        assert!(probe.has_keyboard(), "the page keeps the keyboard");
-    }
-
-    /// A window root with the mod, and in front of it a strip over the
-    /// right of the page that hides the page from the pointer there
-    /// (`occlude`) and counts the right presses it gets, without stopping
-    /// them.
-    struct FrontStrip(gpui::Entity<gpui_shell::ShellRoot>, Rc<Cell<usize>>);
-    impl gpui::Render for FrontStrip {
-        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
-            use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
-            let count = self.1.clone();
-            let strip = gpui::div().id("strip").absolute().top_0().bottom_0().left(gpui::px(150.)).right_0().occlude()
-                .on_mouse_down(gpui::MouseButton::Right, move |_, _, _| count.set(count.get() + 1));
-            gpui::div().relative().size_full().child(self.0.clone()).child(strip)
-        }
-    }
-
-    #[gpui::test]
-    fn a_press_on_an_element_in_front_of_a_page_that_holds_a_press_is_not_the_pages(cx: &mut TestAppContext) {
-        cx.update(|cx| gpui_shell::init_with_components(cx, &crate::components::catalog()));
-        let staged = Staged::new();
-        std::fs::write(staged.0.join("main.js"), WEB_MOD).unwrap();
-        let runtime = ShellRuntime::new_isolated_with_components(crate::components::catalog()).unwrap();
-        let pressed = Rc::new(Cell::new(0));
-        let count = pressed.clone();
-        let window = cx.add_window(|window, cx| FrontStrip(runtime.try_load(&staged.0, window, cx).unwrap(), count));
-        let mut context = VisualTestContext::from_window(window.into(), cx);
-        draw(&mut context);
-        context.run_until_parked();
-        let probe = Probe::latest().expect("the mod made a page state");
-        show_frame(&probe, &mut context);
-        let (center, area) = (probe.center().unwrap(), probe.area().unwrap());
-        let on_strip = gpui::point(area.right() - gpui::px(5.), center.y);
-        assert!(on_strip.x > gpui::px(150.) && area.contains(&on_strip), "the strip hides part of the page");
-        let (left, right) = (gpui::MouseButton::Left, gpui::MouseButton::Right);
-        // The page has the keyboard first, so its press changes no focus and
-        // the window draws no new frame between the presses below.
-        context.simulate_click(center, gpui::Modifiers::none());
-        draw(&mut context);
-        Probe::route();
-        // Rule (R3, review 8 C): the page holds the pointer for its left
-        // press; a right press on the strip in front of it, before any new
-        // frame, is the strip's, not the page's: the capture alone is no
-        // hit.
-        context.simulate_mouse_down(center, left, gpui::Modifiers::none());
-        context.simulate_mouse_down(on_strip, right, gpui::Modifiers::none());
-        let routed = Probe::route();
-        assert_eq!(pressed.get(), 1, "the strip got its press: {routed:?}");
-        let presses: Vec<servo::MouseButton> = routed.sent.iter().filter_map(|event| match event {
-            servo::InputEvent::MouseButton(button) if button.action == servo::MouseButtonAction::Down => Some(button.button),
-            _ => None,
-        }).collect();
-        assert_eq!(presses, vec![servo::MouseButton::Primary], "{routed:?}");
-        context.simulate_mouse_up(on_strip, right, gpui::Modifiers::none());
-        context.simulate_mouse_up(center, left, gpui::Modifiers::none());
-        assert_eq!(Probe::route().buttons, 0);
-    }
-
-    /// Where the first button event of `action` in `routed` was, in device
-    /// pixels.
-    fn button_point(routed: &crate::web::engine::Routed, action: servo::MouseButtonAction) -> Option<servo::DevicePoint> {
-        routed.sent.iter().find_map(|event| match event {
-            servo::InputEvent::MouseButton(button) if button.action == action => match button.point {
-                servo::WebViewPoint::Device(point) => Some(point),
-                servo::WebViewPoint::Page(_) => None,
-            },
-            _ => None,
-        })
-    }
-
-    #[gpui::test]
-    fn replacing_the_page_at_one_place_ends_the_old_mount(cx: &mut TestAppContext) {
-        let source = r#"
-import { View, div } from "gpui-kit";
-import { WebPage, Web } from "gpui-component";
-export default class Page extends View {
-  init() { this.a = WebPage("data:text/html,a"); this.b = WebPage("data:text/html,b"); }
-  render() {
-    const page = this.a.title() === "swap" ? this.b : this.a;
-    const away = this.b.title() === "away";
-    return div().child(away ? div() : div().w(200).h(100).child(new Web(page)));
-  }
-}
-"#;
-        let mut s = shown(cx, source);
-        let [a, b] = <[Probe; 2]>::try_from(Probe::made()).ok().expect("two pages");
-        assert_eq!((a.mounts(), a.shown()), (1, Some(true)));
-        a.report_title("swap");
-        display_frame(&mut s.context);
-        s.context.run_until_parked();
-        // The same element id now shows b: a's mount ended, b's started.
-        assert_eq!((a.mounts(), a.shown()), (0, Some(false)), "a is unmounted and hidden");
-        assert_eq!((b.mounts(), b.shown()), (1, Some(true)), "b is mounted and shown");
-        let before = Probe::takes();
-        show_frame(&b, &mut s.context);
-        assert_eq!(Probe::takes(), before + 1, "b takes its frames");
-        // b leaves the window: its own mount goes, not a's.
-        b.report_title("away");
-        display_frame(&mut s.context);
-        display_frame(&mut s.context);
-        assert_eq!((b.mounts(), b.shown()), (0, Some(false)));
-        assert_eq!(a.mounts(), 0);
-    }
-
-    #[gpui::test]
-    fn tab_from_a_sibling_reaches_the_page(cx: &mut TestAppContext) {
-        let source = r#"
-import { View, div } from "gpui-kit";
-import { WebPage, Web } from "gpui-component";
-export default class Page extends View {
-  init(_props, cx) { this.page = WebPage("data:text/html,a"); this.handle = cx.focus_handle(); }
-  render() {
-    return div()
-      .child(div().id("before").track_focus(this.handle).tab_stop(true).w(20).h(20))
-      .child(div().w(200).h(100).child(new Web(this.page)));
-  }
-}
-"#;
-        let mut s = shown(cx, source);
-        s.context.update(|window, _| window.activate_window());
-        s.context.update(|window, cx| window.focus_next(cx));
-        draw(&mut s.context);
-        assert!(!s.probe.has_keyboard(), "the sibling has the focus");
-        s.context.simulate_keystrokes("tab");
-        draw(&mut s.context);
-        s.context.run_until_parked();
-        assert!(s.probe.has_keyboard(), "Tab moved the focus to the page");
-        assert_eq!(s.probe.focus().map(|(_, focused)| focused), Some(true));
-    }
-
-    #[gpui::test]
-    fn a_users_own_tab_binding_wins_over_the_page(cx: &mut TestAppContext) {
-        let mut s = shown(cx, WEB_MOD);
-        let taken = Rc::new(Cell::new(0));
-        let count = taken.clone();
-        // In a context above the page, as each section of keys.json has one
-        // (`keys::tab`): a binding with none outranks every context, so no
-        // mask of the page could take it.
-        s.context.update(|_, cx| {
-            cx.bind_keys([gpui::KeyBinding::new("tab", Configured, Some("ShellRoot"))]);
-            cx.on_action(move |_: &Configured, _| count.set(count.get() + 1));
-        });
-        click(&mut s);
-        Probe::inputs();
-        s.context.simulate_keystrokes("tab");
-        assert_eq!(taken.get(), 1, "the user's binding took Tab");
-        assert_eq!(keys_sent(), Vec::<String>::new());
-    }
-
-    #[gpui::test]
-    fn a_page_shown_in_another_window_reports_its_focus_there(cx: &mut TestAppContext) {
-        let source = r#"
-import { View, div } from "gpui-kit";
-import { WebPage, Web } from "gpui-component";
-const page = WebPage("data:text/html,shared");
-export default class Page extends View {
-  render() { return div().w(200).h(100).child(new Web(page)); }
-}
-"#;
-        let mut s = shown(cx, source);
-        // The first window closes; a second window of the same mod shows
-        // the module's page.
-        drop(s.root);
-        s.context.update(|window, _| window.remove_window());
-        s.context.run_until_parked();
-        let staged = &s._staged;
-        let runtime = s.runtime.clone();
-        let window = s.context.cx.add_window(|window, cx| RootedView(runtime.try_load(&staged.0, window, cx).unwrap()));
-        let mut second = VisualTestContext::from_window(window.into(), &s.context.cx);
-        draw(&mut second);
-        second.run_until_parked();
-        draw(&mut second);
-        let probe = Probe::latest().expect("the module's page");
-        assert_eq!(probe.shown(), Some(true), "a new page in the second window");
-        second.update(|window, _| window.activate_window());
-        show_frame(&probe, &mut second);
-        second.simulate_click(probe.center().unwrap(), gpui::Modifiers::none());
-        draw(&mut second);
-        assert!(probe.has_keyboard());
-        // The second window's loss of focus reaches the page.
-        second.update(|window, cx| window.blur(cx));
-        draw(&mut second);
-        second.run_until_parked();
-        assert!(!probe.has_keyboard(), "the loss of focus was reported");
-        assert_eq!(probe.focus().map(|(_, focused)| focused), Some(false));
-    }
-
-    const OVERLAPPING: &str = r#"
-import { View, div } from "gpui-kit";
-import { WebPage, Web } from "gpui-component";
-export default class Page extends View {
-  init() { this.a = WebPage("data:text/html,a"); this.b = WebPage("data:text/html,b"); }
-  render() {
-    return div().relative().w(200).h(100)
-      .child(div().absolute().top(0).left(0).w(200).h(100).child(new Web(this.a)))
-      .child(div().absolute().top(0).left(0).w(200).h(100).child(new Web(this.b)));
-  }
-}
-"#;
-
-    #[gpui::test]
-    fn two_overlapping_pages_get_one_press_on_the_front_one(cx: &mut TestAppContext) {
-        let mut s = shown(cx, OVERLAPPING);
-        let [a, b] = <[Probe; 2]>::try_from(Probe::made()).ok().expect("two pages");
-        show_frame(&a, &mut s.context);
-        show_frame(&b, &mut s.context);
-        Probe::inputs();
-        s.context.simulate_click(b.center().unwrap(), gpui::Modifiers::none());
-        let buttons: Vec<String> = Probe::inputs().into_iter().filter(|e| e.starts_with("button")).collect();
-        assert_eq!(buttons, vec!["button Down Primary".to_owned(), "button Up Primary".to_owned()]);
-        assert!(b.has_keyboard() && !a.has_keyboard(), "the front page took it");
-    }
-}
-
-#[cfg(not(all(target_os = "linux", feature = "servo")))]
-#[gpui::test]
-fn without_the_servo_feature_a_web_element_is_a_missing_import(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
-    let staged = Staged::new();
-    std::fs::write(staged.0.join("main.js"), WEB_MOD).unwrap();
-    let runtime = ShellRuntime::new_isolated_with_components(crate::components::catalog()).unwrap();
-    let window = cx.add_window(|_, _| Empty);
-    let error = window
-        .update(cx, |_, window, cx| runtime.try_load(&staged.0, window, cx).err())
-        .unwrap()
-        .expect("a build without the servo feature has no gpui-component module");
-    assert!(error.to_string().contains("gpui-component"), "{error}");
 }

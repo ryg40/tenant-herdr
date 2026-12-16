@@ -1,8 +1,6 @@
 [workspace]
-# HERDR-FORK: crates/freetype-sys-compat and vendor/stylo_derive belong to the
-# `servo` feature; see their patches below.
-members = ["crates/ghostty-sys", "crates/freetype-sys-compat"]
-exclude = ["vendor/gpui-kit", "vendor/gpui-pre", "vendor/gpui-pre-wgpu", "vendor/gpui-pre-apple", "vendor/gpui-pre-linux", "vendor/gpui-pre-macos", "vendor/gpui-pre-windows", "vendor/taffy", "vendor/quickjs-jit-runtime", "vendor/quickjs-jit-sys", "vendor/zed-xim", "vendor/xim-ctext", "vendor/stylo_derive"]
+members = ["crates/ghostty-sys"]
+exclude = ["vendor/gpui-kit", "vendor/gpui-pre", "vendor/gpui-pre-wgpu", "vendor/gpui-pre-apple", "vendor/gpui-pre-linux", "vendor/gpui-pre-macos", "vendor/gpui-pre-windows", "vendor/taffy", "vendor/quickjs-jit-runtime", "vendor/quickjs-jit-sys", "vendor/zed-xim", "vendor/xim-ctext"]
 resolver = "2"
 
 [workspace.package]
@@ -16,11 +14,6 @@ version = "0.1.17"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-
-# HERDR-FORK: Servo, the web engine, on Linux (src/web/mod.rs). Off by default;
-# on other systems the feature turns on nothing.
-[features]
-servo = ["dep:servo", "dep:gleam", "dep:glow", "dep:surfman", "dep:rustls", "dep:crossbeam-channel", "dep:dpi", "dep:euclid", "dep:thiserror", "dep:url"]
 
 [dependencies]
 ghostty-sys = { path = "crates/ghostty-sys" }
@@ -62,28 +55,6 @@ tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", 
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_linux = { package = "gpui-pre-linux", version = "=0.3.8", features = ["render-to-image"] }
-# HERDR-FORK: the `servo` feature. The Servo commit: main of
-# 2026-11-19, ahead of 0.9.0, which crates.io does not have yet; main still
-# says 0.8.0. Move to `version = "=0.9.0"` once it is published.
-# `--version` reads the rev from this line (src/web/mod.rs). With our
-# freetype-sys stand-in, `bundled_freetype` does nothing (see its Cargo.toml).
-servo = { optional = true, default-features = false, features = ["baked-in-resources", "bundled_freetype", "js_jit"], git = "https://github.com/servo/servo", rev = "1879c93bb85a45b41d6ade5820407eb70f5bc7ef", version = "0.8.0" }
-# HERDR-FORK: Servo's own versions, so they add no package: the host's
-# rendering context for Servo names their types.
-gleam = { optional = true, version = "0.15" }
-glow = { optional = true, version = "0.17.0" }
-surfman = { optional = true, version = "0.14.0" }
-# HERDR-FORK: Servo turns on rustls' aws-lc-rs and gpui-pre-reqwest turns on
-# ring; with both, rustls picks no provider and TLS panics. main() installs
-# ring first (src/web/mod.rs).
-rustls = { optional = true, version = "0.23", default-features = false, features = ["ring"] }
-# HERDR-FORK: the engine's thread, its queues, Servo's geometry and address
-# types, and its typed errors (src/web/engine.rs). All are in the lock already.
-crossbeam-channel = { optional = true, version = "0.5" }
-dpi = { optional = true, version = "0.1" }
-euclid = { optional = true, version = "0.22" }
-thiserror = { optional = true, version = "2" }
-url = { optional = true, version = "2.5" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -121,11 +92,6 @@ xim-ctext = { path = "vendor/xim-ctext" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 # Our copy: a flex item's min-content was measured even when unused (HERDR:).
 taffy = { path = "vendor/taffy" }
-# HERDR-FORK: zed-font-kit asks for freetype-sys 0.20 and Servo for 0.23; both
-# declare `links = "freetype"`, which Cargo allows once. Only Servo's 0.23
-# request matches this stand-in, which hands it 0.20; the default build keeps
-# crates.io's 0.20.1. See crates/freetype-sys-compat.
-freetype-sys = { path = "crates/freetype-sys-compat" }
 
 # Our copy: the JIT copied all its call feedback on every refresh scan and
 # threw it away, ~40% of the main thread with a mod of many small
@@ -138,13 +104,6 @@ quickjs-jit-runtime = { path = "vendor/quickjs-jit-runtime" }
 # collector keeps a suspended async function alive while a closure holds one
 # of its variables (an abort after a mod reload). Drop with quickjs-ng 0.16.
 quickjs-jit-sys = { path = "vendor/quickjs-jit-sys" }
-
-# HERDR-FORK: the `servo` feature. Stylo's derived `Ok(())?` cannot infer its
-# error type once serde_fmt is linked (gpui-pre 0.3.8 turns on log's
-# kv_unstable_serde): 16 x E0282. Our copy types the Ok; see
-# vendor/stylo_derive/README.md.
-[patch."https://github.com/servo/stylo"]
-stylo_derive = { path = "vendor/stylo_derive" }
 
 # With --target (CI builds Intel Macs on Apple Silicon), stripping a macOS
 # proc-macro loses what rustc loads from it: "can't find crate". Build-time

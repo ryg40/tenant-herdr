@@ -763,16 +763,6 @@ impl<'a> MaterializeRequest<'a> {
         Ok(ComponentAppEffects::new(self.runtime, application, view))
     }
 
-    /// HERDR: the application copy and script view this description belongs
-    /// to, for a native component whose resources must not outlive the copy
-    /// or whose script-readable state changes outside a script call: a key
-    /// no other live copy has (the one app effects key on), and the view to
-    /// [`crate::ScriptView::refresh`]. `None` without a root application.
-    pub fn owner(&self) -> Option<(usize, gpui::WeakEntity<crate::ScriptView>)> {
-        let (application, view) = self.application_owner.as_ref()?;
-        Some((Rc::as_ptr(application) as usize, view.clone()))
-    }
-
     /// The element id of the spec node being materialized: the script's `key`
     /// for it, or its address in the description.
     ///

@@ -8,7 +8,8 @@ the install tool does.
 | --- | --- | --- |
 | `settings.json` | `settings.json` | `"ui_font": "JetBrains Mono"`, `"theme": "claude-dark"` (`themes-local/claude-dark.json`) |
 | `shared.json` | `shared.json` | `"layout": "tenant-hairline"`: the start layout. `editor.features`: the editor is off. Its other switches default to on. |
-| `keys.json` | `keys.json` | the key bindings for Linux (the app's Windows keys use the same file) |
+| `keys.json` | `keys.json` | Linux and Windows shortcuts |
+| `keys.macos.json` | `keys.json` | Mac shortcuts, including all the shortcuts from `defaults/keys.macos.json` |
 
 `zoom` and `font_size` are no fork defaults: they depend on the display. The role models of
 `shared.json` are no fork default.
@@ -46,21 +47,18 @@ write of the app.
     fits the display. In a home with no `settings.json`, install writes no settings default and
     says that they come with the next install after the first start of the app.
   - The tool makes `shared.json` when the home has none: so the start layout reaches a new home.
-- `keys.json`, not on macOS (the app's `keys.macos.json` stays the default there): the whole file
-  or nothing.
-  - The whole file, when the home has no `keys.json`, or when its `keys.json` is byte for byte a
-    file that no person chose, and no binding of the fork default has a mark yet. The files that
-    no person chose: a `keys.json` that the app shipped (`defaults/keys.json`,
-    `src/keys/shipped/`), such a file with the `ctrl-shift-m` line of an earlier install, or an
-    earlier fork default (`keys-earlier/`).
-  - Else the file is the person's own, and the tool leaves the fork default out: the only change
-    there can be the chat line below. The plan says so, and the record marks the bindings of the
-    fork default as kept.
-- The chat binding `ctrl-shift-m` of `flat-tabs` has one owner. The whole fork default holds it.
-  Into a `keys.json` of a person, install adds `"ctrl-shift-m": "flat-tabs.toggle-chat"` as before
-  the fork defaults: only when neither the key nor the command is bound there and no chord starts
-  with the key. It adds the line one time: a person who removes it does not get it back.
-  `--no-defaults` does not change this line: it belongs to `flat-tabs` and is no fork default.
+- The tool writes the whole `keys.json` only if the record has no marks for key bindings.
+  An earlier install record without key marks does not prevent this update.
+  The file must be missing or match one of these files byte for byte on the same platform:
+  - The current app original in `defaults/` or an earlier one in `src/keys/shipped/`.
+  - An app original with only the chat line from an earlier install.
+  - An earlier fork default in `keys-earlier/macos/` on a Mac or `keys-earlier/` elsewhere.
+- The tool keeps personal shortcuts. It can add only the global shortcut for `flat-tabs.toggle-chat`:
+  `cmd-shift-m` on a Mac or `ctrl-shift-m` elsewhere. The tool adds it once, even with
+  `--no-defaults`, if the file exists and neither the shortcut nor the command has a binding.
+  A chord that starts with the shortcut also blocks the change. An existing chat shortcut stays,
+  including `ctrl-shift-m` from an earlier Mac install. If you remove a chat shortcut that
+  the tool recorded, it does not add another.
 - The theme file `themes-local/claude-dark.json`: only when `themes/` of the home has no
   `claude-dark.json`, or still the copy that install wrote. A theme of your own with that name
   stays. An install with `--no-defaults` does not copy it. The file is no setting: a later install
@@ -81,6 +79,29 @@ write of the app.
   it is, counts the default as done (the mark kept), and claims no write of it: rollback does not
   remove or change that value.
 
+## Mac shortcuts
+
+The fork keeps the app's Mac shortcuts and adds these bindings.
+In a shortcut, `cmd` means Command and `alt` means Option.
+A space separates two keystrokes.
+
+| Shortcut | Action |
+| --- | --- |
+| `cmd-shift-m` | Show or hide chat |
+| `cmd-alt-b` | Show or hide the right panel |
+| `cmd-alt-shift-b` | Show or hide the status bar |
+| `cmd-alt-shift-w` | Close this window. macOS uses `cmd-alt-w` to close all windows of an app. |
+| `cmd-shift-e` | Show or hide the editor |
+| `cmd-shift-j` | Move focus between the editor and the previous pane |
+| `cmd-shift-k` | Start or stop block selection |
+| `cmd-shift-s` | Send the marks now |
+| `cmd-shift-u` | Add the marks to the queue |
+| `cmd-shift-v` | Switch between Preview and Source |
+| `ctrl-b x` | Close the pane |
+| `ctrl-b v` | Split the pane to the right |
+| `ctrl-b -` | Split the pane down |
+| `ctrl-b ctrl-b` | Send Ctrl+B to the terminal program |
+
 ## The start layout
 
 Install writes `"layout": "tenant-hairline"` into each home whose `shared.json` has no `"layout"`
@@ -98,8 +119,8 @@ scripts/mods-local install
 Then start the app one time, close it, and run `scripts/mods-local install` again: the app made
 `settings.json` at its first start, and this install adds the settings defaults to it.
 
-In a home that has the key, open the palette (Ctrl+Shift+P) and choose `Layout: Tenant-hairline`
-one time. The app keeps that choice.
+If the home has the key, open the palette (Command+Shift+P on a Mac, Ctrl+Shift+P elsewhere).
+Choose `Layout: Tenant-hairline` once. The app keeps that choice.
 
 ## Keep the app's own defaults
 
@@ -164,9 +185,9 @@ does not write them either. A later `install` without the flag copies the theme 
 - A key that you add to `settings.json` or `shared.json` reaches each home one time, at its next
   install. A new value of a key that is there already does not reach a home that got the old value
   or has its own.
-- A binding that you add to `keys.json` reaches only a home that gets the whole file (see above). A
-  home that has an earlier fork default with its marks keeps it.
-- Before you change `keys.json`, copy the current file to `keys-earlier/<yyyymmdd>.json`. Install
-  then treats a `keys.json` that is byte for byte that file as not chosen by a person, in a home
-  whose record has no mark of the keys default.
+- A new binding reaches only a home that gets the whole file (see above).
+  A home with marks for an earlier fork default keeps it.
+- Before you change `keys.json`, copy it to `keys-earlier/<yyyymmdd>.json`.
+  For `keys.macos.json`, use `keys-earlier/macos/<yyyymmdd>.json`.
+  This keeps the originals for each platform separate.
 - Put no host value here: no host name, address, account, path, token, window size or click state.

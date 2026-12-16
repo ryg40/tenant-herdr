@@ -93,11 +93,18 @@ pub(super) struct LineSpan {
     pub(super) line_height: Pixels,
 }
 
+// HERDR-FORK: the handle retains only the last parse and list position.
+// A new element still owns its selection, callbacks and asynchronous parser.
+pub(super) type ScrollSnapshot = std::rc::Rc<std::cell::RefCell<Option<(RenderedText, ListState)>>>;
+pub(super) type LineRequest = (usize, bool, std::time::Instant);
+
 /// The state of a TextView.
 pub struct TextViewState {
     entity_id: EntityId,
     pub(super) focus_handle: FocusHandle,
     pub(super) list_state: ListState,
+    tracked: Option<ScrollSnapshot>,
+    source_line: Option<(usize, LineRequest)>,
 
     /// The bounds of the text view
     bounds: Bounds<Pixels>,
@@ -217,6 +224,8 @@ impl TextViewState {
             // as zero height until scrolled into view, which makes the
             // scrollbar jitter as more blocks get measured during scrolling.
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)).measure_all(),
+            tracked: None,
+            source_line: None,
             text_view_style: Arc::default(),
             code_block_actions: None,
             code_block_highlighter: None,
@@ -250,6 +259,12 @@ impl TextViewState {
         };
         this.increment_update(&text, false, cx);
         this
+    }
+
+    /// HERDR-FORK: expose the error the view displays to host render tests.
+    #[doc(hidden)]
+    pub fn parse_error(&self) -> Option<&str> {
+        self.parsed_error.as_ref().map(|error| error.as_str())
     }
 
     /// Get the text content.
@@ -501,6 +516,11 @@ impl TextViewState {
 
     fn increment_update(&mut self, text: &str, append: bool, cx: &mut Context<Self>) {
         self.revision += 1;
+        // HERDR-FORK: a line request never follows a remapped range into a later text.
+        if self.tracked.is_some() {
+            self.pending_reveal = None;
+            self.source_line = None;
+        }
         if !append {
             self.full_update_revision = self.revision;
             self.selection_revision = self.selection_revision.wrapping_add(1);
@@ -534,7 +554,9 @@ impl TextViewState {
                     );
                     self.parsed_content = content;
                     self.parsed_error = None;
-                    self.invalidate_measured_heights();
+                    if self.tracked.is_none() {
+                        self.invalidate_measured_heights();
+                    }
                     if !self.is_selecting {
                         self.reset_selection_and_adapter(cx);
                     }
@@ -584,7 +606,10 @@ impl TextViewState {
         match parsed_update.result {
             Ok(content) => {
                 let append = parsed_update.selection_compatible && !parsed_update.full_parse;
-                if append && self.full_update_revision <= self.committed_revision {
+                if self.tracked.is_none()
+                    && append
+                    && self.full_update_revision <= self.committed_revision
+                {
                     self.splice_appended_blocks(&content.document);
                 }
                 self.reconcile_range_highlights(&content.document, parsed_update.revision, append);
@@ -602,7 +627,7 @@ impl TextViewState {
                 self.parsed_content = content;
                 self.parsed_error = None;
                 self.compatible_layout_update = parsed_update.selection_compatible;
-                if parsed_update.full_parse {
+                if parsed_update.full_parse && self.tracked.is_none() {
                     self.invalidate_measured_heights();
                 }
             }
@@ -996,6 +1021,94 @@ pub(crate) enum TextViewMultiClickKind {
 }
 
 impl TextViewState {
+    // HERDR-FORK: bind a request after set_element_text, never to the old
+    // document that may still be on screen while a replacement parses.
+    pub(super) fn track_scroll(
+        &mut self,
+        tracked: Option<&ScrollSnapshot>,
+        line: Option<LineRequest>,
+    ) {
+        let changed = match (&self.tracked, tracked) {
+            (Some(a), Some(b)) => !std::rc::Rc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.list_state = ListState::new(0, gpui::ListAlignment::Top, px(1000.)).measure_all();
+            self.tracked = tracked.cloned();
+            self.source_line = None;
+            self.pending_reveal = None;
+        }
+        if let Some((line, top, issued)) = line {
+            // HERDR-FORK: asking every render must not restart the visibility check.
+            let pending = self.pending_reveal.take().and_then(|r| r.line_scroll);
+            let request = (line, top || pending == Some((line, true)), issued);
+            self.source_line =
+                (self.format == TextViewFormat::Markdown).then_some((self.revision, request));
+        }
+    }
+
+    fn sync_scroll(&mut self, now: Instant) {
+        let Some(tracked) = &self.tracked else { return };
+        if self.committed_revision == 0 || self.parsed_error.is_some() {
+            return;
+        }
+        // HERDR-FORK: expose HTML flow blocks once, regardless of wrapper depth.
+        use node::BlockNode;
+        let blocks = &mut self.parsed_content.document.blocks;
+        if self.format == TextViewFormat::Html
+            && let [BlockNode::Root { children, .. }] = blocks.as_slice()
+        {
+            fn flatten(nodes: &[BlockNode], out: &mut Vec<BlockNode>) {
+                for node in nodes {
+                    match node {
+                        BlockNode::Root { children, .. } => flatten(children, out),
+                        _ => out.push(node.clone()),
+                    }
+                }
+            }
+            let mut flow = Vec::with_capacity(children.len());
+            flatten(children, &mut flow);
+            *blocks = Arc::new(flow);
+        }
+        // HERDR-FORK: a writer may truncate before rewriting. render_root
+        // resets the live list, so detach it from the last nonempty snapshot.
+        if blocks.is_empty() {
+            if self.list_state.item_count() != 0 {
+                self.list_state =
+                    ListState::new(0, gpui::ListAlignment::Top, px(1000.)).measure_all();
+            }
+            return;
+        }
+        let current = self.rendered_text();
+        let mut snapshot = tracked.borrow_mut();
+        if snapshot.as_ref().is_none_or(|(text, _)| *text != current) {
+            if let Some((old, list)) = snapshot.as_ref() {
+                let top = list.logical_scroll_top();
+                if self.list_state.item_count() != list.item_count() {
+                    self.list_state.reset(list.item_count());
+                }
+                self.list_state.scroll_to(top);
+                current.restore_scroll(old, &self.list_state);
+            }
+            *snapshot = Some((current.clone(), self.list_state.clone()));
+        }
+        let Some((revision, (line, top, issued))) = self.source_line else {
+            return;
+        };
+        if revision != self.revision || issued.elapsed() > Duration::from_secs(3) {
+            self.source_line = None;
+        } else if revision == self.committed_revision {
+            self.source_line = None;
+            self.pending_reveal = current
+                .source_line(line)
+                .and_then(|range| PendingReveal::new(&current, &range, now));
+            if let Some(reveal) = &mut self.pending_reveal {
+                reveal.line_scroll = Some((line, top));
+            }
+        }
+    }
+
     /// Starts a frame of the pending reveal: the line to hand to rendering,
     /// and the block a scrollable view has to scroll to first, because it is
     /// off screen or the reveal is of a whole block.
@@ -1016,17 +1129,11 @@ impl TextViewState {
             return (None, None);
         };
 
-        let block_ix = pending.block_ix(&self.parsed_content.document);
-        let block_off_screen = |ix: usize| {
+        let reveal_block = pending.block_ix(&self.parsed_content.document).filter(|&ix| {
             let viewport = self.list_state.viewport_bounds();
-            self.list_state.bounds_for_item(ix).is_none_or(|item| {
+            self.scrollable && self.list_state.bounds_for_item(ix).is_none_or(|item| {
                 item.bottom() <= viewport.top() || item.top() >= viewport.bottom()
             })
-        };
-        let reveal_block = block_ix.filter(|ix| {
-            self.scrollable
-                && (pending.is_block() || !pending.was_laid_out())
-                && block_off_screen(*ix)
         });
         let request = pending.request();
         if pending.is_block() {
@@ -1065,6 +1172,7 @@ impl Render for TextViewState {
                 });
             }));
         }
+        self.sync_scroll(cx.background_executor().now());
         let (reveal, reveal_block) = self.reveal_frame(cx.background_executor().now(), window);
         // Built every frame, so everything in it is shared, not copied.
         let node_cx = NodeContext {
@@ -1156,7 +1264,15 @@ impl Render for TextViewState {
         // After `render_root`, which resets the list when the block count
         // changed other than by an append, and with it the scroll position.
         if let Some(block_ix) = reveal_block {
-            self.list_state.scroll_to_reveal_item(block_ix);
+            // HERDR-FORK: before first layout all measured heights are zero.
+            if self.tracked.is_some() && self.list_state.bounds_for_item(block_ix).is_none() {
+                self.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: block_ix,
+                    offset_in_item: px(0.),
+                });
+            } else {
+                self.list_state.scroll_to_reveal_item(block_ix);
+            }
         }
         content
     }

@@ -74,17 +74,13 @@ jobs:
             scripts/worktree.test.ts \
             scripts/settings.test.ts \
             scripts/tabs.test.ts
-      # Linux only so far: no test of this step is known to need Linux now (the Walkr page lookup
-      # of mods-local/walkr/walkr_read.py reads no /proc, and its test refuses /proc), but the
-      # step has not run on macOS yet. Add macOS after a run there passes.
+      # Both images include Node and Python 3. On macOS the image tests use the system
+      # decoder, not Pillow (the macos-15 arm64 image does not promise it).
       - name: Local mod tests
-        if: runner.os == 'Linux'
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_test_mods.py
           scripts/test-mods --unit
-      # The install, diff and rollback tool of the local mods; checked on Linux only so far.
       - name: Local mod install tool tests
-        if: runner.os == 'Linux'
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_mods_local.py
       # The isolation of the sandbox fixture, with a fake display, core and window: it needs bash,
       # /proc, setsid and a writable /var/tmp, so Linux only. No test needs a user namespace: the
@@ -113,7 +109,7 @@ jobs:
       # The Rust tests build target/debug/herdr-app for tests/*.rs. When they built none (a compile
       # failure, already red above), the check is skipped and the step says so.
       - name: Local mod checks
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() }}
         run: |
           if [ -f target/debug/herdr-app ] && [ -x target/debug/herdr-app ]; then
             scripts/test-mods --check --bin target/debug/herdr-app
@@ -150,10 +146,6 @@ jobs:
           tar -xzf "$tmp/$archive" -C "$tmp"
           # Advisories with no upgrade inside the pinned dependency tree. Remove an ID when its pin moves.
           ignore=(
-            # cookie 0.16.2: webdriver 0.54.0 of the pinned Servo revision needs cookie 0.16 (servo feature only).
-            --ignore RUSTSEC-2026-0594
-            # libsqlite3-sys 0.36.0: rusqlite 0.38 of the pinned Servo revision (servo feature only).
-            --ignore RUSTSEC-2026-0459
             # rsa 0.10.0-rc.18: llrt_crypto asks for the sha2 feature that rsa 0.10.0 removed.
             --ignore RUSTSEC-2023-0071
           )

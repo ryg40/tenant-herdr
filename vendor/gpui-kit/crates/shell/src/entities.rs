@@ -180,6 +180,9 @@ enum Record {
 pub(crate) struct PlainScrollHandle {
     pub(crate) handle: gpui::ScrollHandle,
     pub(crate) pending: Rc<Cell<Option<usize>>>,
+    // HERDR-FORK: retain the text scroll position, not the old view or its callbacks.
+    pub(crate) text: Rc<RefCell<Option<(gpui_base::RenderedText, gpui::ListState)>>>,
+    pub(crate) line: Rc<Cell<Option<(usize, bool, std::time::Instant)>>>,
 }
 
 // HERDR: script editor construction options, decoded before retaining any state.

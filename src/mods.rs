@@ -81,8 +81,7 @@ pub fn write_workspace() -> std::io::Result<()> {
         let _ = std::fs::remove_file(dir.join("CLAUDE.md"));
     }
     write_if_changed(&dir.join("herdr.d.ts"), DECLARATIONS)?;
-    // HERDR-FORK: the app's component catalog (src/components.rs).
-    let types = gpui_shell::type_declarations(&crate::components::catalog());
+    let types = gpui_shell::type_declarations(&gpui_shell::FrozenComponentRegistry::default());
     write_if_changed(&dir.join("gpui-kit.d.ts"), &types)?;
     let _ = std::fs::remove_dir_all(frame_dir());
     for (path, bytes) in FRAME_MODS {
@@ -1406,8 +1405,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
 
 /// The runtime's base layer, themed from settings.json.
 pub fn init(cx: &mut App) {
-    // HERDR-FORK: the app's component catalog (src/components.rs).
-    gpui_shell::init_with_components(cx, &crate::components::catalog());
+    gpui_shell::init(cx);
     apply_theme(cx);
 }
 
@@ -1431,6 +1429,11 @@ pub fn apply_theme(cx: &mut App) {
     // installed and falls back to a proportional font. Use the terminal font,
     // which ships. Set before the colors, so a failed color mapping keeps it.
     gpui_base::Theme::global_mut(cx).tokens.typography.mono = crate::settings::terminal_font().into();
+    // HERDR-FORK: same semantic colors as the Files mod's EditorState.
+    gpui_shell::set_text_view_syntax(cx, [
+        ("keyword", "ansi5"), ("string", "ansi2"), ("comment", "dim"), ("function", "ansi4"),
+        ("type", "ansi3"), ("number", "ansi1"), ("constant", "ansi6"),
+    ].map(|(name, token)| (name.to_owned(), crate::settings::color(token))).into());
     match serde_json::from_value::<gpui_base::ColorTokens>(palette) {
         Ok(colors) => {
             let theme = gpui_base::Theme::global_mut(cx);
@@ -1501,11 +1504,23 @@ fn mod_policy(inst: &Instance) -> (u64, gpui_shell::policy::Policy) {
     };
     let policy = gpui_shell::policy::Policy::new()
         .with_application(inst.key())
-        .with_capabilities(capabilities())
+        .with_capabilities(mod_grants(&inst.name))
         .with_shared_storage_path(dir.join(file))
         .with_host_module(module(inst.clone(), copy))
         .expect("herdr module is valid");
     (copy, policy)
+}
+
+// HERDR-FORK: a document in the editor preview must not start a request,
+// even if the host later installs an HTTP client. All editor roles must
+// share grants: QuickJS keys their shared store.js by capabilities.
+fn mod_grants(name: &str) -> Capabilities {
+    let grants = capabilities();
+    if name == "nvim-editor" {
+        grants.network(NetworkGrant::Denied)
+    } else {
+        grants
+    }
 }
 
 pub fn handle_link(
@@ -1547,6 +1562,14 @@ pub fn check_link_mod(dir: &Path) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_nvim_editor_lacks_a_network_grant() {
+        let editor = mod_grants("nvim-editor");
+        assert!(!editor.may_reach("images.example"));
+        assert!(!editor.may_request("https", "images.example", None, "GET", "/image.png"));
+        assert!(mod_grants("other").may_reach("images.example"));
+    }
 
     #[test]
     fn link_check_requires_the_named_export_without_running_the_module() {

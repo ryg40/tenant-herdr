@@ -42,18 +42,6 @@ pre-release: test docs-check
 build:
     cargo build --locked
 
-# HERDR-FORK: the app with Servo, the web engine (the `servo` feature).
-# mozjs_sys downloads a prebuilt SpiderMonkey; MOZJS_ATTESTATION=strict checks
-# a new download with `gh attestation verify` (needs gh, signed in) and stops
-# on failure. An archive already in the target folder is not checked again.
-# Without gh, build SpiderMonkey from source: MOZJS_FROM_SOURCE=1.
-# Have a system FreeType 2.13 or later with PNG (libfreetype-dev): without
-# one, FreeType's bundled copy is built without PNG, and glyphs of PNG
-# bitmap strikes, as in colour emoji fonts, do not load in pages.
-[linux]
-build-servo:
-    MOZJS_ATTESTATION=strict cargo build --locked --features servo
-
 test:
     bun test scripts/changes.test.ts scripts/files.test.ts scripts/machine-add.test.ts scripts/picker.test.ts scripts/palette.test.ts scripts/agents.test.ts scripts/spaces.test.ts scripts/mod-storage.test.ts scripts/worktree.test.ts scripts/settings.test.ts scripts/tabs.test.ts
     cargo test --locked

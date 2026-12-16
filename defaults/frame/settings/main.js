@@ -26,6 +26,7 @@ const EDITOR_SWITCHES = [
   ["column", true, "Editor column"],
   ["chrome", true, "Native tab line and status bar"],
   ["tree", true, "Files open in the editor", "Click a file in the tree to edit it instead of previewing it."],
+  ["preview", true, "File preview", "Switch between source and rendered Markdown or HTML in the editor column."],
   ["side", true, "Side panel (marks and queue)"],
   ["pickr", true, "Pickr block selection", "Select whole blocks of text for comments."],
   ["queue", true, "Send queue", "Send one queued message when the coordinator stops."],

@@ -304,7 +304,7 @@ test("the real reader gives a saved Pi record write access only for the terminal
 });
 
 test("a Claude Code session found by the fallback gives no send, no queued message, and no question key", async (t) => {
-  if (process.platform !== "linux") return;
+  if (process.platform !== "linux") return t.skip("the Claude Code process fallback needs Linux /proc");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "chat-claude-fb-ro-"));
   const claudeRoot = path.join(home, ".claude");
   const sid = "dddddddd-4444-4444-8444-444444444444";

@@ -3,8 +3,10 @@
 ## This repository is a fork
 
 This repository is a fork of [herdrdev/herdr-app](https://github.com/herdrdev/herdr-app) with local mods (`mods-local`, `layouts-local`, `themes-local`).
-Install it by a build from source. It needs [just](https://github.com/casey/just), Rust and Zig;
-[portable-checks.yml](.github/workflows/portable-checks.yml) names the versions of Rust and Zig and the Linux packages.
+Linux and macOS (Apple silicon) are the supported systems of this fork. Windows is not supported by the local mods.
+Install it by building from source. You need Rust `1.95.0` and Zig `0.16.0`;
+[portable-checks.yml](.github/workflows/portable-checks.yml) names the toolchain versions and the Linux packages.
+Install [just](https://github.com/casey/just) for the Linux build command below.
 
 ```sh
 git clone --recurse-submodules https://github.com/ryg40/tenant-herdr.git
@@ -13,16 +15,68 @@ just build
 scripts/install-linux
 ```
 
-On macOS, run `scripts/install-macos`; on Windows, run `scripts/install-windows.ps1`. Linux is the main platform of the fork.
 Then close the app, and install the local mods with `scripts/mods-local install`.
 It also writes the fork defaults of `defaults-local/` (UI font, theme, key bindings and the start layout `tenant-hairline`) where the app home has no value of its own, the UI font and theme only into a `settings.json` that the app made; `--no-defaults` leaves them out. Close the app before you run it.
 The start layout goes into each app home whose `shared.json` has no `"layout"` key. The app writes that key at its first start, so to start a new home with this layout, run the install before the first start: [defaults-local/README.md](defaults-local/README.md) gives the steps.
 
-The optional [Neovim editor](mods-local/nvim-editor/README.md) supports only local Linux spaces and is off by default.
+The optional [Neovim editor](mods-local/nvim-editor/README.md) supports local Linux and macOS spaces and is off by default.
 It downloads nothing until you run setup.
-With a compatible Neovim already installed, `scripts/nvim-editor setup` (or `setup --lazyvim`) downloads the pinned LazyVim plugins from GitHub.
-On Linux x86_64, `setup --nvim` downloads only Neovim from GitHub, and `setup --nvim --lazyvim` downloads both.
+With a compatible Neovim already installed, `scripts/nvim-editor setup` (or `scripts/nvim-editor setup --lazyvim`) downloads the pinned LazyVim plugins from GitHub.
+On Linux x86_64 and macOS arm64, `scripts/nvim-editor setup --nvim` downloads only Neovim from GitHub, and `scripts/nvim-editor setup --nvim --lazyvim` downloads both.
 Add `--dry-run` to list the downloads without fetching them.
+
+### macOS (Apple silicon)
+
+Install these tools first:
+
+- Xcode Command Line Tools (`xcode-select --install`). You do not need full Xcode: GPUI compiles shaders at run time, and `crates/ghostty-sys/build.rs` skips the xcframework. Command Line Tools also provide `git` and `python3` (3.9 or later).
+- Rust `1.95.0` and Zig `0.16.0` (the versions in [portable-checks.yml](.github/workflows/portable-checks.yml); this repository has no `rust-toolchain` file).
+- The `vendor/ghostty` submodule. Clone with `--recurse-submodules`, or run `git submodule update --init --depth 1` in an existing checkout.
+- `herdr-core` with `hc` on `PATH` (for example [ryg40/tenant-herdr-core](https://github.com/ryg40/tenant-herdr-core) for guarded chat sends and question cards).
+- Node.js `22.15` or later (`node`) for the local mod tests (`scripts/test-mods --unit`) and the optional chat bridge (`herdr-chat-bridge`).
+
+Build and install the app (`scripts/install-macos` runs `cargo build --release` directly, so `just` is optional):
+
+```sh
+git clone --recurse-submodules https://github.com/ryg40/tenant-herdr.git
+cd tenant-herdr
+scripts/install-macos
+```
+
+`scripts/install-macos` writes the bundle to `~/Applications/Herdr.app` and links `~/.local/bin/herdr-app` to `~/Applications/Herdr.app/Contents/MacOS/Herdr`.
+A running Herdr keeps the old version until you quit and open it again.
+
+Close Herdr first. For a new setup, create the app home before the first start.
+Review the output of `diff` before you install the local mods. It exits with status 1 for pending changes, findings or errors.
+
+```sh
+mkdir -p "${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"
+scripts/mods-local diff
+scripts/mods-local install
+```
+
+On macOS, `scripts/mods-local install` installs `defaults-local/keys.macos.json` as `~/.config/herdr-app/keys.json` when the home has no key marks and `keys.json` is missing or matches an untouched macOS default.
+It keeps personal shortcuts and adds only `cmd-shift-m` (`flat-tabs.toggle-chat`) once when neither the key nor the command is bound and no chord starts with it.
+See [Mac shortcuts](defaults-local/README.md#mac-shortcuts) for the full list.
+
+For the optional editor on macOS arm64, run `scripts/nvim-editor setup --nvim --dry-run` to preview the Neovim download.
+Add `--lazyvim` to include the plugins in the preview.
+Then run `scripts/nvim-editor setup --nvim` (Neovim only) or `scripts/nvim-editor setup --nvim --lazyvim` (Neovim and LazyVim).
+Run `scripts/nvim-editor doctor` to check startup.
+
+Known macOS limits:
+
+- Automatic `agy` transcript discovery needs Linux `/proc`.
+- The Claude Code process fallback without the hook needs Linux `/proc`.
+  After you install the mods, preview the hook changes for your existing Claude Code config folder.
+  Replace `~/.claude` if you use another folder. Run the second command to apply the plan.
+
+  ```sh
+  scripts/mods-local claude-hook --config ~/.claude
+  scripts/mods-local claude-hook --config ~/.claude --apply
+  ```
+
+- In editor Preview, local Markdown images stay links. The app's local image loader exists only on Linux.
 
 This fork sends no telemetry and no feedback, the app does not update itself, and it has no default release address.
 By default, the setup screen hides both "Install it for me" and "Update herdr-core" and downloads nothing; instead it shows manual build-from-source steps.

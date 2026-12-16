@@ -3,8 +3,11 @@ upgrade guard scripts/check-upstream-forks.mjs that its --unit runs.
 
 Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_test_mods.py
 """
+import contextlib
 import hashlib
+import io
 import json
+import runpy
 import shutil
 import subprocess
 import sys
@@ -54,6 +57,18 @@ class TestMods(unittest.TestCase):
         self.write("m/test/more.test.js", FAILING)
         result = self.tool("--unit")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipIf(shutil.which("node") is None, "no node on PATH")
+    def test_stalled_folder_fails_and_the_next_folder_runs(self):
+        marker = self.scratch / "ran"
+        self.write("first/stall.test.js", PASSING + "setTimeout(() => {}, 8000);\n")
+        self.write("next/run.test.js", PASSING + 'import fs from "node:fs";\n'
+                   + f'fs.writeFileSync({json.dumps(str(marker))}, "ok");\n')
+        unit = runpy.run_path(str(self.repo / "scripts/test-mods"))["unit"]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            passed = unit(self.scratch, timeout=2)
+        self.assertFalse(passed, output.getvalue())
+        self.assertTrue(marker.is_file(), output.getvalue())
 
     def test_check_leaves_the_mods_tree_unchanged(self):
         self.write("one/main.js", "export default {};\n")

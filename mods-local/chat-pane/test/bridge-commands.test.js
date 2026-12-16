@@ -396,6 +396,30 @@ test("a takeover of a stale claim whose taker process is gone is recovered; a li
   assert.equal(claimQuestion({ ...key, item: "q2" }, { folder }).reason, "taken");
 });
 
+test("a takeover mark of a running PID with another start time (the PID used again) holds nothing; with its own start time it holds", () => {
+  const folder = tmpClaims();
+  const old = (Date.now() - CLAIM_MAX_AGE_MS - 60_000) / 1000;
+  // A stale claim of `item` with one takeover mark of this process (PID) and `start`.
+  const stale = (item, start) => {
+    const key = { instanceKey: "k", session: ["s"], item };
+    const { claim } = claimQuestion(key, { folder });
+    utimesSync(claim.path, old, old);
+    const info = lstatSync(claim.path);
+    writeFileSync(`${claim.path}.${info.ino}-${Math.trunc(info.mtimeMs)}.takeover.0`,
+      JSON.stringify({ pid: process.pid, start, at: Date.now() }), { mode: 0o600 });
+    return { key, claim };
+  };
+  // Each mark names its process by the start time too (Linux /proc, macOS ps), the same at each read.
+  const own = claimQuestion({ instanceKey: "k", session: ["s"], item: "own" }, { folder });
+  const { start } = JSON.parse(readFileSync(own.claim.path, "utf8"));
+  assert.equal(typeof start, "string");
+  const same = stale("same", start);
+  assert.equal(claimQuestion(same.key, { folder }).reason, "taken");
+  const reused = stale("reused", `${start}0`);
+  assert.ok(claimQuestion(reused.key, { folder }).claim);
+  assert.equal(reused.claim.held(), false);
+});
+
 // A call of two questions: Colour (single-select), then Features (multi-select, its last tab) with
 // the commit row `Submit` of Claude Code 2.1.337. The screen of each step follows the keys so far;
 // `wrongBox`: after the first digit of Features the screen shows another box checked.

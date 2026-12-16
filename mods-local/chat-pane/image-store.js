@@ -1,11 +1,20 @@
-// The programs behind image input in the chat view (ticket 486, Linux): image-files.js with the
-// `exec` of the "herdr" module, and `hc put` for a terminal on another machine.
+// The programs behind image input in the chat view (ticket 486, Linux and macOS): image-files.js
+// with the `exec` of the "herdr" module, and `hc put` for a terminal on another machine.
 // Never called while checking() is true.
-import { exec, hc } from "herdr";
+import { exec, hc, window as herdrWindow } from "herdr";
 import { createImageStore } from "./image-files.js";
 
+// The window's platform picks the programs of each step (macOS: image-files-macos.js).
+function platform() {
+  try {
+    return herdrWindow()?.platform ?? null;
+  } catch {
+    return null;
+  }
+}
+
 // Shared by the copies of the view (module code runs once per source version, defaults/AGENTS.md).
-const images = createImageStore({ exec });
+const images = createImageStore({ exec, platform });
 
 /** { dir, kept, checked, remote, sent, sizes, unsafe, version }: what the thread and the tray read. */
 export function imageStore() {

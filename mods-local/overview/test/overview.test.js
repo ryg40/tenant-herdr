@@ -13,6 +13,7 @@ import { pathTo, panelBlock, isShown, toggle, closeOwn, closeOnFocus, ownPanel, 
 import { SAMPLE } from "../sample.js";
 import { toRead, excerptLines } from "../excerpt.js";
 import { cpuTimes, cpuPercent, memory } from "../proc.js";
+import { NOT_DARWIN_CODE, sysctlMemory, macMemory, iostatCpuPercent, parseMacStats, missingShError } from "../macos.js";
 
 const program = { key: "claude", name: "Claude Code", icon: null, tint: false };
 let n = 0;
@@ -414,8 +415,8 @@ const STUBS = {
     export const agents = () => s().agents;
     export const terminals = () => [];
     export const panes = () => [];
-    export const spaces = () => [];
-    export const machines = () => [];
+    export const spaces = () => s().spaces;
+    export const machines = () => s().machines;
     export const layout = () => s().tree;
     export const props = () => s().props;
     export const run = (name, args) => { s().queue.push([name, args]); return null; };
@@ -423,10 +424,10 @@ const STUBS = {
     export const shared = (key) => s().shared[key] ?? null;
     export const setShared = (key, value) => { s().shared[key] = value; return null; };
     export const settings = () => ({ theme: "obsidian-hairline", zoom: 1 });
-    export const readTextFile = async () => null;
+    export const readTextFile = (path, opts) => s().readTextFile(path, opts);
     export const checking = () => false;
     export const notify = (note) => { s().notes.push(note); return "n1"; };
-    export const exec = async () => ({ code: 1, stdout: "", stderr: "" });
+    export const exec = (cmd, args, opts) => s().exec(cmd, args, opts);
   `,
 };
 
@@ -458,9 +459,15 @@ const byId = (el, id) => {
   return null;
 };
 const nodeOf = (tree, id) => pathTo(tree, id)?.at(-1);
+let modSeq = 0;
 
-async function withCopies(fn) {
-  const state = { agents: [], tree: null, props: {}, queue: [], shared: {}, notes: [], focused: [], timers: [], element };
+async function withCopies(fn, { runSpawn = false } = {}) {
+  const state = {
+    agents: [], spaces: [], machines: [], tree: null, props: {}, queue: [], shared: {}, notes: [], focused: [], timers: [],
+    readTextFile: async () => null,
+    exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+    element,
+  };
   const flush = () => {
     for (const [name, args] of state.queue.splice(0)) {
       if (name === "pane.focus") state.focused.push(args.pane);
@@ -470,7 +477,19 @@ async function withCopies(fn) {
     }
   };
   const store = new Map();
-  const cx = { notify() {}, spawn() {}, timer: { every: (_ms, tick) => (state.timers.push(tick), { cancel() {} }), after: () => ({ cancel() {} }) } };
+  const pending = [];
+  const cx = {
+    notify() {},
+    spawn(task) {
+      if (!runSpawn) return;
+      const p = Promise.resolve().then(() => task(cx));
+      pending.push(p);
+    },
+    timer: { every: (_ms, tick) => (state.timers.push(tick), { cancel() {} }), after: () => ({ cancel() {} }) },
+  };
+  const drain = async () => {
+    while (pending.length) await Promise.all(pending.splice(0));
+  };
   globalThis.__overview = state;
   globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
   const hooks = registerHooks({
@@ -478,7 +497,7 @@ async function withCopies(fn) {
     load: (url, context, next) => (url.startsWith("overview-stub:") ? { format: "module", shortCircuit: true, source: STUBS[url.slice("overview-stub:".length)] } : next(url, context)),
   });
   try {
-    const { default: Overview } = await import("../main.js");
+    const { default: Overview } = await import(`../main.js?case=${++modSeq}`);
     // A new copy as the app makes one for a block with these props.
     const copy = async (props) => {
       state.props = props;
@@ -492,7 +511,7 @@ async function withCopies(fn) {
       byId(entry.render(cx), "overview-toggle").click();
       flush();
     };
-    await fn({ state, copy, click, cx });
+    await fn({ state, copy, click, cx, drain });
   } finally {
     hooks.deregister();
     delete globalThis.__overview;
@@ -633,4 +652,239 @@ test("a new alert alone opens nothing: it only changes the entry's count", async
     assert.deepEqual(state.queue, []);
     assert.equal(nodeOf(state.tree, "overview").hidden, true);
   });
+});
+
+// Real output captured from an Apple Silicon Mac (macOS 27.3, 16 GiB RAM, 16384 B pages).
+const REAL_MAC_SYSCTL = "17179869184\n16384\n";
+const REAL_MAC_VM_STAT = [
+  "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+  "Pages free:                                   175286.",
+  "Pages active:                                 135798.",
+  "Pages inactive:                               138347.",
+  "Pages speculative:                              5856.",
+  "Pages throttled:                                   0.",
+  "Pages wired down:                             184895.",
+  "Pages purgeable:                                2200.",
+  "File-backed pages:                            142473.",
+  "Anonymous pages:                              137528.",
+  "Pages stored in compressor:                   752732.",
+  "Pages occupied by compressor:                 367794.",
+].join("\n");
+const REAL_MAC_IOSTAT = [
+  "      cpu",
+  " us sy id",
+  "  8  3 89",
+  " 50 25 26",
+].join("\n");
+const REAL_MAC_IOSTAT_FULL = [
+  "              disk0               disk4       cpu    load average",
+  "    KB/t  tps  MB/s     KB/t  tps  MB/s  us sy id   1m   5m   15m",
+  "   41.41  114  4.62   405.24    0  0.01   7  3 90  2.04 1.93 1.85",
+  "  685.33    3  1.99     0.00    0  0.00   3  2 95  2.04 1.93 1.85",
+].join("\n");
+const REAL_MAC_STDOUT = `---SYSCTL---\n${REAL_MAC_SYSCTL}---VM_STAT---\n${REAL_MAC_VM_STAT}\n---IOSTAT---\n${REAL_MAC_IOSTAT}\n`;
+
+test("macOS stats parsers handle real Mac output and return null (never false zero) on bad or partial text", () => {
+  assert.deepEqual(sysctlMemory(REAL_MAC_SYSCTL), { memsize: 17179869184, pagesize: 16384 });
+  assert.deepEqual(macMemory(REAL_MAC_SYSCTL, REAL_MAC_VM_STAT), {
+    used: ((137528 - 2200) + 184895 + 367794) * 16384,
+    total: 17179869184,
+  });
+  // Zero purgeable pages is valid, not missing.
+  assert.deepEqual(macMemory(REAL_MAC_SYSCTL, REAL_MAC_VM_STAT.replace("2200.", "0.")), {
+    used: (137528 + 184895 + 367794) * 16384,
+    total: 17179869184,
+  });
+  assert.equal(iostatCpuPercent(REAL_MAC_IOSTAT), 74);
+  assert.equal(iostatCpuPercent(REAL_MAC_IOSTAT_FULL), 5);
+  assert.deepEqual(parseMacStats({ code: 0, stdout: REAL_MAC_STDOUT, stderr: "" }), {
+    darwin: true,
+    cpu: 74,
+    mem: { used: 11272470528, total: 17179869184 },
+  });
+
+  // Single-sample iostat (since-boot only) or bogus 0/0/0 row must yield null, never boot average or 100%.
+  for (const bad of [null, undefined, "", "us sy id\n 8 3 89\n", "us sy id\n 8 3 89\n 0 0 0\n", "us sy id\n 8 3 89\n x y z\n", "us sy id\n 8 3 89\n 50 50 50\n"]) {
+    assert.equal(iostatCpuPercent(bad), null, JSON.stringify(bad));
+  }
+  for (const bad of [null, undefined, "", "17179869184\n", "0\n16384\n", "17179869184\n0\n", "17179869184\nabc\n"]) {
+    assert.equal(sysctlMemory(bad), null, JSON.stringify(bad));
+  }
+  // Missing required vm_stat lines or used > total must yield null, never false zero.
+  assert.equal(macMemory(REAL_MAC_SYSCTL, REAL_MAC_VM_STAT.replace(/^Anonymous pages:.*$/m, "")), null);
+  assert.equal(macMemory(REAL_MAC_SYSCTL, REAL_MAC_VM_STAT.replace(/^Pages occupied by compressor:.*$/m, "")), null);
+  assert.equal(macMemory("16384\n16384\n", REAL_MAC_VM_STAT), null);
+
+  // Partial failure: one failing tool leaves the other value intact and sets the failed one to null.
+  assert.deepEqual(parseMacStats({ code: 0, stdout: `---SYSCTL---\n${REAL_MAC_SYSCTL}---VM_STAT---\n${REAL_MAC_VM_STAT}\n---IOSTAT---\n`, stderr: "" }), {
+    darwin: true,
+    cpu: null,
+    mem: { used: 11272470528, total: 17179869184 },
+  });
+  assert.deepEqual(parseMacStats({ code: 0, stdout: `---SYSCTL---\n---VM_STAT---\n---IOSTAT---\n${REAL_MAC_IOSTAT}\n`, stderr: "" }), {
+    darwin: true,
+    cpu: 74,
+    mem: null,
+  });
+  // Non-Darwin exit, non-zero exit, missing markers, and missing-sh error helper.
+  assert.deepEqual(parseMacStats({ code: NOT_DARWIN_CODE, stdout: "", stderr: "" }), { darwin: false, cpu: null, mem: null });
+  assert.deepEqual(parseMacStats({ code: 1, stdout: REAL_MAC_STDOUT, stderr: "" }), { darwin: null, cpu: null, mem: null });
+  assert.deepEqual(parseMacStats({ code: 0, stdout: "---SYSCTL---\n17179869184\n16384\n", stderr: "" }), { darwin: null, cpu: null, mem: null });
+  assert.equal(missingShError(new Error("cannot start sh: No such file")), true);
+  assert.equal(missingShError(new Error("cannot run sh: No such file")), true);
+  assert.equal(missingShError(new Error("sh took longer than 4 s and was stopped")), false);
+});
+
+test("host stats remember Linux vs macOS per machine, never overlap per machine, and re-probe after reconnect", async () => {
+  await withCopies(async ({ state, copy, cx, drain }) => {
+    state.tree = JSON.parse(HAIRLINE_TEXT);
+    nodeOf(state.tree, "hosts").hidden = false;
+    state.spaces = [
+      { id: "sp-local", name: "here", machine: null, tabs: [] },
+      { id: "mac/sp-1", name: "mac-repo", machine: "mac", tabs: [] },
+      { id: "win/sp-1", name: "win-repo", machine: "win", tabs: [] },
+    ];
+    state.machines = [
+      { name: null, layout: "ready" },
+      { name: "mac", layout: "ready" },
+      { name: "win", layout: "ready" },
+    ];
+
+    const procCalls = [];
+    const execCalls = [];
+    let procSeq = 0;
+    let macGate = null;
+    let macMode = "macos";
+    let localReject = false;
+
+    state.readTextFile = async (path, opts) => {
+      const on = opts?.on ?? null;
+      procCalls.push({ on, path });
+      if (on === null) {
+        if (localReject) throw new Error("transient read error");
+        procSeq += 1;
+        if (path === "/proc/stat") return `cpu  ${10 * procSeq} 0 10 ${70 * procSeq} 10 0 0 0\n`;
+        return "MemTotal: 1000 kB\nMemAvailable: 250 kB\n";
+      }
+      if (on === "mac" && macMode === "linux") {
+        if (path === "/proc/stat") return "cpu  20 0 10 70 0 0 0 0\n";
+        return "MemTotal: 2000 kB\nMemAvailable: 500 kB\n";
+      }
+      return null;
+    };
+    state.exec = async (cmd, args, opts) => {
+      execCalls.push({ cmd, on: opts?.on ?? null, timeout: opts?.timeout });
+      if (opts?.on === "win") return { code: NOT_DARWIN_CODE, stdout: "", stderr: "" };
+      if (macGate) await macGate;
+      return { code: 0, stdout: REAL_MAC_STDOUT, stderr: "" };
+    };
+
+    const hostsView = await copy({ view: "hosts" });
+    // Tick 1: Linux local stays on /proc (no exec); Mac remote probes /proc once then runs macOS exec;
+    // Windows remote probes /proc, gets NOT_DARWIN_CODE, and caches "none" for one minute.
+    hostsView.readAll(10_000, cx);
+    await drain();
+    assert.equal(execCalls.filter((c) => c.on === null).length, 0, "Linux machine never starts a macOS command");
+    assert.equal(execCalls.filter((c) => c.on === "mac").length, 1);
+    assert.equal(execCalls.find((c) => c.on === "mac").timeout > 0, true);
+    assert.equal(hostsView.hub.load["mac"].cpu, 74);
+    assert.deepEqual(hostsView.hub.load["mac"].mem, { used: 11272470528, total: 17179869184 });
+    assert.deepEqual(hostsView.hub.load[""].mem, { used: 750 * 1024, total: 1000 * 1024 });
+
+    // Tick 2: Mac skips /proc completely; Linux still never runs exec; Windows is skipped for one minute.
+    const procBefore = procCalls.length;
+    const execBefore = execCalls.length;
+    hostsView.readAll(15_000, cx);
+    await drain();
+    assert.equal(procCalls.slice(procBefore).filter((c) => c.on === "mac").length, 0, "Mac does not retry /proc");
+    assert.equal(procCalls.slice(procBefore).filter((c) => c.on === "win").length, 0, "unsupported host skipped for one minute");
+    assert.equal(execCalls.slice(execBefore).filter((c) => c.on === null).length, 0, "Linux never runs exec");
+    assert.equal(execCalls.slice(execBefore).filter((c) => c.on === "mac").length, 1);
+    assert.equal(execCalls.slice(execBefore).filter((c) => c.on === "win").length, 0);
+
+    // At most one call in flight per machine: a second tick while mac's exec is pending starts none.
+    let releaseMac;
+    macGate = new Promise((r) => { releaseMac = r; });
+    const execBeforeBusy = execCalls.length;
+    hostsView.readAll(20_000, cx);
+    await Promise.resolve();
+    hostsView.readAll(25_000, cx);
+    await Promise.resolve();
+    assert.equal(execCalls.slice(execBeforeBusy).filter((c) => c.on === "mac").length, 1, "no overlapping exec per machine");
+    releaseMac();
+    macGate = null;
+    await drain();
+
+    // Transient /proc rejection on Linux does not trigger a macOS command.
+    localReject = true;
+    const execBeforeErr = execCalls.length;
+    hostsView.readAll(30_000, cx);
+    await drain();
+    assert.equal(execCalls.slice(execBeforeErr).filter((c) => c.on === null).length, 0);
+    localReject = false;
+
+    // Reconnect: mac goes unavailable then returns as a Linux machine -> re-probed fresh.
+    state.machines = [
+      { name: null, layout: "ready" },
+      { name: "mac", layout: "unavailable" },
+      { name: "win", layout: "ready" },
+    ];
+    hostsView.readAll(31_000, cx);
+    assert.equal(hostsView.hub.load["mac"].source, null);
+    assert.equal(hostsView.hub.load["mac"].cpu, null);
+    assert.equal(hostsView.hub.load["mac"].mem, null);
+
+    macMode = "linux";
+    state.machines = [
+      { name: null, layout: "ready" },
+      { name: "mac", layout: "ready" },
+      { name: "win", layout: "ready" },
+    ];
+    const procBeforeRe = procCalls.length;
+    const execBeforeRe = execCalls.length;
+    hostsView.readAll(36_000, cx);
+    await drain();
+    assert.equal(procCalls.slice(procBeforeRe).filter((c) => c.on === "mac").length, 2, "reconnected machine re-probes /proc");
+    assert.equal(execCalls.slice(execBeforeRe).filter((c) => c.on === "mac").length, 0);
+    assert.deepEqual(hostsView.hub.load["mac"].mem, { used: 1500 * 1024, total: 2000 * 1024 });
+  }, { runSpawn: true });
+
+  // Local Mac (machine === null): exec receives no `on` property and skips /proc after probe;
+  // an unprobed machine whose /proc read rejects never starts a macOS command.
+  await withCopies(async ({ state, copy, cx, drain }) => {
+    state.tree = JSON.parse(HAIRLINE_TEXT);
+    nodeOf(state.tree, "hosts").hidden = false;
+    state.spaces = [
+      { id: "sp-local", name: "mac-local", machine: null, tabs: [] },
+      { id: "glitch/sp-1", name: "glitch-repo", machine: "glitch", tabs: [] },
+    ];
+    state.machines = [
+      { name: null, layout: "ready" },
+      { name: "glitch", layout: "ready" },
+    ];
+    const procCalls = [];
+    const execOpts = [];
+    state.readTextFile = async (path, opts) => {
+      const on = opts?.on ?? null;
+      procCalls.push({ on, path });
+      if (on === "glitch") throw new Error("hc exec: timed out");
+      return null;
+    };
+    state.exec = async (_cmd, _args, opts) => {
+      execOpts.push(opts);
+      return { code: 0, stdout: REAL_MAC_STDOUT, stderr: "" };
+    };
+    const hostsView = await copy({ view: "hosts" });
+    hostsView.readAll(10_000, cx);
+    await drain();
+    assert.equal(execOpts.length, 1, "only local Mac ran exec; rejected /proc did not");
+    assert.equal("on" in execOpts[0], false, "local Mac exec omits `on`");
+    assert.equal(hostsView.hub.load[""].cpu, 74);
+    assert.equal(hostsView.hub.load["glitch"].source, null);
+
+    const procBefore = procCalls.length;
+    hostsView.readAll(15_000, cx);
+    await drain();
+    assert.equal(procCalls.slice(procBefore).filter((c) => c.on === null).length, 0, "local Mac skips /proc after probe");
+  }, { runSpawn: true });
 });

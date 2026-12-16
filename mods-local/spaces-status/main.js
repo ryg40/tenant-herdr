@@ -48,6 +48,7 @@ import {
   sharedRoleSetRunner,
   helperCommandFromLayout,
   isSpaceReachable,
+  deletedSpacePredicate,
   isMachineReadyForTokens,
   coordinatorTokenBar,
 } from "../_lib/role-set-runner.js";
@@ -56,6 +57,7 @@ import {
   renderRoleSetPanel,
   renderRoleSetPopoverBody,
   renderFavoritesPopoverBody,
+  renderAccountPopoverBody,
 } from "./role-set-panel.js";
 import {
   MAX_FAVORITES,
@@ -238,7 +240,7 @@ export default class Spaces extends View {
   init(_props, cx) {
     const p = props() ?? {};
     this.isRoleSetPopover = Boolean(p.roleSetPopover);
-    this.isFavoritesPopover = Boolean(p.roleFavoritesPopover);
+    this.isDropdown = Boolean(p.roleFavoritesPopover || p.accountFamily);
     this.roleSet = sharedRoleSetRunner({
       exec,
       readTextFile,
@@ -251,8 +253,8 @@ export default class Spaces extends View {
     this.roleSetOwner = Symbol(
       this.isRoleSetPopover
         ? "spaces-role-set-popover"
-        : this.isFavoritesPopover
-          ? "spaces-role-favorites-popover"
+        : this.isDropdown
+          ? "spaces-role-dropdown"
           : "spaces-view",
     );
     this.unsubscribeRoleSet = null;
@@ -289,7 +291,7 @@ export default class Spaces extends View {
         unsubscribe();
       };
     }
-    if (this.isRoleSetPopover || this.isFavoritesPopover) {
+    if (this.isRoleSetPopover || this.isDropdown) {
       this.popoverFocus = cx.focus_handle();
       this.popoverFocus.focus();
       roleSetPopover.registerOverlay(p);
@@ -351,7 +353,7 @@ export default class Spaces extends View {
     this.unsubscribeRoleSet?.();
     this.unsubscribeRoleSet = null;
     this.roleSet?.releaseOwner(this.roleSetOwner);
-    if (this.isRoleSetPopover || this.isFavoritesPopover) {
+    if (this.isRoleSetPopover || this.isDropdown) {
       roleSetPopover.closeOverlayState(props()?.overlay);
     } else {
       roleSetPopover.closeActive();
@@ -1635,45 +1637,49 @@ export default class Spaces extends View {
       });
   }
 
-  renderFavoritesPopover() {
-    const t = theme();
+  renderDropdown() {
     const p = props() ?? {};
-    const spaceId = typeof p.spaceId === "string" ? p.spaceId : null;
-    if (!spaceId) return div().id("role-favorites-popover-empty");
-    const space = spaces().find((s) => s.id === spaceId) ?? null;
-    if (!space) return div().id("role-favorites-popover-empty");
+    const space = spaces().find((s) => s.id === p.spaceId);
+    if (!space) return div().id("role-dropdown-empty");
     const spaceMachine = space.machine ?? null;
     const machineModels = this.roleSet.modelsForMachine(spaceMachine);
-    const roles = readSpaceRoles(shared, spaceId, machineModels);
+    const common = { t: theme(), spaceMachine, machineModels, api: ROLE_SET_PANEL_API };
     const closeSelf = () => {
       roleSetPopover.closeOverlayState(p.overlay);
       closeOverlay(p.overlay);
     };
-    return renderFavoritesPopoverBody({
-      t,
-      mono: monoFont(),
-      spaceId,
-      spaceMachine,
-      roles,
-      machineModels,
-      sample: false,
-      roleSet: this.roleSet,
-      shared,
-      setShared,
-      onSelectClose: closeSelf,
-      api: ROLE_SET_PANEL_API,
-    })
-      .track_focus(this.popoverFocus)
-      .on_key_down((e) => {
-        if (e.key === "escape") {
-          closeSelf();
-        }
+    const body = p.accountFamily
+      ? renderAccountPopoverBody({
+          ...common, family: p.accountFamily, onPick: (account) => roleSetPopover.pickAccount(p.overlay, account),
+        })
+      : renderFavoritesPopoverBody({
+          ...common, mono: monoFont(), spaceId: space.id, roles: readSpaceRoles(shared, space.id, machineModels),
+          sample: false, roleSet: this.roleSet, shared, setShared, onSelectClose: closeSelf,
+        });
+    return body.track_focus(this.popoverFocus).on_key_down((e) => {
+      if (e.key === "escape") closeSelf();
+    });
+  }
+
+  openAccount(space, choice, e, cx) {
+    // The sidebar owns the waiting pick, not the popup which closes on selection.
+    roleSetPopover.openAccountPopover(space, choice, e, cx, (account) => {
+      const helper = helperCommandFromLayout(layout(), MOD_NAME);
+      this.roleSet.requestAccount({
+        space, family: choice.family, account, owner: this.roleSetOwner, helper,
+        isCurrent: () => {
+          const live = spaces().find((s) => s.active);
+          return live?.id === space.id && (live.machine ?? null) === (space.machine ?? null)
+            && this.isRolePanelOpen() && !narrow() && this.isSpaceReachable(live)
+            && helperCommandFromLayout(layout(), MOD_NAME) === helper;
+        },
       });
+    });
   }
 
   render(cx) {
     if (this.isRoleSetPopover) return this.renderRoleSetPopover();
-    if (this.isFavoritesPopover) return this.renderFavoritesPopover();
+    if (this.isDropdown) return this.renderDropdown();
     const t = theme();
     const tree = layout();
     const collapsed = narrow();
@@ -1687,8 +1693,6 @@ export default class Spaces extends View {
       roleSetPopover.closeActive();
     }
     const activeRoles = activeSpace ? readSpaceRoles(shared, activeSpace.id) : {};
-    const activeMachineModels = showInlinePanel && activeSpace ? this.roleSet.modelsForMachine(activeSpace.machine) : null;
-    const activePanelRoles = showInlinePanel && activeSpace ? readSpaceRoles(shared, activeSpace.id, activeMachineModels) : {};
     const activeReachable = activeSpace ? this.isSpaceReachable(activeSpace) : true;
     if (!checking()) {
       const helper = helperCommandFromLayout(tree, MOD_NAME);
@@ -1708,9 +1712,13 @@ export default class Spaces extends View {
         owner: this.roleSetOwner,
       });
     }
-    const ids = new Set(sp.map(p => p.id));
-    const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
+    const activeMachineModels = showInlinePanel && activeSpace ? this.roleSet.modelsForMachine(activeSpace.machine) : null;
+    const activePanelRoles = showInlinePanel && activeSpace ? readSpaceRoles(shared, activeSpace.id, activeMachineModels) : {};
+    const liveMachines = machines();
+    const gone = deletedSpacePredicate(sp, liveMachines);
+    const colors = shared("space.colors") ?? {};
+    const kept = Object.fromEntries(Object.entries(colors).filter(([id]) => !gone?.(id)));
+    let changed = Object.keys(kept).length !== Object.keys(colors).length;
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
       const uses = c => Object.values(kept).filter(v => v === c).length;
@@ -1718,7 +1726,7 @@ export default class Spaces extends View {
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
-    if (!checking()) this.roleSet.pruneCoordinatorTokens(sp, machines());
+    if (!checking()) this.roleSet.pruneCoordinatorTokens(sp, liveMachines);
     // Subscribe this render to window() snapshot updates as well as reading live focus during drags.
     window();
     const hairline = isHairline();
@@ -1819,6 +1827,9 @@ export default class Spaces extends View {
         openRole,
         favorites: activeFavorites,
         favoritesOpen,
+        openAccount: roleSetPopover.openAccountFor(activeSpace.id),
+        accountState: this.roleSet.accountState(activeSpace.machine),
+        onAccountMouseDown: (spTarget, choice, e, evCx) => this.openAccount(spTarget, choice, e, evCx),
         machineModels: activeMachineModels,
         tableRoles: activeRoleState?.tableRoles ?? null,
         sample: false,

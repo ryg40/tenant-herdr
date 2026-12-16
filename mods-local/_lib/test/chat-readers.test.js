@@ -374,7 +374,7 @@ function writeClaudePidRecord(root, pid, sid, procStart) {
 }
 
 test("Claude Code fallback binds only to the terminal's Claude process and fails closed on ambiguity or another process", async (t) => {
-  if (process.platform !== "linux") return;
+  if (process.platform !== "linux") return t.skip("process lookup needs Linux /proc");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "chat-claude-fb-"));
   const claudeRoot = path.join(tmp, ".claude");
   const customRoot = path.join(tmp, "custom-claude");
@@ -520,7 +520,6 @@ test("Claude Code fallback binds only to the terminal's Claude process and fails
 });
 
 test("Claude Code terminal with a desktop-chat record wins over the process fallback and stays non-guessed", async (t) => {
-  if (process.platform !== "linux") return;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "chat-claude-rec-"));
   const claudeRoot = path.join(tmp, ".claude");
   const sidProc = "aaaaaaaa-1111-4111-8111-111111111111";
@@ -530,22 +529,30 @@ test("Claude Code terminal with a desktop-chat record wins over the process fall
   writeClaudeSession(claudeRoot, "-repo", sidProc, "from process");
   const fileRec = writeClaudeSession(claudeRoot, "-repo", sidRec, "from record");
 
-  const proc = await spawnFakeProc("claude");
+  // On systems without Linux /proc, a PID record alone must not select a transcript.
+  const proc = process.platform === "linux" ? await spawnFakeProc("claude") : null;
+  const pid = proc?.pid ?? process.pid;
   t.after(() => {
-    try { proc.kill(); } catch { /* ignore */ }
+    proc?.kill();
     fs.rmSync(tmp, { recursive: true, force: true });
   });
-  writeClaudePidRecord(claudeRoot, proc.pid, sidProc, procStarttime(proc.pid));
+  writeClaudePidRecord(claudeRoot, pid, sidProc, proc ? procStarttime(pid) : undefined);
 
   const env = { HOME: tmp, CLAUDE_CONFIG_DIR: "" };
   const shellPid = String(process.pid);
+
+  if (!proc) {
+    const unsupported = runReader(["--agent", "claude", "--pid", String(pid), "--shell-pid", shellPid], env);
+    assert.equal(unsupported.path, null);
+    assert.equal(unsupported.reason, "claude_fallback_unsupported_system");
+  }
 
   // Explicit desktop-chat record wins over sessions/<pid>.json and returns guessed=false.
   const withRec = runReader([
     "--agent", "claude",
     "--claude-id", sidRec,
     "--claude-path", fileRec,
-    "--pid", String(proc.pid),
+    "--pid", String(pid),
     "--shell-pid", shellPid,
   ], env);
   assert.equal(withRec.ok, true);
@@ -556,7 +563,7 @@ test("Claude Code terminal with a desktop-chat record wins over the process fall
   const missingRec = runReader([
     "--agent", "claude",
     "--claude-id", sidMissing,
-    "--pid", String(proc.pid),
+    "--pid", String(pid),
     "--shell-pid", shellPid,
   ], env);
   assert.equal(missingRec.ok, true);
@@ -565,7 +572,7 @@ test("Claude Code terminal with a desktop-chat record wins over the process fall
 });
 
 test("Claude Code fallback recognizes claude3 slot process and rejects unknown claude4 process", async (t) => {
-  if (process.platform !== "linux") return;
+  if (process.platform !== "linux") return t.skip("process lookup needs Linux /proc");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "chat-claude3-proc-"));
   const claudeRoot = path.join(tmp, ".claude");
   const sid3 = "33333333-3333-4333-8333-333333333333";

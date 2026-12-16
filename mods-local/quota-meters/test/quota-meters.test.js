@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,7 +44,8 @@ const antigravity = (age, windows, extra = {}) => ({ attemptAt: NOW - age, at: N
 
 /** A made-up home with the given files (relative path to text), removed after the test. */
 function madeUpHome(t, files) {
-  const home = mkdtempSync(path.join(os.tmpdir(), "quota-meters-test-"));
+  // On a Mac, TMPDIR can start with the /var link. The preferences reader refuses a linked HOME.
+  const home = mkdtempSync(path.join(realpathSync(os.tmpdir()), "quota-meters-test-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   for (const [rel, text] of Object.entries(files)) {
     mkdirSync(path.dirname(path.join(home, rel)), { recursive: true });
@@ -97,30 +98,61 @@ test("rows come in identity order: Codex, Claude, Copilot, Antigravity", () => {
   assert.deepEqual(rows.map((r) => r.label), ["Codex1", "Codex2", "Codex3", "Claude1", "Claude2", "Claude3", "Copilot", "Antigravity"]);
   assert.deepEqual(rows.filter((r) => r.active).map((r) => r.label), ["Claude2"]);
   // A low window changes the chip, never the order.
-  assert.equal(rows[0].windows[1].level, "low");
-  assert.deepEqual(rows.find((r) => r.id === "antigravity").windows.map((w) => w.label), ["5h", "7d"]);
+  assert.equal(rows[0].windows[0].level, "low");
+  assert.deepEqual(rows.find((r) => r.id === "antigravity").windows.map((w) => w.label), ["7d"]);
 });
 
 test("chip states and texts follow the footer", () => {
-  const chip = (remaining, extra = {}) => chipOf({ label: "5h", remaining, resetsAt: NOW + HOUR, ...extra }, NOW);
-  assert.deepEqual([chip(80).level, chip(80).text], ["normal", "5h 80%"]);
-  assert.deepEqual([chip(25).level, chip(25).text], ["low", "⚠ 5h 25%"]);
-  assert.deepEqual([chip(20).level, chip(20).text], ["low", "⚠ 5h 20%"]);
+  const chip = (remaining, extra = {}) => chipOf({ label: "7d", remaining, resetsAt: NOW + HOUR, ...extra }, NOW);
+  assert.deepEqual([chip(80).level, chip(80).text], ["normal", "7d 80%"]);
+  assert.deepEqual([chip(25).level, chip(25).text], ["low", "⚠ 7d 25%"]);
+  assert.deepEqual([chip(20).level, chip(20).text], ["low", "⚠ 7d 20%"]);
   assert.deepEqual([chip(10.5).level, chip(10).level], ["low", "exhausted"]);
-  assert.deepEqual([chip(2).level, chip(2).text], ["exhausted", "✗ 5h 2%"]);
+  assert.deepEqual([chip(2).level, chip(2).text], ["exhausted", "✗ 7d 2%"]);
   const missing = chipOf({ label: "7d", unavailable: true }, NOW);
   assert.deepEqual([missing.level, missing.text], ["unavailable", "7d n/a"]);
   // A reading of a window that has reset says nothing about the new window.
   assert.equal(chip(80, { resetsAt: NOW - MIN }).level, "unavailable");
 });
 
-test("Claude: a newer session reading gives 5h and 7d; the model windows come from the usage reading", () => {
+test("a 5-hour reading of Claude, Codex or Antigravity gives no chip, no state, no reset and no age", () => {
+  // Each 5-hour window is used up and resets first; the 7d window is normal.
+  const rows = buildRows({
+    usage: usage(20 * MIN, [limit("session", 100, HOUR), limit("weekly_all", 40, 3 * DAY)]),
+    "rate-limits": session(MIN, [100, HOUR]),
+    codex: codexFile([
+      codexAccount("openai-codex", [codexWindow("5h", 0, HOUR), codexWindow("7d", 80, 3 * DAY)]),
+      codexAccount("openai-codex-2", [codexWindow("5H", 0, HOUR), { label: "5h", unavailable: true }]),
+    ]),
+    antigravity: antigravity(MIN, [{ name: "5h", percent: 0, resetsAt: NOW + HOUR }, { name: "7d", percent: 61, resetsAt: NOW + 3 * DAY }]),
+  }, NOW);
+  // An account with only a 5-hour window takes no row.
+  assert.deepEqual(rows.map((r) => [r.label, r.windows.map((w) => `${w.label} ${w.level}`).join(" ")]), [
+    ["Codex1", "7d normal"], ["Claude", "7d normal"], ["Antigravity", "7d normal"],
+  ]);
+  // The reset after the chips is that of the 7d window, not the earlier 5-hour reset.
+  assert.deepEqual(rows.map((r) => rowMeta(r, NOW).text), ["↺ 3d", "stale", "↺ 3d"]);
+  // The fresh session reading gives only a 5-hour window: its age and its name do not count, so the Claude row is stale.
+  const claude = rows.find((r) => r.id === "claude");
+  assert.deepEqual([claude.checkedAt, claude.stale, claude.sources], [NOW - 20 * MIN, true, ["usage.json"]]);
+  assert.deepEqual(antigravityRows(antigravity(MIN, [{ name: "5h", percent: 50, resetsAt: NOW + HOUR }]), NOW), []);
+  // `openai-codex` and `openai-codex-1` are both Codex1: the id with only a 5-hour window does not take the place.
+  const fiveHourOnly = codexAccount("openai-codex", [codexWindow("5h", 40, HOUR)]);
+  const weekly = codexAccount("openai-codex-1", [codexWindow("7d", 80, 3 * DAY)]);
+  for (const accounts of [[fiveHourOnly, weekly], [{ ...weekly, provider: "openai-codex" }, { ...fiveHourOnly, provider: "openai-codex-1" }]]) {
+    assert.deepEqual(buildRows({ codex: codexFile(accounts) }, NOW).map((r) => [r.label, r.windows.map((w) => `${w.label} ${w.remaining}`).join(" ")]), [
+      ["Codex1", "7d 80"],
+    ]);
+  }
+});
+
+test("Claude: a newer session reading gives 7d; the model windows come from the usage reading", () => {
   const [row] = claudeRows({
     usage: usage(3 * MIN, [limit("session", 10, 4 * HOUR), limit("weekly_all", 40, 2 * DAY), limit("weekly_scoped", 70, 2 * DAY, "Fable")]),
     "rate-limits": session(MIN, [20, 4 * HOUR], [45, 2 * DAY]),
   }, NOW);
   assert.equal(row.label, "Claude");
-  assert.deepEqual(row.windows.map((w) => [w.label, w.remaining]), [["5h", 80], ["7d", 55], ["fable", 30]]);
+  assert.deepEqual(row.windows.map((w) => [w.label, w.remaining]), [["7d", 55], ["fable", 30]]);
   // The age of the row is the age of its oldest reading in use.
   assert.equal(row.checkedAt, NOW - 3 * MIN);
   assert.deepEqual(row.sources, ["usage.json", "rate-limits.json"]);
@@ -149,7 +181,7 @@ test("Claude: an older session reading is not used, and a missing slot takes no 
   assert.deepEqual(rows.map((r) => [r.label, r.active]), [["Claude1", true]]);
   assert.deepEqual(rows[0].windows.map((w) => [w.label, w.remaining]), [["7d", 50]]);
   // Without a known store slot in state.json, the one login has one row.
-  assert.deepEqual(claudeRows({ store: { active: "4" }, usage: usage(MIN, [limit("session", 1, HOUR)]) }, NOW).map((r) => r.label), ["Claude"]);
+  assert.deepEqual(claudeRows({ store: { active: "4" }, usage: usage(MIN, [limit("weekly_all", 1, DAY)]) }, NOW).map((r) => r.label), ["Claude"]);
 });
 
 test("Claude: with active 3, rows are Claude1, Claude2 and Claude3 and only Claude3 is active", () => {
@@ -165,22 +197,22 @@ test("Claude: with active 3, rows are Claude1, Claude2 and Claude3 and only Clau
     ["claude2", "Claude2", 902, false],
     ["claude3", "Claude3", 903, true],
   ]);
-  assert.deepEqual(rows[2].windows.map((w) => [w.label, w.remaining]), [["5h", 85], ["7d", 75], ["fable", 65]]);
+  assert.deepEqual(rows[2].windows.map((w) => [w.label, w.remaining]), [["7d", 75], ["fable", 65]]);
   assert.deepEqual(rows[2].sources, ["usage-3.json", "rate-limits-3.json"]);
   assert.equal(sourceNotes(rows).find((n) => n.name === "Claude")?.text, "usage and rate-limits files");
 });
 
 test("Claude: a fresh session that replaces the only window of an hour-old usage reading is not stale", () => {
-  const [row] = buildRows({ usage: usage(HOUR, [limit("session", 30, 4 * HOUR)]), "rate-limits": session(MIN, [40, 4 * HOUR]) }, NOW);
-  assert.deepEqual(row.windows.map((w) => [w.label, w.remaining]), [["5h", 60]]);
+  const [row] = buildRows({ usage: usage(HOUR, [limit("weekly_all", 30, 4 * DAY)]), "rate-limits": session(MIN, null, [40, 4 * DAY]) }, NOW);
+  assert.deepEqual(row.windows.map((w) => [w.label, w.remaining]), [["7d", 60]]);
   // The usage reading gives no window, so its age and its name do not count.
   assert.deepEqual([row.checkedAt, row.stale, row.sources], [NOW - MIN, false, ["rate-limits.json"]]);
 });
 
 test("Claude: a newer usage reading with no valid window does not hide a one-second-old session", () => {
-  const rows = buildRows({ usage: usage(0, [limit("session", "50", HOUR)]), "rate-limits": session(1000, [20, 4 * HOUR], [45, 2 * DAY]) }, NOW);
+  const rows = buildRows({ usage: usage(0, [limit("weekly_all", "50", DAY)]), "rate-limits": session(1000, [20, 4 * HOUR], [45, 2 * DAY]) }, NOW);
   assert.deepEqual(rows.map((r) => r.label), ["Claude"]);
-  assert.deepEqual(rows[0].windows.map((w) => [w.label, w.remaining]), [["5h", 80], ["7d", 55]]);
+  assert.deepEqual(rows[0].windows.map((w) => [w.label, w.remaining]), [["7d", 55]]);
   assert.deepEqual([rows[0].checkedAt, rows[0].stale, rows[0].sources], [NOW - 1000, false, ["rate-limits.json"]]);
 });
 
@@ -202,7 +234,8 @@ test("Claude: readings with two different account hashes in one slot hide the sl
   // The same hash combines. Without a hash on both readings nothing proves two accounts: the documented limit.
   for (const account of ["0a0a0a0a0a0a", undefined, "not a hash"]) {
     const [both] = buildRows({ store, "usage-1": before, "rate-limits-1": { ...after, account } }, NOW);
-    assert.deepEqual(both.windows.map((w) => w.label).sort(), ["5h", "7d", "fable"]);
+    // The 7d window comes from the newer session reading (55), not from the usage reading (50).
+    assert.deepEqual(both.windows.map((w) => [w.label, w.remaining]), [["7d", 55], ["fable", 90]]);
     // The hash is compared only: it never reaches the rows or the details.
     assert.equal(/0a0a|0b0b/.test(JSON.stringify([both, details(both, NOW, "UTC")])), false);
   }
@@ -211,25 +244,25 @@ test("Claude: readings with two different account hashes in one slot hide the sl
 test("window labels pass an allow-list", () => {
   const [claude] = claudeRows({ usage: usage(MIN, [
     limit("weekly_scoped", 10, DAY, "Haiku"), limit("weekly_scoped", 10, DAY, "5h"), limit("__proto__", 10, DAY),
-    limit("weekly_scoped", 30, DAY, " Opus "), limit("session", 5, HOUR), limit("session", 50, HOUR),
+    limit("weekly_scoped", 30, DAY, " Opus "), limit("weekly_all", 5, DAY), limit("weekly_all", 50, DAY),
   ]) }, NOW);
-  assert.deepEqual(claude.windows.map((w) => [w.label, w.remaining]), [["5h", 95], ["opus", 70]]);
+  assert.deepEqual(claude.windows.map((w) => [w.label, w.remaining]), [["7d", 95], ["opus", 70]]);
   const [codex] = codexRows(codexFile([codexAccount("openai-codex", ["primary", "weekly", "daily", "90m", "1000h", "7D"].map((l) => codexWindow(l, 50, DAY)))]), NOW);
   assert.deepEqual(codex.windows.map((w) => w.label), ["window", "week", "24h", "90m", "window", "7d"]);
   // Unknown providers give no row: an account label always comes from its provider id.
-  assert.deepEqual(codexRows(codexFile([codexAccount("openai-codex-0", []), codexAccount("other", []), codexAccount("openai-codex-999", [])]), NOW), []);
+  assert.deepEqual(codexRows(codexFile([...["openai-codex-0", "other", "openai-codex-999"].map((id) => codexAccount(id, [codexWindow("7d", 50, DAY)]))]), NOW), []);
   const [copilot] = copilotRows(copilotFile("ok", [{ label: "premium", remainingPercent: 50 }, { label: "Premium", remainingPercent: 50 }, { label: "other", remainingPercent: 1 }]), NOW);
   assert.deepEqual(copilot.windows.map((w) => w.label), ["premium"]);
 });
 
 test("percents must be numbers in 0..100", () => {
   const [claude] = claudeRows({ usage: usage(MIN, [
-    limit("session", -1, HOUR), limit("session", 101, HOUR), limit("session", "50", HOUR), limit("session", null, HOUR), limit("weekly_all", 100, DAY),
+    limit("weekly_all", -1, DAY), limit("weekly_all", 101, DAY), limit("weekly_all", "50", DAY), limit("weekly_all", null, DAY), limit("weekly_all", 100, DAY),
   ]) }, NOW);
   assert.deepEqual(claude.windows.map((w) => [w.label, w.remaining]), [["7d", 0]]);
-  const [codex] = codexRows(codexFile([codexAccount("openai-codex", [codexWindow("5h", "80", HOUR), codexWindow("7d", Number.NaN, DAY), { label: "7d", remainingPercent: 50, unavailable: true }])]), NOW);
+  const [codex] = codexRows(codexFile([codexAccount("openai-codex", [codexWindow("24h", "80", HOUR), codexWindow("7d", Number.NaN, DAY), { label: "7d", remainingPercent: 50, unavailable: true }])]), NOW);
   assert.deepEqual(codex.windows.map((w) => w.unavailable === true), [true, true, true]);
-  assert.equal(claudeRows({ usage: usage(MIN, [limit("session", "5", HOUR)]) }, NOW).length, 0);
+  assert.equal(claudeRows({ usage: usage(MIN, [limit("weekly_all", "5", DAY)]) }, NOW).length, 0);
 });
 
 test("reset times are strict: a real date with a zone, in range", (t) => {
@@ -241,7 +274,7 @@ test("reset times are strict: a real date with a zone, in range", (t) => {
   assert.equal(zonedTime("2026-11-28T22:00:00.765123Z"), Date.UTC(2026, 10, 28, 22, 0, 0, 765));
   assert.equal(zonedTime("2026-11-28T22:00:00+05:30"), Date.UTC(2026, 10, 28, 16, 30, 0));
   const [row] = claudeRows({ usage: usage(MIN, [
-    { kind: "session", percent: 10, resets_at: "2099-01-01T00:00:00Z" }, { kind: "weekly_all", percent: 10, resets_at: "soon" },
+    { kind: "weekly_all", percent: 10, resets_at: "2099-01-01T00:00:00Z" }, { kind: "weekly_scoped", percent: 10, resets_at: "soon", scope: { model: { display_name: "opus" } } },
   ]) }, NOW);
   assert.deepEqual(row.windows.map((w) => w.resetsAt), [undefined, undefined]);
   // The reader applies the same checks: an impossible date, clock or zone never leaves it; a real one does.
@@ -293,14 +326,14 @@ test("an old reading is stale, and a reading older than a day gives no row", () 
 });
 
 test("Antigravity: a back-off or an API-key sign-in gives no row", () => {
-  const windows = [{ name: "5h", percent: 20, resetsAt: NOW + HOUR }];
+  const windows = [{ name: "7d", percent: 20, resetsAt: NOW + DAY }];
   assert.equal(antigravityRows(antigravity(MIN, windows), NOW).length, 1);
   assert.equal(antigravityRows({ attemptAt: NOW - MIN, backoffAt: NOW - MIN, backoffUntil: NOW + 6 * HOUR - MIN }, NOW).length, 0);
   assert.equal(antigravityRows(antigravity(MIN, windows, { backoffAt: NOW - MIN, backoffUntil: NOW + HOUR }), NOW).length, 0);
   // A back-off longer than the footer's does not hold.
   assert.equal(antigravityRows(antigravity(MIN, windows, { backoffAt: NOW - MIN, backoffUntil: NOW + 7 * HOUR }), NOW).length, 1);
   assert.equal(antigravityRows(antigravity(MIN, []), NOW).length, 0);
-  assert.equal(antigravityRows(antigravity(MIN, [{ name: "weekly", percent: 50 }, { name: "5h", percent: 150 }]), NOW).length, 0);
+  assert.equal(antigravityRows(antigravity(MIN, [{ name: "weekly", percent: 50 }, { name: "7d", percent: 150 }]), NOW).length, 0);
   assert.equal(buildRows({ antigravity: antigravity(ANTIGRAVITY_LIFETIME_MS, windows) }, NOW)[0].stale, true);
 });
 
@@ -323,7 +356,7 @@ test("Codex: a signed-out account takes no row; an error and the saved period en
   assert.equal(periodState({ endsAt: NOW + DAY }, NOW), "stale");
   assert.equal(periodState({ endsAt: NOW - MIN, checkedAt: NOW - MIN }, NOW), "past");
   // A provider check after the clock contradicts the reading: no date.
-  const [future] = codexRows(codexFile([codexAccount("openai-codex", [], {
+  const [future] = codexRows(codexFile([codexAccount("openai-codex", [codexWindow("7d", 60, 5 * DAY)], {
     subscription: { source: "token-file", state: "cached", periodEndsAt: "2026-12-05T10:00:00Z", providerCheckedAt: iso(NOW + HOUR) },
   })]), NOW);
   assert.equal(future.period, undefined);
@@ -379,13 +412,13 @@ test("the reader reads made-up files named codex-usage.json, copilot-usage.json 
       { provider: "openai-codex-3", label: "x", state: "unknown", login: false, windows: [] },
     ], 5 * MIN, { "openai-codex": NOW - 5 * MIN, "openai-codex-2": NOW - 2 * HOUR })),
     [`${shared}/copilot-usage.json`]: JSON.stringify(copilotFile("ok", [{ label: "premium", remainingPercent: 40, remaining: 120, entitlement: 300, resetsAt: iso(NOW + 6 * DAY) }])),
-    [`${shared}/antigravity-usage.json`]: JSON.stringify(antigravity(2 * MIN, [{ name: "5h", percent: 88, resetsAt: NOW + 3 * HOUR }])),
+    [`${shared}/antigravity-usage.json`]: JSON.stringify(antigravity(2 * MIN, [{ name: "7d", percent: 88, resetsAt: NOW + 3 * DAY }])),
     // The names that the first version proposed: no program writes them, and the mod reads them no more.
     [`${shared}/codex-status.json`]: JSON.stringify(codexFile([codexAccount("openai-codex-4", [codexWindow("5h", 50, HOUR)])]).snapshot),
   });
   const rows = buildRows(readerFiles(runReader(home)), NOW);
   assert.deepEqual(rows.map((r) => [r.label, r.stale, r.windows.map((w) => w.text).join(" ")]), [
-    ["Codex1", false, "5h 72% ⚠ 7d 19%"], ["Codex2", true, "7d 94%"], ["Copilot", false, "premium 40%"], ["Antigravity", false, "5h 88%"],
+    ["Codex1", false, "⚠ 7d 19%"], ["Codex2", true, "7d 94%"], ["Copilot", false, "premium 40%"], ["Antigravity", false, "7d 88%"],
   ]);
   assert.equal(rows[0].lifetime, CODEX_FLOOR_MS + REFRESH_MS);
   assert.deepEqual(rows.map((r) => r.sources[0]), ["codex-usage.json", "codex-usage.json", "copilot-usage.json", "antigravity-usage.json"]);
@@ -415,7 +448,7 @@ test("the reader reads usage-3.json and rate-limits-3.json with active slot 3", 
   assert.equal(out.files["rate-limits-3"].at, NOW - MIN);
   const rows = buildRows(readerFiles(stdout), NOW);
   assert.deepEqual(rows.map((r) => [r.label, r.active]), [["Claude1", false], ["Claude2", false], ["Claude3", true]]);
-  assert.deepEqual(rows[2].windows.map((w) => [w.label, w.remaining]), [["5h", 88], ["7d", 78], ["fable", 70]]);
+  assert.deepEqual(rows[2].windows.map((w) => [w.label, w.remaining]), [["7d", 78], ["fable", 70]]);
   assert.deepEqual(rows[2].sources, ["usage-3.json", "rate-limits-3.json"]);
 });
 
@@ -423,7 +456,7 @@ test("the reader drops an unknown active slot in state.json and rows fall back t
   const shared = ".cache/claude-pi-footer";
   const home = madeUpHome(t, {
     ".local/state/claude-accounts/state.json": JSON.stringify({ active: "4" }),
-    [`${shared}/usage.json`]: JSON.stringify(usage(2 * MIN, [limit("session", 15, 4 * HOUR)])),
+    [`${shared}/usage.json`]: JSON.stringify(usage(2 * MIN, [limit("weekly_all", 15, 4 * DAY)])),
     [`${shared}/usage-1.json`]: JSON.stringify(usage(4 * MIN, [limit("weekly_all", 50, 3 * DAY)])),
     [`${shared}/usage-2.json`]: JSON.stringify(usage(3 * MIN, [limit("weekly_all", 60, 2 * DAY)])),
     [`${shared}/usage-3.json`]: JSON.stringify(usage(2 * MIN, [limit("weekly_all", 70, 4 * DAY)])),
@@ -467,11 +500,11 @@ test("meter changes remove and restore stale rows on the next read without chang
 });
 
 test("both Codex 1 ids obey the same preference; other ids and the unnumbered Claude fallback stay intact", (t) => {
-  const account = (id) => codexAccount(id, [codexWindow("5h", 40, HOUR)]);
+  const account = (id) => codexAccount(id, [codexWindow("7d", 40, DAY)]);
   const { home, set } = meterHome(t, {
     codex: codexFile([account("openai-codex"), account("openai-codex-1"), account("openai-codex-4"),
       { ...account("openai-codex-3"), login: false }]),
-    usage: usage(MIN, [limit("session", 20, HOUR)]),
+    usage: usage(MIN, [limit("weekly_all", 20, DAY)]),
   });
   set("codex-1", '{"enabled":false}');
   set("codex-2", '{"enabled":true}');
@@ -554,7 +587,7 @@ test("only the exact permitted paths are read", (t) => {
 });
 
 test("a symbolic link to a harmless made-up file is refused", (t) => {
-  const reading = JSON.stringify(session(MIN, [20, 4 * HOUR]));
+  const reading = JSON.stringify(session(MIN, null, [20, 4 * DAY]));
   const home = madeUpHome(t, {
     "harmless.json": JSON.stringify({ harmless: true, ...usage(MIN, [limit("session", 1, HOUR)]) }),
     ".cache/claude-pi-footer/rate-limits.json": reading,

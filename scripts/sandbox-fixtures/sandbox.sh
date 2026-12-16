@@ -6,7 +6,7 @@
 #   HERDR_APP_BIN                skips `cargo build` too.
 #   HERDR_CORE_BIN=<herdr-core>  runs that core: the app and `scripts/sandbox hc` use only it.
 #   HERDR_APP_SANDBOX_FIXTURE=pill|hairline   the fixture: HOME=$root/user-home, stubs for
-#     xdg-open, open, okknow and artifacts, the mods of mods-local (not browser), themes-local,
+#     xdg-open, open, okknow and artifacts, the mods of mods-local, themes-local,
 #     the layouts fixture-pill and fixture-hairline (the named one shows first) and the made-up
 #     services of mock_services.py on free loopback ports. Only a short list of variables
 #     reaches the app, its core and its terminals.
@@ -266,7 +266,6 @@ install_fixture() {
   fi
   for m in "$here"/../mods-local/*/; do
     m=$(basename "$m")
-    [[ $m == browser ]] && continue # it needs the Servo build
     rm -rf "${h:?}/mods/$m"
     cp -r "$here/../mods-local/$m" "$h/mods/$m"
     names+=("$m")

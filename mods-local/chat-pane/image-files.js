@@ -1,7 +1,9 @@
-// The files of image input in the chat view (ticket 486, Linux): the kept copies in
+// The files of image input in the chat view (ticket 486): the kept copies in
 // `<appHome>/data/chat-pane/images/`, the cleanup at start, the clipboard (wl-paste on Wayland,
 // xclip on X11), the picker (zenity or kdialog), the map of copies on other machines, and the
 // checks before a send and before a draw. The rules are in image-attachments.js.
+// The scripts below are the Linux ones. On macOS one program of image-files-macos.js does the
+// same steps under the same rules and prints the same lines (no GNU tools there).
 // No import from "herdr": image-store.js gives it `exec`, so Node tests run the scripts.
 // No path of an image goes to a log.
 //
@@ -18,6 +20,7 @@
 import {
   DECODER_LINE,
   FOLDER_LINE,
+  MAC_TOOLS_LINE,
   MAX_IMAGE_BYTES,
   MAX_IMAGES,
   OWN_FIND_REGEX,
@@ -53,6 +56,7 @@ import {
   removableImagePaths,
   sentRecordText,
 } from "./image-attachments.js";
+import { MAC_PICK_JXA, MAC_PICK_SCRIPT, MAC_PROGRAM, MAC_RUN_SCRIPT } from "./image-files-macos.js";
 
 // $1: the app home. Sets $dir to the checked images folder; `open_dir "$1" create` makes a
 // missing part (mode 0700) first. `ident`: the identity of a file (device, inode, size, the
@@ -342,6 +346,21 @@ done
 echo missing >&2
 `;
 
+// The Linux script of each step. On macOS MAC_PROGRAM takes the step name and the same arguments.
+const LINUX_SCRIPTS = Object.freeze({
+  open: OPEN_SCRIPT,
+  remove: REMOVE_SCRIPT,
+  verify: VERIFY_SCRIPT,
+  read: DATA_READ_SCRIPT,
+  write: DATA_WRITE_SCRIPT,
+  keep: KEEP_SCRIPT,
+  clip: CLIP_IMAGE_SCRIPT,
+  pick: PICK_SCRIPT,
+});
+
+// Node tests run the program of their own system; the view passes the window's platform.
+const NODE_PLATFORM = globalThis.process?.platform === "darwin" ? "macos" : "linux";
+
 function lastLine(out) {
   return String(out?.stdout ?? "").trimEnd().split("\n").pop() ?? "";
 }
@@ -359,12 +378,17 @@ const RETRY_MS = 5_000;
 /**
  * The store of one app home, shared by the copies of the view (module code runs once per source
  * version). `exec(command, args, options)`: the `exec` of the "herdr" module, or a stand-in.
+ * `platform`: "macos" runs MAC_PROGRAM, any other value the Linux scripts; a function is asked
+ * at each step. `pasteboard`: on macOS, the name of the pasteboard to read ("": the clipboard).
  */
-export function createImageStore({ exec, now = () => Date.now(), random = Math.random } = {}) {
+export function createImageStore({
+  exec, now = () => Date.now(), random = Math.random, platform = NODE_PLATFORM, pasteboard = "",
+} = {}) {
   const store = {
     home: null,
     dir: null, // set once the folder passed its checks
     unsafe: false,
+    missing: null, // the refusal line when a program of the steps is missing (macOS: python3)
     kept: new Set(), // own names of the kept copies that exist
     // keptName -> the file's identity when a full check passed (keep or draw check). Only these
     // may be drawn; the recheck drops a name whose file changed or is gone.
@@ -391,17 +415,27 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
   let sentRevision = 0;
   let savedRevision = 0;
 
-  async function sh(script, args, timeout = 30_000) {
+  const onMac = () => (typeof platform === "function" ? platform() : platform) === "macos";
+
+  // One step: its Linux script, or on macOS MAC_PROGRAM with the step name (the picker: osascript).
+  async function sh(step, args, timeout = 30_000) {
     if (typeof exec !== "function") return null;
+    let argv = ["-c", LINUX_SCRIPTS[step], "sh", ...args];
+    if (onMac()) argv = step === "pick" ? ["-c", MAC_PICK_SCRIPT, "sh", MAC_PICK_JXA] : ["-c", MAC_RUN_SCRIPT, "sh", MAC_PROGRAM, step, ...args];
     try {
-      return await exec("sh", ["-c", script, "sh", ...args], { timeout });
+      return await exec("sh", argv, { timeout });
     } catch {
       return null;
     }
   }
 
+  // The last argument of a keep (Linux: the Pillow check; macOS: the pasteboard) and of a check
+  // (macOS: none).
+  const keepDecoder = () => (onMac() ? pasteboard : PIL_CHECK);
+  const verifyDecoder = () => (onMac() ? "-" : PIL_CHECK);
+
   async function readData(kind) {
-    const out = await sh(DATA_READ_SCRIPT, [store.home, kind]);
+    const out = await sh("read", [store.home, kind]);
     const text = String(out?.stdout ?? "");
     const nl = text.indexOf("\n");
     const version = text.slice(0, nl);
@@ -421,7 +455,7 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
       if (!file) return false;
       const text = merge(file.text);
       if (text === file.text) return true;
-      const out = await sh(DATA_WRITE_SCRIPT, [store.home, kind, String(Math.max(0, Math.floor(now()))), file.version, ...argParts(text)]);
+      const out = await sh("write", [store.home, kind, String(Math.max(0, Math.floor(now()))), file.version, ...argParts(text)]);
       if (out?.code !== 0) return false;
       if (lastLine(out) !== "changed") return lastLine(out) === "ok";
     }
@@ -463,11 +497,12 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
     store.openedAt = nowMs;
     store.opened = (async () => {
       const startedAt = now();
-      const out = await sh(OPEN_SCRIPT, [homeDir, OWN_FIND_REGEX]);
+      const out = await sh("open", [homeDir, OWN_FIND_REGEX]);
       const text = String(out?.stdout ?? "");
       if (!out || out.code !== 0 || !text.startsWith("ok\n")) {
         store.dir = null;
-        store.unsafe = true;
+        store.missing = text === "nopython\n" ? MAC_TOOLS_LINE : null;
+        store.unsafe = !store.missing;
         store.kept = new Set();
         store.checked = new Map();
         store.unconfirmed = new Map();
@@ -481,13 +516,14 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
       const dir = imagesDir(homeDir);
       store.dir = dir;
       store.unsafe = false;
+      store.missing = null;
       const entries = parseListing(text.slice(3));
       const stale = new Set(cleanupNames(entries, nowMs));
       const kept = new Set(entries.map((e) => e.name).filter((n) => isOwnImageName(n) && !stale.has(n)));
       for (const [name, at] of store.addedAt) if (at >= startedAt) kept.add(name);
       for (const name of [...store.kept, ...store.checked.keys()]) if (!kept.has(name)) forget(name);
       store.kept = kept;
-      if (stale.size > 0) await sh(REMOVE_SCRIPT, [homeDir, ...stale]);
+      if (stale.size > 0) await sh("remove", [homeDir, ...stale]);
 
       const onDisk = await readMap();
       const map = new Map(onDisk);
@@ -517,10 +553,11 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
 
   async function keep(how, stem, count, src = "") {
     const ms = String(Math.max(0, Math.floor(now())));
-    const out = await sh(KEEP_SCRIPT, [store.home, how, stem, String(MAX_IMAGE_BYTES), ms, src, PIL_CHECK], 30_000);
+    const out = await sh("keep", [store.home, how, stem, String(MAX_IMAGE_BYTES), ms, src, keepDecoder()], 30_000);
     const line = lastLine(out);
     if (!out || out.code !== 0) return { refusal: READ_FAILED_LINE };
     if (line === "unsafe") return { refusal: FOLDER_LINE };
+    if (line === "nopython") return { refusal: MAC_TOOLS_LINE };
     if (line.startsWith("missing ")) return { refusal: `Install ${line.slice(8)} to paste images.` };
     if (line === "none") return {};
     if (line === "type") return { refusal: WRONG_TYPE_LINE };
@@ -539,7 +576,7 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
     const height = Number.isSafeInteger(h) && h > 0 ? h : null;
     const check = checkImage({ bytes, type, count });
     if (!check.ok || name !== `${stem}.${extOfType(type)}` || !isOwnImageName(name) || !SHA256_RE.test(sha256) || !IDENT_RE.test(ident)) {
-      if (isOwnImageName(name)) await sh(REMOVE_SCRIPT, [store.home, name]);
+      if (isOwnImageName(name)) await sh("remove", [store.home, name]);
       return { refusal: check.ok ? READ_FAILED_LINE : check.refusal };
     }
     store.kept.add(name);
@@ -563,12 +600,12 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
   }
 
   /**
-   * Ctrl+V found no text on the clipboard: keeps a copy of the clipboard's image.
+   * A paste (Ctrl+V, Cmd+V on macOS) found no text on the clipboard: keeps a copy of its image.
    * Returns { image }, { refusal } (a line for the composer), or {} when the clipboard holds no image.
    */
   async function keepClipboardImage(count) {
     if (count >= MAX_IMAGES) return { refusal: TOO_MANY_LINE };
-    if (!store.dir) return { refusal: store.unsafe ? FOLDER_LINE : READ_FAILED_LINE };
+    if (!store.dir) return { refusal: store.missing ?? (store.unsafe ? FOLDER_LINE : READ_FAILED_LINE) };
     return keep("clip", newImageStem(now(), random), count);
   }
 
@@ -579,8 +616,8 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
    */
   async function pickAndKeepImages(count) {
     if (count >= MAX_IMAGES) return { refusal: TOO_MANY_LINE };
-    if (!store.dir) return { refusal: store.unsafe ? FOLDER_LINE : READ_FAILED_LINE };
-    const out = await sh(PICK_SCRIPT, [], 600_000);
+    if (!store.dir) return { refusal: store.missing ?? (store.unsafe ? FOLDER_LINE : READ_FAILED_LINE) };
+    const out = await sh("pick", [], 600_000);
     const picked = out && out.code === 0 ? parsePickerOutput(out) : { failed: true };
     if (picked.missing) return { refusal: "Install zenity to pick images." };
     if (picked.cancel) return {};
@@ -600,7 +637,7 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
 
   /** Checks whether the clipboard currently holds an image target, without copying any file. */
   async function hasClipboardImage() {
-    const out = await sh(CLIP_IMAGE_SCRIPT, [], 10_000);
+    const out = await sh("clip", onMac() ? [pasteboard] : [], 10_000);
     return Boolean(out && out.code === 0 && lastLine(out) === "yes");
   }
 
@@ -614,13 +651,13 @@ export function createImageStore({ exec, now = () => Date.now(), random = Math.r
       forget(name);
       store.addedAt.delete(name);
     }
-    await sh(REMOVE_SCRIPT, [store.home, ...names]);
+    await sh("remove", [store.home, ...names]);
   }
 
   async function verifyNames(mode, names) {
     const own = [...new Set(names)].filter(isOwnFileName);
     if (!store.dir || own.length === 0) return null;
-    const out = await sh(VERIFY_SCRIPT, [store.home, mode, String(MAX_IMAGE_BYTES), PIL_CHECK, ...own], 60_000);
+    const out = await sh("verify", [store.home, mode, String(MAX_IMAGE_BYTES), verifyDecoder(), ...own], 60_000);
     if (!out || out.code !== 0) return null;
     const lines = String(out.stdout ?? "").split("\n").filter(Boolean);
     if (lines[0] === "unsafe") {

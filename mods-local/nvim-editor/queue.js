@@ -27,16 +27,18 @@ function targetOf(terminal) {
   };
 }
 
-async function filesIn(dir, exec) {
+/** The request files in `dir`, oldest first. `readdir` is a test seam. */
+export async function filesIn(dir, exec, readdir = fs.readdir) {
   let names;
   try {
-    names = await fs.readdir(dir);
+    names = await readdir(dir);
   } catch (error) {
     // fs reads only below HOME (src/mods.rs). A sandbox can put appHome beside HOME.
     if (!exec || !dir.startsWith("/")) throw error;
-    const result = await exec("find", [".", "-maxdepth", "1", "-type", "f", "-printf", "%f\\0"], { cwd: dir });
+    // -print0 and -maxdepth work in GNU and BSD find (macOS); -printf is GNU only.
+    const result = await exec("find", [".", "-maxdepth", "1", "-type", "f", "-print0"], { cwd: dir });
     if (result.code !== 0) throw error;
-    names = result.stdout.split("\0");
+    names = result.stdout.split("\0").map((name) => name.replace(/^\.\//, ""));
   }
   return names.map((name) => FILE.exec(name)).filter(Boolean)
     .sort((a, b) => Number(a[2]) - Number(b[2]) || Number(a[3]) - Number(b[3]));

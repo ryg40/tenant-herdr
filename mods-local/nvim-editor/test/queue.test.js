@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { createQueue } from "../queue.js";
+import { execFile } from "node:child_process";
+import { createQueue, filesIn } from "../queue.js";
 
 const terminal = (status = "idle", app = "pi", extra = {}) => ({
   address: "t1", state: "live", turn: 3, status, report: { state: status, app },
@@ -406,4 +407,22 @@ test("a pause in one space never sends its text to the other coordinator", async
   queue.resume("key-a");
   await queue.tick(entries);
   assert.deepEqual(calls.map((a) => a.slice(-2)), [["t9", "for b"], ["t1", "for a"]]);
+});
+
+test("when fs cannot read the outbox, the system find lists the same requests, and a failure loses none", async (t) => {
+  const { outbox, add, write } = setup(t);
+  add("one");
+  add("two");
+  write("key-b--7-1.json", request("other space"));
+  write(".tmp-key-a--1-1.json", request("temp"));
+  fs.mkdirSync(join(outbox, "bad"));
+  write("bad/key-a--1-1.json", request("bad"));
+  const exec = (cmd, args, { cwd }) => new Promise((done) => {
+    execFile(cmd, args, { cwd, encoding: "utf8" }, (error, stdout, stderr) => done({ code: error ? error.code ?? 1 : 0, stdout, stderr }));
+  });
+  const refused = async () => { throw new Error("outside HOME"); };
+  const names = (list) => list.map((match) => match[0]);
+  assert.deepEqual(names(await filesIn(outbox, exec, refused)), names(await filesIn(outbox, exec)));
+  assert.deepEqual(names(await filesIn(outbox, exec)), ["key-b--7-1.json", "key-a--100-1.json", "key-a--100-2.json"]);
+  await assert.rejects(filesIn(outbox, async () => ({ code: 1, stdout: "", stderr: "find: unknown primary" }), refused), /outside HOME/);
 });

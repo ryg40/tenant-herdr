@@ -157,6 +157,133 @@ impl RenderedText {
         self.index().range_for_source(&source)
     }
 
+    // HERDR-FORK: resolve the first rendered character on or after this line.
+    // Searching the suffix and then the prefix avoids scanning the source map
+    // once per skipped line in a long run of definitions or blank lines.
+    pub(super) fn source_line(&self, line: usize) -> Option<Range<usize>> {
+        let source = self.source();
+        let start = source
+            .match_indices('\n')
+            .take(line - 1)
+            .last()
+            .map_or(0, |(i, _)| i + 1);
+        let at = if let Some(range) = self.range_for_source(start..source.len()) {
+            let tail = &self.as_str()[range.clone()];
+            range.start + tail.len() - tail.trim_start_matches(['\r', '\n']).len()
+        } else {
+            let end = self.range_for_source(0..start)?.end;
+            self.as_str()[..end]
+                .trim_end_matches(['\r', '\n'])
+                .char_indices()
+                .next_back()?
+                .0
+        };
+        Some(at..at)
+    }
+
+    // HERDR-FORK: GPUI keeps the logical offset of items outside the splice.
+    // Compare source slices, since inserting a block shifts every later span.
+    pub(super) fn restore_scroll(&self, previous: &Self, list: &gpui::ListState) {
+        let old = &previous.document;
+        let new = &self.document;
+        let (before, after) = (old.blocks.len(), new.blocks.len());
+        if old.source == new.source && before == after {
+            return;
+        }
+        fn keys(doc: &ParsedDocument) -> Vec<std::borrow::Cow<'_, str>> {
+            doc.blocks
+                .iter()
+                .map(|block| {
+                    // HTML has no spans. Reconstruct each block only once.
+                    match block.span().and_then(|s| doc.source.get(s.start..s.end)) {
+                        Some(source) => source.into(),
+                        None => block.to_markdown().into(),
+                    }
+                })
+                .collect()
+        }
+        let (old_keys, new_keys) = (keys(old), keys(new));
+        let head = old_keys
+            .iter()
+            .zip(&new_keys)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let tail = old_keys[head..]
+            .iter()
+            .rev()
+            .zip(new_keys[head..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut top = list.logical_scroll_top();
+        let changed = head..before - tail;
+        let inserted = head..after - tail;
+        list.splice(changed.clone(), inserted.len());
+        let anchor = top.item_ix;
+        if changed.contains(&anchor) {
+            // HERDR-FORK: only unambiguous matches can anchor the middle.
+            // A repeated rule must not pull the reader to its first twin.
+            fn unique<'a>(
+                keys: &'a [std::borrow::Cow<'_, str>],
+                range: Range<usize>,
+            ) -> std::collections::HashMap<&'a str, Option<usize>> {
+                let mut positions = std::collections::HashMap::new();
+                for i in range {
+                    positions
+                        .entry(keys[i].as_ref())
+                        .and_modify(|p| *p = None)
+                        .or_insert(Some(i));
+                }
+                positions
+            }
+            let from = unique(&old_keys, changed.clone());
+            let to = unique(&new_keys, inserted.clone());
+            let matched = |i: usize| {
+                let key = old_keys[i].as_ref();
+                from.get(key).copied().flatten()?;
+                Some((i, to.get(key).copied().flatten()?))
+            };
+            let left = (head..anchor)
+                .rev()
+                .find_map(matched)
+                .or_else(|| head.checked_sub(1).map(|i| (i, i)));
+            let right = (anchor + 1..changed.end)
+                .find_map(matched)
+                .or_else(|| (tail > 0).then_some((changed.end, inserted.end)));
+
+            // Keep the distance from either unchanged neighbour. Prefer an
+            // exact match, then the same kind, then the nearer neighbour.
+            let neighbours = [left, right];
+            let gap = left.map_or(head, |(_, j)| j + 1)..right.map_or(inserted.end, |(_, j)| j);
+            let in_place = (left.is_none() && right.is_none()).then_some((anchor, anchor));
+            let same_place = neighbours
+                .into_iter()
+                .flatten()
+                .chain(in_place)
+                .filter_map(|(i, j)| {
+                    Some((i.abs_diff(anchor), j.checked_add(anchor)?.checked_sub(i)?))
+                })
+                .filter(|&(_, j)| {
+                    gap.contains(&j)
+                        && std::mem::discriminant(&old.blocks[anchor])
+                            == std::mem::discriminant(&new.blocks[j])
+                })
+                .min_by_key(|&(distance, j)| (old_keys[anchor] != new_keys[j], distance));
+            if let Some((_, j)) = matched(anchor).or(same_place) {
+                top.item_ix = j;
+            } else {
+                top.item_ix = neighbours
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|&(i, _)| i.abs_diff(anchor))
+                    .map_or(0, |(_, j)| j);
+                top.offset_in_item = gpui::px(0.);
+            }
+            list.scroll_to(top);
+        }
+        // The spacing of a block can depend on its previous sibling.
+        list.remeasure_items(0..after);
+    }
+
     pub(super) fn index(&self) -> &RenderedIndex {
         self.index
             .get_or_init(|| RenderedIndex::new(&self.document))
@@ -1509,6 +1636,8 @@ const REVEAL_ATTEMPTS: usize = 8;
 struct RevealReport {
     line: Bounds<Pixels>,
     visible: bool,
+    // HERDR-FORK: inline autoscroll can lay the line out again in this frame.
+    initially_visible: bool,
 }
 
 /// A range [`TextViewState::reveal_range`](super::TextViewState::reveal_range)
@@ -1526,12 +1655,15 @@ pub(super) struct PendingReveal {
     /// laid out.
     report: Arc<Mutex<Option<RevealReport>>>,
     attempts: usize,
+    // HERDR-FORK: source line and whether to align it at the top. None for ranges.
+    pub(super) line_scroll: Option<(usize, bool)>,
 }
 
 /// How a pending reveal went in one frame.
 pub(super) enum RevealProgress {
     /// The line is visible, so the reveal is done.
     Shown,
+    AlignTop(Bounds<Pixels>),
     /// The line was laid out at these window bounds without being visible.
     Hidden(Bounds<Pixels>),
     /// The line was not laid out.
@@ -1547,6 +1679,7 @@ impl PendingReveal {
             requested_at: now,
             report: Arc::default(),
             attempts: 0,
+            line_scroll: None,
         })
     }
 
@@ -1560,9 +1693,12 @@ impl PendingReveal {
         matches!(self.target, RevealTarget::Block { .. })
     }
 
-    /// The index of the top-level block of `document` the reveal starts in.
+    /// The top-level block to reveal before inline layout.
     pub(super) fn block_ix(&self, document: &ParsedDocument) -> Option<usize> {
         match self.target {
+            // HERDR-FORK: check visibility at the restored position before any block jump.
+            RevealTarget::Line { .. } if matches!(self.line_scroll, Some((_, false)))
+                || self.report.lock().is_ok_and(|r| r.is_some()) => None,
             RevealTarget::Line { key, .. } => document.blocks.iter().rposition(|block| {
                 block
                     .span()
@@ -1570,11 +1706,6 @@ impl PendingReveal {
             }),
             RevealTarget::Block { ix } => (ix < document.blocks.len()).then_some(ix),
         }
-    }
-
-    /// Whether the line was laid out in the previous frame.
-    pub(super) fn was_laid_out(&self) -> bool {
-        self.report.lock().is_ok_and(|report| report.is_some())
     }
 
     /// Starts a frame: forgets the previous report and hands the line to
@@ -1597,8 +1728,13 @@ impl PendingReveal {
     /// it was laid out but hidden as an attempt.
     pub(super) fn progress(&mut self) -> RevealProgress {
         let report = self.report.lock().ok().and_then(|report| *report);
+        // HERDR-FORK: a missing or clipped line now needs the same work as "top".
+        if let Some((_, top)) = &mut self.line_scroll {
+            *top |= report.is_none_or(|r| !r.initially_visible);
+        }
         match report {
-            Some(report) if report.visible => RevealProgress::Shown,
+            Some(r) if r.visible && matches!(self.line_scroll, Some((_, true))) => RevealProgress::AlignTop(r.line),
+            Some(r) if r.visible => RevealProgress::Shown,
             Some(report) => {
                 self.attempts += 1;
                 RevealProgress::Hidden(report.line)
@@ -1684,7 +1820,8 @@ impl RevealAt {
     /// coordinates, and whether it was inside the visible area.
     pub(crate) fn report(&self, line: Bounds<Pixels>, visible: bool) {
         if let Ok(mut report) = self.report.lock() {
-            *report = Some(RevealReport { line, visible });
+            let initially_visible = report.map_or(visible, |r| r.initially_visible);
+            *report = Some(RevealReport { line, visible, initially_visible });
         }
     }
 }

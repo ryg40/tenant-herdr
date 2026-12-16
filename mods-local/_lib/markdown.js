@@ -32,16 +32,18 @@ export function openExternalUrl(url, cx) {
   try { cx.open_url(url.trim()); } catch { /* ignore */ }
 }
 
-// The native view draws no text for an image (it refuses local and relative sources, and no HTTP
-// client is installed), so each image goes to it as a link with the same label and target. Fenced
+// A view without image access gets links with the same labels and targets. A caller that
+// can draw some images passes keepImage(target) to leave those images alone. Fenced
 // code, code spans and indented code stay as written. Where a line can hide a fence or a code span
 // (a fence after a quote or list marker or indented 4+, a closing fence at another indent, a fence
 // line left of its fence, a backtick run with no partner on its line, a "<"), the text stays whole.
-export function imagesAsLinks(text) {
+export function imagesAsLinks(text, keepImage) {
   if (typeof text !== "string" || !text.includes("![")) return String(text ?? "");
   const lines = text.split("\n");
   const plain = new Map(); // index of a line outside code -> its code spans
-  const refs = new Set();
+  const refs = new Map();
+  // Expanding a repeated reference must not multiply a large document without a bound.
+  let expansion = 1024 * 1024;
   let fence = null;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
@@ -63,8 +65,8 @@ export function imagesAsLinks(text) {
         else if (m[0][0] === "`") return text;
       }
       if (line.includes("<")) return text;
-      const def = /^ {0,3}\[([^[\]]+)\]:/.exec(line);
-      if (def) refs.add(refKey(def[1]));
+      const def = /^ {0,3}\[([^[\]]+)\]:\s*(\S*)/.exec(line);
+      if (def && !refs.has(refKey(def[1]))) refs.set(refKey(def[1]), def[2]);
       if (!/ {4}|\t/.test(/^[ \t>*+\-.)0-9]*/.exec(line)[0])) plain.set(i, spans);
     }
   }
@@ -73,6 +75,17 @@ export function imagesAsLinks(text) {
       if (slashes.length % 2 || (!slashes && line[at - 1] === "!")) return match;
       if (spans.some(([start, end]) => start < at + match.length && at < end)) return match;
       if (inline === undefined && !refs.has(refKey(ref || label))) return match;
+      if (keepImage) {
+        const target = inline === undefined ? refs.get(refKey(ref || label)) : inline.slice(1, -1).trimStart();
+        if (keepImage(target)) {
+          if (inline !== undefined) return match;
+          // This kit parses inline images, not image references. Keep a link if the budget runs out.
+          if (target.length <= expansion) {
+            expansion -= target.length;
+            return `${slashes}![${label}](${target})`;
+          }
+        }
+      }
       return `${slashes}${match.slice(slashes.length + 1)}`;
     });
   }

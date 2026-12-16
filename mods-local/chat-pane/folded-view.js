@@ -1823,12 +1823,13 @@ export function renderImageRefusal(t, m, line) {
     .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(look.refusalFg).child(line));
 }
 
-export function renderImagePickButton(t, m, { size = 32, iconSize = 16, imageBusy = false, onPickImage = null } = {}) {
+// `mac`: the paste key of macOS (Cmd+V) in the tooltip.
+export function renderImagePickButton(t, m, { size = 32, iconSize = 16, imageBusy = false, onPickImage = null, mac = false } = {}) {
   const look = imageLook(t, m);
   return h_flex().id("fh-image-pick-btn").flex_none()
     .w(size).h(size).items_center().justify_center()
     .rounded_full().bg(look.pickBg).border_1().border_color(look.pickBorder)
-    .tooltip(imageBusy ? "Adding the image\u2026" : "Add images (or paste one with Ctrl+V)")
+    .tooltip(imageBusy ? "Adding the image\u2026" : `Add images (or paste one with ${mac ? "Cmd+V" : "Ctrl+V"})`)
     .when(!imageBusy && Boolean(onPickImage), (btn) => btn
       .cursor_pointer()
       .hover((st) => st.bg(look.pickHoverBg).border_color(look.pickHoverBorder))
@@ -1969,7 +1970,7 @@ function renderPickedChatModeComposer(t, c, mono, m, {
               h_flex().id("fh-composer-actions").w_full().min_w(0)
                 .pl(imageInput ? 14 : 18).pr(12).pt(refusalRow ? 6 : 4).pb(imageInput ? 10 : 12).gap(10).items_center()
                 .when(imageInput, (el) => el.child(
-                  renderImagePickButton(t, m, { size: 32, iconSize: 16, imageBusy, onPickImage }),
+                  renderImagePickButton(t, m, { size: 32, iconSize: 16, imageBusy, onPickImage, mac }),
                 ))
                 .child(
                   disabledReason
@@ -2199,7 +2200,7 @@ export function renderChatModeComposer(t, mono, m, {
                 .pt(refusalRow ? 6 : 2).pb(m.hairline ? 8 : 10)
                 .gap(10).items_center().justify_between()
                 .when(imageInput, (el) => el.child(
-                  renderImagePickButton(t, m, { size: m.sendSize, iconSize: m.hairline ? 14 : 15, imageBusy, onPickImage }),
+                  renderImagePickButton(t, m, { size: m.sendSize, iconSize: m.hairline ? 14 : 15, imageBusy, onPickImage, mac }),
                 ))
                 .child(
                   disabledReason

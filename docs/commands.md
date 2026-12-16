@@ -530,7 +530,7 @@ No arguments.
 
 ## `app.settings`
 
-Open the settings (section: look, alerts, updates).
+Open the settings (section: look, keyboard (macOS only), editor, machines, alerts, updates, privacy).
 
 | Argument | Required |
 |---|---|

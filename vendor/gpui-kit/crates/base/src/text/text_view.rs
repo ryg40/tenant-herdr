@@ -12,7 +12,7 @@ use crate::StyledExt;
 use crate::text::TextViewFormat;
 use crate::text::markdown_ext::{MarkdownExtensions, MarkdownNode, MarkdownPlugin};
 use crate::text::node::{CodeBlock, TableData};
-use crate::text::range_highlight::{PendingReveal, RevealProgress};
+use crate::text::range_highlight::RevealProgress;
 use crate::text::state::{LineSpan, SelectionFormat, TextViewState};
 use crate::text::stream_fade::TextViewMotion;
 use crate::{GlobalState, TextSelection, text::TextViewStyle};
@@ -157,6 +157,9 @@ pub struct TextView {
     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     image_source: Option<Arc<ImageSourceFn>>,
     reveal_handler: Option<Rc<RevealHandlerFn>>,
+    // HERDR-FORK: position and one-shot request from the script's ScrollHandle.
+    tracked: Option<super::state::ScrollSnapshot>,
+    line: Option<super::state::LineRequest>,
     markdown_extensions: Arc<MarkdownExtensions>,
     motion: Option<TextViewMotion>,
 }
@@ -185,12 +188,26 @@ impl Styled for TextView {
 }
 
 impl TextView {
+    /// HERDR-FORK: share a scrollable view's position across element lifetimes.
+    #[doc(hidden)]
+    pub fn track_scroll(
+        mut self,
+        tracked: super::state::ScrollSnapshot,
+        line: Option<super::state::LineRequest>,
+    ) -> Self {
+        self.tracked = Some(tracked);
+        self.line = line;
+        self
+    }
+
     /// Create new TextView with managed state.
     pub fn new(state: &Entity<TextViewState>) -> Self {
         Self {
             id: ElementId::Name(state.entity_id().to_string().into()),
             state: Some(state.clone()),
             format: None,
+            tracked: None,
+            line: None,
             text: None,
             text_view_style: None,
             style: StyleRefinement::default(),
@@ -214,6 +231,8 @@ impl TextView {
         Self {
             id: id.into(),
             format: Some(TextViewFormat::Markdown),
+            tracked: None,
+            line: None,
             text: Some(markdown.into()),
             text_view_style: None,
             style: StyleRefinement::default(),
@@ -238,6 +257,8 @@ impl TextView {
         Self {
             id: id.into(),
             format: Some(TextViewFormat::Html),
+            tracked: None,
+            line: None,
             text: Some(html.into()),
             text_view_style: None,
             style: StyleRefinement::default(),
@@ -701,6 +722,7 @@ impl Element for TextView {
             if let Some(text) = &self.text {
                 state.set_element_text(text, cx);
             }
+            state.track_scroll(self.tracked.as_ref(), self.line.take());
         });
 
         let focus_handle = state.read(cx).focus_handle.clone();
@@ -854,9 +876,19 @@ impl Element for TextView {
         // it ends up this frame.
         if state.read(cx).pending_reveal.is_some() {
             let progress = state.update(cx, |state, _| {
-                state.pending_reveal.as_mut().map(PendingReveal::progress)
+                state.pending_reveal.as_mut().map(|reveal| reveal.progress())
             });
             match progress {
+                // HERDR-FORK: the list has measured the actual line, including
+                // wrapping and nested blocks. Its next layout clamps at the end.
+                Some(RevealProgress::AlignTop(line)) => {
+                    state.update(cx, |state, cx| {
+                        state.pending_reveal = None;
+                        let list = &state.list_state;
+                        list.scroll_by(line.top() - list.viewport_bounds().top());
+                        cx.notify();
+                    });
+                }
                 Some(RevealProgress::Shown) => {
                     state.update(cx, |state, _| state.pending_reveal = None);
                 }

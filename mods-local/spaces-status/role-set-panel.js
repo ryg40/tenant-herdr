@@ -5,6 +5,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { isHairline, HAIRLINE_SHAPES } from "../_lib/look.js";
 import { providerColor } from "../_lib/provider-color.js";
+import { accountFamilies } from "../_lib/role-set-table.js";
 import { rolePanelMetrics } from "./role-panel-layout.js";
 import {
   MAX_FAVORITES,
@@ -27,12 +28,16 @@ export const FAVORITES_POPOVER_WIDTH = 420;
 export const FAVORITES_POPOVER_MAX_HEIGHT = 340;
 export const FAVORITES_LIST_MAX_HEIGHT = 260;
 
+const accountName = (family) => family[0].toUpperCase() + family.slice(1);
+const accountScope = (machine) => `All spaces on ${machine || "this computer"} use it for new panes.`;
+const accountRowHeight = () => isHairline() ? HAIRLINE_SHAPES.rowHeight : 26;
+
 const alpha = (hex, aa) => (typeof hex === "string" && hex.length === 7 ? hex + aa : hex);
 
 const providerAccent = (t, PALETTE, provider) => providerColor(t, provider, PALETTE?.providers);
 
 /**
- * Module-scoped controller tracking the single active role-model or favorites popup overlay
+ * Module-scoped controller tracking the single active role, favorites or account popup overlay
  * within one mod so the clicked control shows its open highlight, re-clicking closes it,
  * and opening one closes the other.
  */
@@ -53,13 +58,14 @@ export function createRoleSetPopoverController({ mod, openOverlay, closeOverlay,
 
   function registerOverlay(p) {
     if (!p?.overlay) return;
-    const kind = p.roleFavoritesPopover ? "favorites" : "role";
+    const kind = p.accountFamily ? "account" : p.roleFavoritesPopover ? "favorites" : "role";
     activePopover = {
       ...(activePopover && activePopover.overlay === p.overlay ? activePopover : {}),
       kind,
       overlay: p.overlay,
       spaceId: p.spaceId ?? null,
       role: p.role ?? null,
+      family: p.accountFamily ?? null,
     };
   }
 
@@ -71,11 +77,11 @@ export function createRoleSetPopoverController({ mod, openOverlay, closeOverlay,
     }
   }
 
-  function closeActive() {
+  function closeActive(account) {
     if (!activePopover?.overlay) return;
     const old = activePopover;
     activePopover = null;
-    old.resolveClosed?.();
+    old.resolveClosed?.(account);
     closeOverlay(old.overlay);
   }
 
@@ -90,78 +96,61 @@ export function createRoleSetPopoverController({ mod, openOverlay, closeOverlay,
     return "pointer";
   }
 
-  function openPopover(space, role, event, cx) {
-    if (!space || !role) return;
+  function toggle(space, event, cx, { kind, role = null, family = null, width, height, props, onPick }) {
     if (activePopover?.overlay) {
-      const same = activePopover.kind === "role" && activePopover.spaceId === space.id && activePopover.role === role.id;
+      const same = activePopover.kind === kind && activePopover.spaceId === space.id
+        && activePopover.role === role && activePopover.family === family;
       closeActive();
       if (same) {
         cx.notify();
         return;
       }
     }
-    const at = anchorFromEvent(event);
-    let resolveClosed = null;
-    const closed = new Promise((resolve) => {
-      resolveClosed = resolve;
-    });
-    const overlay = openOverlay({
-      mod,
-      kind: "popup",
-      frame: "none",
-      width: POPOVER_WIDTH,
-      height: POPOVER_MAX_HEIGHT,
-      at,
-      props: buildProps(space, role),
-    });
-    activePopover = { kind: "role", overlay, spaceId: space.id, role: role.id, resolveClosed };
+    let resolveClosed;
+    const closed = new Promise((resolve) => { resolveClosed = resolve; });
+    const overlay = openOverlay({ mod, kind: "popup", frame: "none", width, height, at: anchorFromEvent(event), props });
+    activePopover = { kind, overlay, spaceId: space.id, role, family, resolveClosed };
     cx.spawn(async (taskCx) => {
-      await closed;
+      // Give the choice to the sidebar that opened this popup.
+      const account = await closed;
+      if (account !== undefined) onPick?.(account);
       taskCx.notify();
     });
     cx.notify();
   }
 
+  function openPopover(space, role, event, cx) {
+    if (!space || !role) return;
+    toggle(space, event, cx, {
+      kind: "role", role: role.id, width: POPOVER_WIDTH, height: POPOVER_MAX_HEIGHT, props: buildProps(space, role),
+    });
+  }
+
   function openFavoritesPopover(space, event, cx, { hasItems = true } = {}) {
     if (!space || !buildFavoritesProps) return;
-    if (activePopover?.overlay) {
-      const same = activePopover.kind === "favorites" && activePopover.spaceId === space.id;
-      closeActive();
-      if (same) {
-        cx.notify();
-        return;
-      }
-    }
-    const at = anchorFromEvent(event);
-    const triggerWidth = typeof event?.bounds?.width === "number" && Number.isFinite(event.bounds.width)
-      ? Math.round(event.bounds.width)
-      : 0;
-    const baseWidth = hasItems ? FAVORITES_POPOVER_WIDTH : POPOVER_WIDTH;
-    const width = Math.min(480, Math.max(baseWidth, triggerWidth));
-    let resolveClosed = null;
-    const closed = new Promise((resolve) => {
-      resolveClosed = resolve;
+    const triggerWidth = Number.isFinite(event?.bounds?.width) ? Math.round(event.bounds.width) : 0;
+    const width = Math.min(480, Math.max(hasItems ? FAVORITES_POPOVER_WIDTH : POPOVER_WIDTH, triggerWidth));
+    toggle(space, event, cx, { kind: "favorites", width, height: FAVORITES_POPOVER_MAX_HEIGHT, props: buildFavoritesProps(space) });
+  }
+
+  function openAccountPopover(space, choice, event, cx, onPick) {
+    toggle(space, event, cx, {
+      kind: "account", family: choice.family, width: 304, height: choice.accounts.length * accountRowHeight() + 36,
+      props: { accountFamily: choice.family, spaceId: space.id }, onPick,
     });
-    const overlay = openOverlay({
-      mod,
-      kind: "popup",
-      frame: "none",
-      width,
-      height: FAVORITES_POPOVER_MAX_HEIGHT,
-      at,
-      props: buildFavoritesProps(space),
-    });
-    activePopover = { kind: "favorites", overlay, spaceId: space.id, role: null, resolveClosed };
-    cx.spawn(async (taskCx) => {
-      await closed;
-      taskCx.notify();
-    });
-    cx.notify();
+  }
+
+  function pickAccount(overlay, account) {
+    if (activePopover?.overlay !== overlay || activePopover.kind !== "account") return;
+    closeActive(account);
   }
 
   return {
     openRoleFor,
     isFavoritesOpenFor,
+    openAccountPopover,
+    pickAccount,
+    openAccountFor: (spaceId) => activePopover?.spaceId === spaceId ? activePopover.family : null,
     activeSpaceId,
     registerOverlay,
     closeOverlayState,
@@ -202,6 +191,9 @@ export function renderRoleSetPanel({
   openRole,
   favorites = null,
   favoritesOpen = false,
+  openAccount = null,
+  accountState = null,
+  onAccountMouseDown = null,
   machineModels,
   sample,
   shared,
@@ -318,7 +310,54 @@ export function renderRoleSetPanel({
     : "No subagent role models available to copy";
   const stop = (_e, cx) => cx.stop_propagation();
 
-  if (isHairline()) {
+  // The same control for favorites and accounts. Only the label gives up width.
+  const hair = isHairline();
+  const dropdowns = ({ tileBg, tileBorder, focus, title, muted, dim }) => {
+    const row = () => h_flex().w_full().min_w(0).gap(5);
+    const trigger = ({ id, label, color, number, numberColor, open, tip, press, disabled = false }) =>
+      h_flex().id(id).flex_1().min_w(0).items_center()
+        .h(hair ? HAIRLINE_SHAPES.controlHeight : 24).px(hair ? 6 : 8).gap(4)
+        .when(hair, (el) => el.rounded(HAIRLINE_SHAPES.radius.control))
+        .when(!hair, (el) => el.rounded_full())
+        .bg(open ? (t?.selected ?? tileBg) : tileBg).border_1().border_color(open ? focus : tileBorder)
+        .when(!open, (el) => el.tooltip(tip))
+        .when(!disabled, (el) => el.cursor_pointer()
+          .when(!open, (b) => b.hover((s) => hair ? s.bg(t?.hover ?? tileBg).border_color(t?.input ?? tileBorder) : s.border_color(focus)))
+          .on_mouse_down("left", (e, cx) => {
+            cx.stop_propagation();
+            // A press outside the popup already dismisses it before this handler.
+            if (!sample && !open) press?.(space, e, cx);
+          }))
+        .child(div().flex_1().min_w(0).truncate().text_size(hair ? HAIRLINE_SHAPES.fontSize.small : 10.5).text_color(color).child(label))
+        .when(Boolean(number), (el) => el.child(div().flex_none().font_family(mono).text_size(11).text_color(numberColor).child(number)))
+        .child(svg(open ? "mods/spaces-status/chevron-up.svg" : "mods/workspace-chrome/chevron-down.svg")
+          .size(10).flex_none().text_color(open ? title : muted));
+
+    const rows = [row().child(trigger({
+      id: "role-favorites-trigger", label: matchedSummary ?? "Favorites", open: favoritesOpen,
+      color: favoritesOpen || matchedSummary ? title : favList.length ? muted : dim,
+      number: favList.length ? String(favList.length) : null, numberColor: dim,
+      tip: favoritesTip, press: onFavoritesMouseDown,
+    }))];
+    const choices = accountFamilies(machineModels);
+    if (choices.length) rows.push(row().children(choices.map((choice) => {
+      const { family, accounts, active } = choice;
+      const wanted = accountState?.wanted.get(family);
+      const label = accountName(family);
+      const others = accounts.filter((a) => a !== active).join(", ");
+      return trigger({
+        id: `role-account-trigger-${family}`, label, color: muted, open: openAccount === family,
+        number: wanted ?? active, numberColor: wanted ? muted : title, disabled: Boolean(wanted),
+        tip: `${label}: account ${active} active. Other accounts: ${others}. ${accountScope(space.machine)}`,
+        press: (sp, e, cx) => onAccountMouseDown?.(sp, choice, e, cx),
+      });
+    })));
+    if (accountState?.error) rows.push(div().id("role-account-error").min_w(0).truncate().text_size(11)
+      .text_color(t?.ansi1 ?? PALETTE.errorText).tooltip(accountState.error).child(accountState.error));
+    return rows;
+  };
+
+  if (hair) {
     const panelBg = t?.surface ?? PALETTE.panelBg;
     const panelBorder = t?.border ?? PALETTE.panelBorder;
     const tileBg = t?.raised ?? t?.surface ?? PALETTE.providers.any.bg;
@@ -441,8 +480,7 @@ export function renderRoleSetPanel({
       .items_center()
       .justify_between()
       .gap(gap)
-      .pl(1)
-      .pr(scroll ? 9 : 1)
+      .px(1)
       .when(Boolean(onTitleHeightChange), (el) => el.on_size_change((size, cx) => onTitleHeightChange(size, cx)))
       .child(
         h_flex()
@@ -453,57 +491,6 @@ export function renderRoleSetPanel({
           .child(starBtn),
       )
       .child(div().min_w(0).truncate().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.small).text_color(dimColor).child(scopeText));
-
-    const favoritesRow = h_flex()
-      .w_full()
-      .min_w(0)
-      .when(scroll, (el) => el.pr(8))
-      .child(
-        h_flex()
-          .id("role-favorites-trigger")
-          .flex_1()
-          .min_w(0)
-          .h(HAIRLINE_SHAPES.controlHeight)
-          .px(6)
-          .gap(HAIRLINE_SHAPES.gap)
-          .items_center()
-          .justify_between()
-          .rounded(HAIRLINE_SHAPES.radius.control)
-          .bg(favoritesOpen ? openBg : tileBg)
-          .border_1()
-          .border_color(favoritesOpen ? openBorder : tileBorder)
-          .cursor_pointer()
-          .when(!favoritesOpen, (el) => el.hover((s) => s.bg(tileHoverBg).border_color(tileHoverBorder)))
-          .tooltip(favoritesTip)
-          .on_mouse_down("left", (e, cx) => {
-            cx.stop_propagation();
-            if (!sample && onFavoritesMouseDown) onFavoritesMouseDown(space, e, cx);
-          })
-          .child(
-            div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .text_size(HAIRLINE_SHAPES.fontSize.small)
-              .text_color(favoritesOpen || matchedSummary ? titleColor : favList.length > 0 ? mutedColor : dimColor)
-              .child(matchedSummary ?? "Favorites"),
-          )
-          .child(
-            h_flex()
-              .flex_none()
-              .items_center()
-              .gap(4)
-              .when(favList.length > 0, (el) =>
-                el.child(div().flex_none().font_family(mono).text_size(HAIRLINE_SHAPES.fontSize.label).text_color(dimColor).child(String(favList.length))),
-              )
-              .child(
-                svg(favoritesOpen ? "mods/spaces-status/chevron-up.svg" : "mods/workspace-chrome/chevron-down.svg")
-                  .size(10)
-                  .flex_none()
-                  .text_color(favoritesOpen ? titleColor : mutedColor),
-              ),
-          ),
-      );
 
     const copyButton = (id, label, enabled, tip, onClick) =>
       div()
@@ -551,7 +538,6 @@ export function renderRoleSetPanel({
       .min_w(0)
       .flex_wrap()
       .gap(5)
-      .when(scroll, (el) => el.pr(8))
       .child(copyButton("role-set-copy-all", "Copy All", canCopyAll, copyAllTip, onCopyAllClick))
       .child(copyButton("role-set-copy-subagents", "Copy Subagents", canCopySubagents, copySubagentsTip, onCopySubagentsClick));
 
@@ -560,11 +546,12 @@ export function renderRoleSetPanel({
       .w_full()
       .flex_none()
       .p(pad)
+      .when(scroll, (el) => el.pr(pad + 8))
       .gap(gap)
       .when(Boolean(onNaturalHeightChange), (el) => el.on_size_change((size, cx) => onNaturalHeightChange(size, cx)))
       .child(titleRow)
       .child(copyRow)
-      .child(favoritesRow)
+      .children(dropdowns({ tileBg, tileBorder, focus: openBorder, title: titleColor, muted: mutedColor, dim: dimColor }))
       .child(
         v_flex()
           .gap(5)
@@ -595,6 +582,7 @@ export function renderRoleSetPanel({
           h_flex()
             .items_center()
             .justify_between()
+            .when(scroll, (row) => row.flex_wrap())
             .gap(4)
             .pt(6)
             .px(2)
@@ -769,8 +757,7 @@ export function renderRoleSetPanel({
     .items_center()
     .justify_between()
     .gap(gap)
-    .pl(2)
-    .pr(scroll ? 10 : 2)
+    .px(2)
     .when(Boolean(onTitleHeightChange), (el) => el.on_size_change((size, cx) => onTitleHeightChange(size, cx)))
     .child(
       h_flex()
@@ -787,57 +774,6 @@ export function renderRoleSetPanel({
         .gap(5)
         .child(div().size(6).flex_none().rounded_full().bg(scopeDot))
         .child(div().min_w(0).truncate().font_family(mono).text_size(10.5).text_color(scopeColor).child(scopeText)),
-    );
-
-  const favoritesRow = h_flex()
-    .w_full()
-    .min_w(0)
-    .when(scroll, (el) => el.pr(8))
-    .child(
-      h_flex()
-        .id("role-favorites-trigger")
-        .flex_1()
-        .min_w(0)
-        .h(24)
-        .px(9)
-        .gap(6)
-        .items_center()
-        .justify_between()
-        .rounded_full()
-        .bg(favoritesOpen ? (t?.selected ?? tileBg) : tileBg)
-        .border_1()
-        .border_color(favoritesOpen ? focusBorder : tileBorder)
-        .cursor_pointer()
-        .hover((s) => s.border_color(focusBorder))
-        .tooltip(favoritesTip)
-        .on_mouse_down("left", (e, cx) => {
-          cx.stop_propagation();
-          if (!sample && onFavoritesMouseDown) onFavoritesMouseDown(space, e, cx);
-        })
-        .child(
-          div()
-            .flex_1()
-            .min_w(0)
-            .truncate()
-            .text_size(10.5)
-            .text_color(favoritesOpen || matchedSummary ? titleColor : favList.length > 0 ? mutedColor : dimColor)
-            .child(matchedSummary ?? "Favorites"),
-        )
-        .child(
-          h_flex()
-            .flex_none()
-            .items_center()
-            .gap(4)
-            .when(favList.length > 0, (el) =>
-              el.child(div().flex_none().font_family(mono).text_size(10).text_color(mutedColor).child(String(favList.length))),
-            )
-            .child(
-              svg(favoritesOpen ? "mods/spaces-status/chevron-up.svg" : "mods/workspace-chrome/chevron-down.svg")
-                .size(10)
-                .flex_none()
-                .text_color(favoritesOpen ? focusBorder : mutedColor),
-            ),
-        ),
     );
 
   const copyButton = (id, label, enabled, tip, onClick) =>
@@ -886,7 +822,6 @@ export function renderRoleSetPanel({
     .min_w(0)
     .flex_wrap()
     .gap(5)
-    .when(scroll, (el) => el.pr(8))
     .child(copyButton("role-set-copy-all", "Copy All", canCopyAll, copyAllTip, onCopyAllClick))
     .child(copyButton("role-set-copy-subagents", "Copy Subagents", canCopySubagents, copySubagentsTip, onCopySubagentsClick));
 
@@ -895,11 +830,12 @@ export function renderRoleSetPanel({
     .w_full()
     .flex_none()
     .p(pad)
+    .when(scroll, (el) => el.pr(pad + 8))
     .gap(gap)
     .when(Boolean(onNaturalHeightChange), (el) => el.on_size_change((size, cx) => onNaturalHeightChange(size, cx)))
     .child(titleRow)
     .child(copyRow)
-    .child(favoritesRow)
+    .children(dropdowns({ tileBg, tileBorder, focus: focusBorder, title: titleColor, muted: mutedColor, dim: dimColor }))
     .child(
       v_flex()
         .gap(5)
@@ -930,6 +866,7 @@ export function renderRoleSetPanel({
         h_flex()
           .items_center()
           .justify_between()
+          .when(scroll, (row) => row.flex_wrap())
           .gap(4)
           .pt(4)
           .px(2)
@@ -1674,6 +1611,30 @@ function renderReviewerPopoverBody({ t = null, mono = "JetBrains Mono", spaceId,
             : v_flex().gap(2).children(thinkingItems),
         ),
     );
+}
+
+export function renderAccountPopoverBody({ t, spaceMachine, machineModels, family, onPick, api }) {
+  const choice = accountFamilies(machineModels).find((c) => c.family === family);
+  if (!choice) return div().id("role-account-empty");
+  const { PALETTE } = api;
+  const fg = t?.foreground ?? PALETTE.popoverSelectedText;
+  const border = t?.border ?? PALETTE.popoverDivider;
+  const scope = accountScope(spaceMachine);
+  return v_flex().id("role-account-popover").w_full().p(5)
+    .rounded(isHairline() ? HAIRLINE_SHAPES.radius.card : 10)
+    .bg(t?.popover ?? PALETTE.popoverBg).border_1().border_color(border).shadow_lg()
+    .children(choice.accounts.map((account) => {
+      const selected = account === choice.active;
+      return h_flex().id(`role-account-${account}`).h(accountRowHeight()).flex_none().px(8).items_center()
+        .rounded(isHairline() ? HAIRLINE_SHAPES.radius.panel : 6).text_size(12).text_color(fg)
+        .when(selected, (el) => el.bg(t?.selected ?? PALETTE.popoverSelected).font_semibold())
+        .when(!selected, (el) => el.hover((s) => s.bg(t?.hover ?? PALETTE.popoverHover)))
+        .cursor_pointer().on_click(() => onPick(account))
+        .child(div().flex_1().min_w(0).truncate().child(`${accountName(family)} ${account}`))
+        .when(selected, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(11).flex_none().text_color(fg)));
+    }))
+    .child(h_flex().h(24).flex_none().items_center().px(8).border_t_1().border_color(border)
+      .child(div().min_w(0).truncate().text_color(t?.muted ?? PALETTE.legendText).text_size(11).tooltip(scope).child(scope)));
 }
 
 export function renderFavoritesPopoverBody({

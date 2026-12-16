@@ -135,9 +135,12 @@ export function zonedTime(value) {
 
 // --- Claude: the shared readings of anthropic-usage and of the Claude Code status line -------------------------
 
-/** The windows of the Claude meter, in this order: the allow-list of the footer. */
-export const CLAUDE_WINDOWS = ["5h", "7d", "opus", "sonnet", "fable"];
-const CLAUDE_KINDS = new Map([["session", "5h"], ["weekly_all", "7d"]]);
+/**
+ * The windows of the Claude meter, in this order: the allow-list of the footer. The footer shows no 5-hour window
+ * (`session`, `five_hour`): no chip, no state, no reset and no age.
+ */
+export const CLAUDE_WINDOWS = ["7d", "opus", "sonnet", "fable"];
+const CLAUDE_KINDS = new Map([["weekly_all", "7d"]]);
 const CLAUDE_SCOPED = new Set(["opus", "sonnet", "fable"]);
 /** ASCII whitespace and the no-break space around a model name, as ASCII_SPACE of quota_read.py: trim() removes other spaces than Python's strip(). */
 const ASCII_SPACE = /^[ \t\n\v\f\r\u00a0]+|[ \t\n\v\f\r\u00a0]+$/g;
@@ -167,14 +170,14 @@ export function claudeUsage(file, now) {
   return { at, windows, account: accountOf(v) };
 }
 
-/** A session reading of the Claude Code status line (`rate-limits*.json`): `used_percentage`, the reset in epoch seconds. */
+/** A session reading of the Claude Code status line (`rate-limits*.json`): `used_percentage`, the reset in epoch seconds. Its `five_hour` is left out. */
 export function claudeSession(file, now) {
   const v = record(file);
   const at = readingTime(v?.at, now);
   if (at === undefined) return undefined;
   const limits = record(v.limits) ?? {};
   const windows = [];
-  for (const [key, label] of [["five_hour", "5h"], ["seven_day", "7d"]]) {
+  for (const [key, label] of [["seven_day", "7d"]]) {
     const l = record(limits[key]);
     const used = percentOf(l?.used_percentage);
     if (used === undefined) continue;
@@ -188,8 +191,8 @@ export function claudeSession(file, now) {
 const sameWindow = (a, b, now) => a.resetsAt > now && b.resetsAt > now && Math.abs(a.resetsAt - b.resetsAt) <= MINUTE;
 
 /**
- * One Claude account from its two readings. The usage reading has every window; the session reading has `5h`
- * and `7d` and is newer while Claude Code runs. Each window comes from the newest reading that has it (the usage
+ * One Claude account from its two readings. The usage reading has every window; the session reading has `7d`
+ * and is newer while Claude Code runs. Each window comes from the newest reading that has it (the usage
  * reading on a tie). One exception: when both readings give a window with the same reset (still ahead, within a
  * minute) and their percents differ, the reading with less left wins, because the use of one window never
  * falls. Each Claude Code session writes its own last percent with the time of now, so an idle session can write
@@ -244,7 +247,7 @@ export function claudeRows(files, now, options = {}) {
 
 // --- Antigravity: the shared reading of the footer -------------------------------------------------------------
 
-/** `antigravity-usage.json` of the footer: `windows` with the remaining `percent`, `resetsAt` in epoch ms. */
+/** `antigravity-usage.json` of the footer: `windows` with the remaining `percent`, `resetsAt` in epoch ms. Only `7d` shows: a `5h` window is left out, as in the footer. */
 export function antigravityRows(file, now) {
   const v = record(file);
   if (!v) return [];
@@ -258,11 +261,10 @@ export function antigravityRows(file, now) {
   for (const raw of Array.isArray(v.windows) ? v.windows.slice(0, 2) : []) {
     const w = record(raw);
     const remaining = percentOf(w?.percent);
-    if (!w || (w.name !== "5h" && w.name !== "7d") || remaining === undefined || windows.some((x) => x.label === w.name)) continue;
+    if (!w || w.name !== "7d" || remaining === undefined || windows.some((x) => x.label === w.name)) continue;
     windows.push({ label: w.name, remaining, resetsAt: resetTime(finite(w.resetsAt), now) });
   }
-  windows.sort((a, b) => (a.label === "5h" ? 0 : 1) - (b.label === "5h" ? 0 : 1));
-  // An API-key sign-in has an empty reading: no account quota, no row.
+  // An API-key sign-in has an empty reading: no account quota, no row. A reading with only a `5h` window has no row either.
   if (!windows.length) return [];
   return [{ id: "antigravity", provider: "antigravity", label: "Antigravity", order: 1100, state: "ok", windows, checkedAt: at, lifetime: ANTIGRAVITY_LIFETIME_MS, sources: ["antigravity-usage.json"] }];
 }
@@ -329,11 +331,15 @@ export function codexRows(file, now) {
       if (!w) continue;
       const name = typeof w.label === "string" && CODEX_WINDOW.test(w.label) ? w.label.toLowerCase() : "window";
       const label = WINDOW_NAMES.get(name) ?? name;
+      // The footer shows no 5h window: no chip, no state, no reset and no age. An account with only that window takes no row.
+      if (label === "5h") continue;
       const remaining = percentOf(w.remainingPercent);
       windows.push(w.unavailable === true || remaining === undefined || (cached && good === undefined)
         ? { label, unavailable: true }
         : { label, remaining, resetsAt: resetTime(zonedTime(w.resetsAt), now) });
     }
+    // An account with no window and no error takes no row here, so that it does not take the place of its other id.
+    if (state !== "error" && !windows.length) continue;
     // The age of the row: that of the cached percents when a chip shows one, else that of the last collection. A
     // percent whose reset has passed shows as n/a (`showsPercent`, as in `chipOf`), so its time does not count.
     const at = good !== undefined && windows.some((w) => showsPercent(w, now)) ? Math.min(good, checkedAt) : checkedAt;
@@ -439,7 +445,7 @@ export function fillOf(w) {
   return rem !== undefined ? Math.max(0, Math.min(1, rem / 100)) : 0;
 }
 
-/** The state of a chip and its text, as in the footer: `5h 80%`, `⚠ 5h 20%`, `✗ 5h 2%`, `7d n/a`, or `left $18.18`. */
+/** The state of a chip and its text, as in the footer: `7d 80%`, `⚠ 7d 20%`, `✗ 7d 2%`, `7d n/a`, or `left $18.18`. */
 export function chipOf(w, now) {
   if (w.unlimited) return { ...w, level: "normal", text: w.label };
   if (w.dollars !== undefined) {

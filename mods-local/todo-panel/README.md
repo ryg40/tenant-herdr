@@ -31,7 +31,7 @@ No `todo` CLI command, no agent rule, no prompt hook, no Set up button, no `TODO
 
 ## Install and add to a layout
 
-Linux is Tier 1. macOS is supported next. Windows is not supported.
+Linux and macOS are supported. Windows is not supported.
 
 `layouts-local/tenant-hairline.json` has the hidden `todo-panel` block; `layouts-local/tenant-pill.json` does not. Close Herdr before writing to the app home:
 

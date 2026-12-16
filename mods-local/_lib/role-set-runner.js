@@ -7,6 +7,7 @@
 import {
   CLAUDE_OFFERED_LEVELS,
   OFFERED_LEVELS,
+  accountFamilies,
   accountsLine,
   emptyTable,
   familyProvider,
@@ -35,6 +36,7 @@ export { isTableLabel, followedRowOf, tableRowOf, usableTable, tableStatusLine, 
 export const DEFAULT_HELPER = "herdr-role-set";
 export const FALLBACK_HELPER = ".local/bin/herdr-role-set";
 export const MODELS_TIMEOUT_MS = 10000;
+const ACCOUNT_TIMEOUT_MS = 20000; // The helper can wait 10 seconds for its table lock.
 export const DRY_RUN_TIMEOUT_MS = 10000;
 export const COORDINATOR_TIMEOUT_MS = 30000;
 export const COORDINATOR_TOKENS_TIMEOUT_MS = 20000;
@@ -409,7 +411,7 @@ export function roleModelList(roleOrId, choices = [], machineModels = null, { ma
           provider,
           problem: row.problem,
           pickable,
-          tip: pickable ? rowTooltip(row) : `No level of the window list. ${rowTooltip(row)}`,
+          tip: pickable ? rowTooltip(row, table) : `No level of the window list. ${rowTooltip(row, table)}`,
         });
       }
     }
@@ -585,6 +587,20 @@ export function isValidBareId(id) {
 /** Valid bare space or tab ID for `--coordinator <space> <tab>` (also refuses reserved flag tokens). */
 export function isValidCoordinatorId(id) {
   return isValidBareId(id) && !RESERVED_COORDINATOR_IDS.has(id);
+}
+
+/**
+ * A missing space is gone only if its machine's layout is ready. Return null if no layout is ready.
+ * Remote ids start with "<machine>/"; ids without "/" belong to this computer (name null).
+ * See src/mirror.rs `preserve_unloaded`.
+ */
+export function deletedSpacePredicate(liveSpaces, liveMachines) {
+  if (!Array.isArray(liveSpaces) || !Array.isArray(liveMachines)) return null;
+  const ready = new Set(liveMachines.filter((m) => m?.layout === "ready").map((m) => m.name ?? null));
+  if (!ready.size) return null;
+  const live = new Set(liveSpaces.map((s) => s?.id).filter((id) => typeof id === "string"));
+  const machineOf = (id) => (id.includes("/") ? id.slice(0, id.indexOf("/")) : null);
+  return (id) => !live.has(id) && ready.has(machineOf(id));
 }
 
 /**
@@ -1720,6 +1736,10 @@ export class RoleSetRunner {
     this.inFlight = null;
     this.pendingDryRun = null;
     this.pendingModels = null;
+    this.pendingAccounts = new Map();
+    this.accountErrors = new Map();
+    this.unconfirmedAccounts = new Set();
+    this.pendingAccountRead = null;
     this.pendingCoordinatorTokens = [];
     this._lastCoordinatorTokensAt = new Map();
     this._recovering = new Set();
@@ -1822,12 +1842,12 @@ export class RoleSetRunner {
   _writeSharedRun(entry) {
     if (typeof this.setShared !== "function" || !entry) return;
     // Write coordinator runs with `kind: "dry-run"` and `action: "coordinator"`, and
-    // coordinator-tokens runs with `kind: "models"` and `action: "coordinator-tokens"`,
+    // token reads and account changes with `kind: "models"` and their own action,
     // so older runner copies (which only accept "dry-run", "start", and "models")
     // honor the live lock for its full `timeout + grace` lease instead of pruning it.
     const wireKind = entry.kind === "coordinator"
       ? "dry-run"
-      : entry.kind === "coordinator-tokens"
+      : entry.kind === "coordinator-tokens" || entry.kind === "active"
         ? "models"
         : entry.kind;
     const record = {
@@ -1838,7 +1858,7 @@ export class RoleSetRunner {
       timeout: entry.timeout,
       grace: entry.grace,
     };
-    if (entry.kind === "coordinator" || entry.kind === "coordinator-tokens") {
+    if (wireKind !== entry.kind) {
       record.action = entry.kind;
     }
     this.setShared(ACTIVE_RUN_KEY, record);
@@ -1902,8 +1922,15 @@ export class RoleSetRunner {
   }
 
   _pruneStaleLocal() {
-    if (!this.inFlight || this._liveInFlight()) return false;
+    if (!this.inFlight) {
+      // Another runner held the lock when we lost a write. Read first when it releases.
+      if (!this.pendingAccountRead || this._liveExternalRun()) return false;
+      this._drainQueue(this._takeNextPending(), { deferFirstEmit: true });
+      return true;
+    }
     const { token, kind, spaceId, machine, requestKey, panelSync } = this.inFlight;
+    if (this._liveInFlight() && (kind !== "active" || this._ownsSharedRun(token))) return false;
+    if (kind === "active") this._lostAccountRun();
     this.inFlight = null;
     this._clearSharedRun(token);
     if (kind === "dry-run" && this.states.get(spaceId)?.status === "checking") {
@@ -1950,6 +1977,12 @@ export class RoleSetRunner {
         }
       }
     }
+    // Popup teardown can cancel host promises started in its event, even in a zero-delay
+    // timer. The sidebar tick starts picks here, also after another mod releases the lock.
+    if (this.pendingAccounts.size && !this.isBusy()) {
+      this._drainQueue(this._takeNextPending());
+      return true;
+    }
     return cleared;
   }
 
@@ -1972,6 +2005,12 @@ export class RoleSetRunner {
       this.pendingModels = null;
       changed = true;
     }
+    for (const pick of this.pendingAccounts.values()) {
+      if (pick.owner === owner) {
+        this._cancelAccount(pick);
+        changed = true;
+      }
+    }
     if (this.pendingCoordinatorTokens.length) {
       const next = this.pendingCoordinatorTokens.filter((entry) => entry.owner !== owner);
       if (next.length !== this.pendingCoordinatorTokens.length) {
@@ -1984,6 +2023,7 @@ export class RoleSetRunner {
       changed = true;
     }
     if (this.lastModelsSync.owner === owner) {
+      this.accountErrors.clear();
       this.lastModelsSync = emptyModelsSync();
       changed = true;
     }
@@ -2099,18 +2139,10 @@ export class RoleSetRunner {
    * Drops the token counts of deleted spaces from memory and from shared storage, writing only on
    * a change. A count goes only when its space's machine is listed, its layout is ready, and it
    * lacks the space: a machine that is loading, away or not listed yet keeps its counts.
-   * The machine of an id is the part before its first "/", and an id with no "/" is this
-   * computer's: the app writes a remote space id as `<machine>/<id>`, a machine name has no "/",
-   * and the app reads its own saved space state the same way (src/mirror.rs `preserve_unloaded`).
-   * `liveSpaces`: herdr's spaces(); `liveMachines`: herdr's machines() (this computer has name null).
    */
   pruneCoordinatorTokens(liveSpaces, liveMachines) {
-    if (!Array.isArray(liveSpaces) || !Array.isArray(liveMachines)) return false;
-    const ready = new Set(liveMachines.filter((m) => m?.layout === "ready").map((m) => m.name ?? null));
-    if (!ready.size) return false;
-    const live = new Set(liveSpaces.map((s) => s?.id).filter((id) => typeof id === "string"));
-    const machineOf = (id) => (id.includes("/") ? id.slice(0, id.indexOf("/")) : null);
-    const gone = (id) => !live.has(id) && ready.has(machineOf(id));
+    const gone = deletedSpacePredicate(liveSpaces, liveMachines);
+    if (!gone) return false;
     for (const id of [...this.coordinatorTokens.keys()]) if (gone(id)) this.coordinatorTokens.delete(id);
     if (typeof this.shared !== "function" || typeof this.setShared !== "function") return false;
     try {
@@ -2262,7 +2294,7 @@ export class RoleSetRunner {
 
   canStart(space, roles, { reachable = true } = {}) {
     if (!space || !reachable) return false;
-    if (this.isBusy()) return false;
+    if (this.isBusy() || this.pendingAccounts.size) return false;
     const st = this._previewStateFor(space, roles, { reachable });
     if (st.status === "error" || st.status === "checking" || st.status === "busy" || st.stale || st.missingHelper || st.unreachable) return false;
     if (this._startRefusal(space, st)) return false;
@@ -2286,7 +2318,18 @@ export class RoleSetRunner {
     return st.refusalRequired ? NO_KNOWN_REFUSAL_MESSAGE : null;
   }
 
+  _addAccountError(key, line) {
+    if (!this.accountErrors.has(key)) this.accountErrors.set(key, new Set());
+    this.accountErrors.get(key).add(line);
+  }
+
+  _cancelAccount(pick) {
+    if (this.pendingAccounts.get(pick.family) === pick) this.pendingAccounts.delete(pick.family);
+    this._addAccountError(machineKey(pick.space.machine), `Canceled: ${pick.family} ${pick.account}. Pick the account again.`);
+  }
+
   _discardPending() {
+    for (const pick of this.pendingAccounts.values()) this._cancelAccount(pick);
     this._discardModels();
     this._discardPreview();
     this.pendingCoordinatorTokens = [];
@@ -2339,6 +2382,11 @@ export class RoleSetRunner {
   }
 
   _takeNextPending(previous = null) {
+    if (this.pendingAccountRead) {
+      const read = this.pendingAccountRead;
+      this.pendingAccountRead = null;
+      return read;
+    }
     // A repeat panel read must not pass a poll that waited for the first one.
     const panel = this._isPendingModelsCurrent(this.pendingModels) ? this.pendingModels : this.pendingDryRun;
     if (panel?.fromPanel && this._recovering.has(this._requestKey(panel.kind, panel.space.machine, panel.helper))) {
@@ -2348,6 +2396,14 @@ export class RoleSetRunner {
     const models = this._takeCurrentPendingModels();
     if (models && (previous?.kind !== "models" || models.space.id !== previous.space.id
       || models.helper !== previous.helper || !models.fromPanel)) return models;
+    for (const pick of this.pendingAccounts.values()) {
+      if (pick.isCurrent && !pick.isCurrent()) {
+        this._cancelAccount(pick);
+        continue;
+      }
+      this.pendingAccounts.delete(pick.family);
+      return pick;
+    }
     const preview = this._takeCurrentPendingDryRun();
     if (preview && (previous?.kind !== "dry-run" || preview.space.id !== previous.space.id
       || preview.key !== previous.key || preview.helper !== previous.helper)) return preview;
@@ -2480,8 +2536,13 @@ export class RoleSetRunner {
   }
 
   _pruneForPanel(open, space, reachable, helper, target) {
+    for (const pick of this.pendingAccounts.values()) {
+      const sameSpace = open && space && space.id === pick.space.id && machineKey(space.machine) === machineKey(pick.space.machine);
+      if (!sameSpace || !reachable || helper !== pick.helper) this._cancelAccount(pick);
+    }
+    if (!open) this.accountErrors.clear();
     // Either sync can be the first call at expiry. Drop obsolete panel work before draining.
-    if (!this.inFlight || this._liveInFlight()) return;
+    if (!this.inFlight || this._liveInFlight()) return this._pruneStaleLocal();
     const stale = (task) => !reachable || task.helper !== helper || (space && task.space.id !== space.id);
     if (this.pendingModels?.fromPanel && (!open || !space || stale(this.pendingModels))) this._discardModels();
     const preview = this.pendingDryRun;
@@ -2536,6 +2597,27 @@ export class RoleSetRunner {
       return null;
     }
     return this._drainQueue(task, { deferFirstEmit: fromPanel });
+  }
+
+  accountState(machine) {
+    const key = machineKey(machine);
+    const wanted = new Map();
+    const run = this._liveInFlight();
+    if (run?.kind === "active" && machineKey(run.machine) === key) wanted.set(run.family, run.account);
+    for (const pick of this.pendingAccounts.values()) {
+      if (machineKey(pick.space.machine) === key) wanted.set(pick.family, pick.account);
+    }
+    const lines = new Set();
+    if (this.unconfirmedAccounts.has(key)) lines.add("Account change not confirmed. Reopen the panel to check.");
+    for (const line of this.accountErrors.get(key) ?? []) lines.add(line);
+    return { wanted, error: lines.size ? [...lines].join(" · ") : null };
+  }
+
+  // The next sidebar tick or queue drain takes the latest pick for each family.
+  requestAccount({ space, family, account, helper = DEFAULT_HELPER, owner = null, isCurrent = null }) {
+    this.accountErrors.delete(machineKey(space.machine));
+    this.pendingAccounts.set(family, { kind: "active", space, family, account, helper, owner, isCurrent });
+    this._emitChange();
   }
 
   _previewTarget(space, roles, open, reachable) {
@@ -2641,6 +2723,7 @@ export class RoleSetRunner {
     try {
       while (current) {
         const isModels = current.kind === "models";
+        const isAccount = current.kind === "active";
         const isCoordinatorTokens = current.kind === "coordinator-tokens";
         const targetMachine = isCoordinatorTokens ? (current.machine ?? null) : (current.space?.machine ?? null);
         if (isCoordinatorTokens && !this._isCoordinatorTokensTargetReady(targetMachine, current.isReady)) {
@@ -2658,13 +2741,14 @@ export class RoleSetRunner {
           spaceId: isCoordinatorTokens ? null : current.space.id,
           machine: targetMachine,
           helper: current.helper,
-          key: isModels || isCoordinatorTokens ? null : current.key,
+          key: current.key ?? null,
+          ...(isAccount ? { family: current.family, account: current.account } : {}),
           owner: current.owner ?? null,
           panelSync: current.fromPanel ? (isModels ? this.lastModelsSync : this.lastSync) : null,
           startedAt,
-          timeout: isCoordinatorTokens
-            ? COORDINATOR_TOKENS_TIMEOUT_MS
-            : (isModels ? MODELS_TIMEOUT_MS : DRY_RUN_TIMEOUT_MS),
+          timeout: isAccount ? ACCOUNT_TIMEOUT_MS
+            : isCoordinatorTokens ? COORDINATOR_TOKENS_TIMEOUT_MS
+              : isModels ? MODELS_TIMEOUT_MS : DRY_RUN_TIMEOUT_MS,
           grace: lockGraceFor(targetMachine),
         };
         if (isCoordinatorTokens) {
@@ -2679,7 +2763,7 @@ export class RoleSetRunner {
           } else {
             this.modelsByMachine.set(mKey, { status: "idle", known: false, loading: true, models: [], thinking: [], error: null, table: emptyTable("idle") });
           }
-        } else if (!isCoordinatorTokens) {
+        } else if (current.kind === "dry-run") {
           const previewEpoch = this._previewEpoch(current.space.id);
           current = { ...current, previewEpoch, tableTurn: this._tableTurn(current.space.machine) };
           if (this._handoffCopied?.spaceId === current.space.id) this._handoffCopied = null;
@@ -2696,7 +2780,9 @@ export class RoleSetRunner {
         }
         this._emitChange({ defer: deferEmit });
         deferEmit = false;
-        if (isModels) {
+        if (isAccount) {
+          await this._executeAccount(current, token);
+        } else if (isModels) {
           await this._executeModels(current, token);
         } else if (isCoordinatorTokens) {
           await this._executeCoordinatorTokens(current, token);
@@ -2714,11 +2800,62 @@ export class RoleSetRunner {
     }
   }
 
+  _lostAccountRun() {
+    const { machine, spaceId, helper } = this.inFlight;
+    const key = machineKey(machine);
+    this.unconfirmedAccounts.add(key);
+    const models = this.modelsForMachine(machine);
+    const { set_active, ...table } = models.table;
+    table.active = {};
+    this.modelsByMachine.set(key, { ...models, table });
+    this.lastModelsSync = emptyModelsSync();
+    // Read this machine even if the panel closes or another space queues its own --models.
+    this.pendingAccountRead = { kind: "models", space: { id: spaceId, machine }, helper };
+  }
+
+  async _executeAccount(pick, token) {
+    const { space, family, account, helper } = pick;
+    const on = space.machine ?? null;
+    const key = machineKey(on);
+    if (this.unconfirmedAccounts.has(key)) return this._cancelAccount(pick);
+    const models = this.modelsForMachine(on);
+    const choice = accountFamilies(models).find((c) => c.family === family);
+    if (models.helper !== helper || !choice?.accounts.includes(account)) {
+      this._addAccountError(key, `${family} ${account} is no longer available.`);
+      return;
+    }
+    if (choice.active === account) return;
+
+    let result;
+    try {
+      // Use the exact command that answered --models, even if it was the fallback.
+      result = await this.exec(models.command, ["--active", family, account], { on, timeout: ACCOUNT_TIMEOUT_MS });
+    } catch {
+      // A lost reply does not mean that the write failed. Read back instead of retrying.
+    }
+    if (!this._ownsRun(token)) return;
+    const { value } = parseSingleJsonLine(result?.stdout);
+    if (result?.code === 2 && isExit2ErrorShape(value)) {
+      this._addAccountError(key, sanitizeErrorLine(value.error) || "Account change refused.");
+      return;
+    }
+    if (result?.code === 0 && value?.version === 1 && value.ok === true) {
+      const table = parseTableField(value.table, FIXED_LABEL_HARNESS);
+      if (usableTable({ table })) {
+        this._noteTable(key, table);
+        this.modelsByMachine.set(key, { ...models, table });
+        return;
+      }
+    }
+    this._lostAccountRun();
+  }
+
   async _executeModels({ space, helper }, token) {
     const mKey = machineKey(space?.machine ?? null);
     try {
+      let command;
       const result = await execHelper(
-        this.exec,
+        (cmd, ...args) => { command = cmd; return this.exec(cmd, ...args); },
         helper,
         ["--models"],
         { on: space?.machine ?? null, timeout: MODELS_TIMEOUT_MS },
@@ -2731,7 +2868,9 @@ export class RoleSetRunner {
       // like a failed read, it keeps the last answered table. Only an answered table replaces it.
       if (answeredTable || !this._gaveTableFields(space?.machine ?? null, helper)) this._noteTable(mKey, parsed.table);
       if (answeredTable) this._noteTableFields(space?.machine ?? null, helper);
+      if (usableTable(parsed)) this.unconfirmedAccounts.delete(mKey);
       this.modelsByMachine.set(mKey, {
+        helper, command,
         status: parsed.status,
         known: parsed.known,
         loading: false,
@@ -2910,9 +3049,16 @@ export class RoleSetRunner {
   _finishRun(token, onSettled) {
     if (this.inFlight?.token !== token) return;
     const owned = this._ownsRun(token);
+    if (!owned && this.inFlight.kind === "active") {
+      this._pruneStaleLocal();
+      this._emitChange();
+      return;
+    }
     this.inFlight = null;
     if (!owned) {
+      const hadPicks = this.pendingAccounts.size;
       this._discardPending();
+      if (hadPicks) this._emitChange();
       return;
     }
     this._clearSharedRun(token);

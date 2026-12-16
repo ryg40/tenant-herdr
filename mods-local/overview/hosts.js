@@ -1,5 +1,5 @@
 // The Overview's host cards: which machines, their agent counts and their listening ports.
-// Pure (no herdr imports). The CPU and memory figures come from proc.js in the view.
+// Pure (no herdr imports). The CPU and memory figures come from proc.js (Linux) and macos.js (macOS) in the view.
 import { sectionOf } from "./sections.js";
 
 /** Ports a card lists; a "+N" says the rest (as the earlier app's host card). */

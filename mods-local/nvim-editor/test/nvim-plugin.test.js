@@ -1,12 +1,12 @@
 // node --test mods-local/nvim-editor/test/nvim-plugin.test.js
-// The Lua plugin in a real Neovim with no screen, each in its own scratch folders. It needs Linux and
+// The Lua plugin in a real Neovim with no screen, each in its own scratch folders. It needs Linux or macOS and
 // Neovim 0.11 or later. TENANT_EDITOR_TEST_NVIM: another Neovim binary. TENANT_EDITOR_TEST_ROOT: the
 // folder for the scratch folders, which then stay there.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, normalize } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -19,7 +19,7 @@ const ROOT = process.env.TENANT_EDITOR_TEST_ROOT;
 const PLUGIN = fileURLToPath(new URL("../nvim", import.meta.url));
 
 function missing() {
-  if (process.platform !== "linux") return "the editor runs on Linux";
+  if (!["linux", "darwin"].includes(process.platform)) return "the editor runs on Linux and macOS";
   try {
     const [, major, minor] = execFileSync(NVIM, ["--version"], { encoding: "utf8" }).match(/^NVIM v(\d+)\.(\d+)/);
     return Number(major) > 0 || Number(minor) >= 11 ? false : "Neovim is older than 0.11";
@@ -44,7 +44,8 @@ async function until(what, check) {
 
 /** Scratch folders, and the editors that start in them; all end with the test. */
 function scratch(t) {
-  const base = mkdtempSync(join(ROOT || tmpdir(), "e-"));
+  // Neovim reports buffer names under the resolved folder, even when TMPDIR starts with a link.
+  const base = mkdtempSync(join(realpathSync(ROOT || tmpdir()), "e-"));
   const at = (...names) => join(base, ...names);
   for (const name of ["c", "d", "s", "h", "r", "home", "work"]) mkdirSync(at(name));
   const socket = at("r", "k1.sock");
@@ -90,13 +91,14 @@ test("a reader never sees a part of the state file while events come fast", opti
   const place = scratch(t);
   const editor = await place.start();
   const started = Date.now();
-  // 1.5 seconds of events, also with a file name that is no UTF-8.
+  // 1.5 seconds of events, also with a file name that is no UTF-8. APFS (macOS) refuses the swap file
+  // of such a name (E303), but the buffer keeps the name: the error must not stop the events.
   await editor.expr(`luaeval("(function()
     local count, timer = 0, vim.uv.new_timer()
     timer:start(0, 1, vim.schedule_wrap(function()
       count = count + 1
       if count > 1000 then return timer:stop() end
-      if count % 10 == 0 then vim.cmd.edit(('long name of a file %d \\255.txt'):format(count)) end
+      if count % 10 == 0 then pcall(vim.cmd.edit, ('long name of a file %d \\255.txt'):format(count)) end
       vim.api.nvim_buf_set_lines(0, 0, 0, false, { 'line' })
       vim.api.nvim_win_set_cursor(0, { 1, count % 4 })
       if count == 1000 then vim.cmd.edit('last.txt') end

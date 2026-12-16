@@ -20,12 +20,16 @@ window. The mod only reads files that other programs write. It sends no request 
   the Claude Code status line.
 - One chip for each window. The fill has the width of the remaining percent (for OpenRouter, the money
   left on a fixed $25 scale).
+- No 5-hour window shows, as in the footer: Claude `session` and `five_hour`, a Codex window labeled `5h`,
+  and the Antigravity `5h` window give no chip. They also give no state, no reset time and no age to the row.
+  An account with only a 5-hour window takes no row. A used-up 5-hour limit is not visible here: the row
+  shows only the longer windows, and their reset.
 
 | State | Chip | Theme token |
 | --- | --- | --- |
-| Normal | `5h 80%` | `working` |
-| Low, 25 % or less | `⚠ 5h 20%` | `blocked` |
-| Exhausted, 10 % or less | `✗ 5h 2%` | `ansi1` |
+| Normal | `7d 80%` | `working` |
+| Low, 25 % or less | `⚠ 7d 20%` | `blocked` |
+| Exhausted, 10 % or less | `✗ 7d 2%` | `ansi1` |
 | Unavailable: no percent, or the reset of the window has passed | `7d n/a`, dim, full width | `dim` |
 
 - `stale`: the row is older than its lifetime (see "Freshness"). The row keeps its chips.
@@ -91,8 +95,8 @@ reads no settings file. A writer that uses another folder is not read.
 
 - Codex needs a usable `codex-usage.json`. Copilot needs a usable `copilot-usage.json`.
   An older version of the Claude Code status line writes neither file.
-- Claude: the usage reading holds every window of the usage endpoint. The status line reading (`5h` and
-  `7d` only) is newer while a Claude Code session runs. Each window comes from the newest reading that has
+- Claude: the usage reading holds every window of the usage endpoint. The status line reading (`7d` only;
+  its `five_hour` is left out) is newer while a Claude Code session runs. Each window comes from the newest reading that has
   it (the usage reading on a tie). When both readings give a window with the same reset (still ahead) and their percents differ, the
   reading with less left wins: each Claude Code session writes its own last percent with the time of now, so an idle
   session can write an old percent as the newest one, and the use of one window never falls. A reading that gives no window does not count, not even its age.
@@ -163,10 +167,10 @@ reaches the view. The reader checks each field with the same lists before it wri
 
 - Account labels come from fixed ids, never from a label in a file: `openai-codex` is `Codex1`,
   `openai-codex-<n>` is `Codex<n>` (n below 900); the slots `1`, `2` and `3`; any other id gives no row.
-- Window labels: Claude `5h`, `7d`, `opus`, `sonnet`, `fable`. Codex: a duration of 1 to 3 digits with `m`,
+- Window labels: Claude `7d`, `opus`, `sonnet`, `fable`. Codex: a duration of 1 to 3 digits with `m`,
   `h` or `d`, or `week`, `weekly` (shown as `week`) and `daily` (shown as `24h`); any other label shows as
-  `window`. Copilot `premium`, `chat`, `compl` (or `unlimited` when `state` is `ok` with no metered window).
-  Antigravity `5h`, `7d`. OpenRouter: `daily` (`24h`), `weekly` (`week`), `monthly` (`month`), or `total`
+  `window`, and `5h` gives no chip. Copilot `premium`, `chat`, `compl` (or `unlimited` when `state` is `ok` with no metered window).
+  Antigravity `7d`. OpenRouter: `daily` (`24h`), `weekly` (`week`), `monthly` (`month`), or `total`
   for a limit that never resets.
 - Percents: numbers in 0 to 100. A string is not a percent.
 - Times: a reading time after 2001 and at most 5 minutes after the clock. An ISO reset needs a real
@@ -214,12 +218,15 @@ each on one line: 175 px in pill, 171 px in hairline.
 
 ## Install
 
-Linux is Tier 1. macOS is supported next. Windows is not supported.
+Linux and macOS are supported. Windows is not supported.
 
 Install with `scripts/mods-local install` from this checkout: it copies each mod of
-`mods-local/` (`browser` only with `--with-browser`), the shared modules of `mods-local/_lib/`,
+`mods-local/`, the shared modules of `mods-local/_lib/`,
 the local themes and the missing layout templates into the app home (`~/.config/herdr-app` by
-default), and saves what it replaces for `scripts/mods-local rollback`. Close the app first,
+default), and saves what it replaces for `scripts/mods-local rollback`.
+The two right-rail panels `todo-panel` and `timeline-panel` come without a flag when a
+layout template needs them and their folder is missing. Otherwise, and for each later
+update, they need `--with-todo-panel` or `--with-timeline-panel`. Close the app first,
 and read `scripts/mods-local diff` before (it writes nothing).
 `scripts/mods-local --help` names the limits.
 

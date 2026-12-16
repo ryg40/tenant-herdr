@@ -43,6 +43,7 @@ import {
   splitSentImages,
 } from "../image-attachments.js";
 import { createImageStore } from "../image-files.js";
+import { MAC_PROGRAM } from "../image-files-macos.js";
 import { PendingMessageQueue, runGuardedQueuedSend } from "../queued-messages.js";
 
 const HOME = "/srv/herdr-test/app-home";
@@ -50,6 +51,35 @@ const DIR = imagesDir(HOME);
 const SID = "0b7c2e51-1f4a-4d0e-9a55-3c1d2e4f5a60";
 // A 1x1 PNG.
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+// A 1x1 TIFF, as a macOS screenshot copy puts on the clipboard.
+const TIFF = Buffer.from("SUkqAAgAAAAKAAABBAABAAAAAQAAAAEBBAABAAAAAQAAAAIBAwADAAAAhgAAAAMBAwABAAAAAQAAAAYBAwABAAAAAgAAABEBBAABAAAAjAAAABUBAwABAAAAAwAAABYBBAABAAAAAQAAABcBBAABAAAAAwAAABwBAwABAAAAAQAAAAAAAAAIAAgACADIHh4=", "base64");
+// osascript (macOS): with no step argument it is the picker; the pasteboard steps of
+// image-files-macos.js read $STUB_TYPES and one file per type in $STUB_BOARD, never a real pasteboard.
+// The types step gives the change count 1. The data step gets that count and exits 5 when it is
+// not $STUB_NOW (default 1), the count at the data read.
+const OSASCRIPT = `#!/bin/sh
+shift 4
+case "$1" in
+  types) echo 1; [ -n "$STUB_TYPES" ] && printf '%s\\n' "$STUB_TYPES"; exit 0 ;;
+  data) [ "$4" = "\${STUB_NOW:-1}" ] || exit 5; f=$STUB_BOARD/$2; [ -f "$f" ] || exit 4; [ "$(wc -c < "$f")" -le "$3" ] || exit 3; cat "$f"; exit 0 ;;
+esac
+printf '%s\\n' "$STUB_PICK"
+exit "\${STUB_RC:-0}"
+`;
+// Where macOS is not: sips gives the type from the first bytes and a size of 1x1, and writes the
+// PNG of $STUB_PNG at --out; xcode-select finds the tools.
+const FAKE_SIPS = `#!/bin/sh
+if [ "$1" = -g ]; then
+  for last; do :; done
+  case "$(head -c 4 -- "$last" | od -An -tx1 | tr -d ' \\n')" in
+    89504e47) f=png ;; ffd8ff*) f=jpeg ;; 47494638) f=gif ;; 52494646) f=webp ;; 49492a00) f=tiff ;; *) exit 13 ;;
+  esac
+  printf '%s\\n  format: %s\\n  pixelWidth: 1\\n  pixelHeight: 1\\n' "$last" "$f"
+  exit 0
+fi
+for a; do [ "$prev" = --out ] && out=$a; prev=$a; done
+cp -- "$STUB_PNG" "$out"
+`;
 
 function img(name, { type = "png", bytes = 2048 } = {}) {
   return { path: `${DIR}/${name}`, name, type, bytes };
@@ -96,6 +126,7 @@ function scratch(t) {
   for (const tool of ["zenity", "kdialog"]) {
     fs.writeFileSync(path.join(bin, tool), '#!/bin/sh\nprintf \'%s\\n\' "$STUB_PICK"\nexit "${STUB_RC:-0}"\n', { mode: 0o755 });
   }
+  fs.writeFileSync(path.join(bin, "osascript"), OSASCRIPT, { mode: 0o755 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, XDG_CURRENT_DESKTOP: "", WAYLAND_DISPLAY: "", DISPLAY: "" };
   const exec = (cmd, args, opts = {}) => new Promise((resolve) => {
     execFile(cmd, args, { env, timeout: opts.timeout ?? 30_000, maxBuffer: 8 << 20, encoding: "utf8" }, (err, stdout, stderr) => {
@@ -104,7 +135,7 @@ function scratch(t) {
   });
   const home = path.join(base, "home");
   fs.mkdirSync(home, { mode: 0o700 });
-  return { base, home, env, newStore: (opts = {}) => createImageStore({ exec, ...opts }) };
+  return { base, bin, home, env, newStore: (opts = {}) => createImageStore({ exec, ...opts }) };
 }
 
 function snapshot(root) {
@@ -407,6 +438,88 @@ test("a picker result with a line break in a file name, and a failed picker: not
   env.STUB_RC = "5";
   assert.equal((await store.pickAndKeepImages(0)).images, undefined);
   assert.deepEqual(fs.readdirSync(st.dir), []);
+});
+
+test("macOS: a pasted PNG, and the TIFF of a screenshot copy as a PNG, become copies that may be drawn; a copied file's icon, a clipboard that changed between its two reads and a body that differs from its magic add nothing", async (t) => {
+  const { base, bin, home, env, newStore } = scratch(t);
+  const board = path.join(base, "board");
+  fs.mkdirSync(board);
+  env.STUB_BOARD = board;
+  env.STUB_PNG = path.join(base, "stub.png");
+  fs.writeFileSync(env.STUB_PNG, PNG);
+  if (process.platform !== "darwin") {
+    fs.writeFileSync(path.join(bin, "sips"), FAKE_SIPS, { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, "xcode-select"), "#!/bin/sh\necho /Library/Developer/CommandLineTools\n", { mode: 0o755 });
+  }
+  const store = newStore({ platform: "macos" });
+  const st = await store.open(home);
+  assert.ok(st.dir, "the folder opens");
+  const drawable = async (image) => {
+    const name = path.basename(image.path);
+    store.store.checked.delete(name);
+    await store.checkDrawable([name]);
+    return store.requestDraw(name);
+  };
+
+  fs.writeFileSync(path.join(board, "public.png"), PNG);
+  env.STUB_TYPES = "public.png\npublic.tiff";
+  const png = await store.keepClipboardImage(0);
+  assert.ok(png.image, png.refusal);
+  assert.equal(png.image.type, "png");
+  assert.ok(await drawable(png.image));
+
+  fs.writeFileSync(path.join(board, "public.tiff"), TIFF);
+  env.STUB_TYPES = "public.tiff";
+  const shot = await store.keepClipboardImage(1);
+  assert.ok(shot.image, shot.refusal);
+  assert.equal(shot.image.type, "png");
+  assert.ok(shot.image.path.endsWith(".png"));
+  assert.ok(await drawable(shot.image));
+
+  env.STUB_TYPES = "public.file-url\npublic.tiff";
+  assert.deepEqual(await store.keepClipboardImage(2), {});
+
+  // The clipboard changed after its types were read: nothing is kept.
+  env.STUB_TYPES = "public.tiff";
+  env.STUB_NOW = "2";
+  const changed = await store.keepClipboardImage(2);
+  assert.equal(changed.image, undefined);
+  assert.ok(changed.refusal);
+  delete env.STUB_NOW;
+
+  const fake = path.join(base, "fake.gif");
+  fs.writeFileSync(fake, Buffer.concat([Buffer.from("GIF89a"), PNG.subarray(6)]));
+  env.STUB_PICK = fake;
+  env.STUB_RC = "0";
+  const picked = await store.pickAndKeepImages(2);
+  assert.equal(picked.images, undefined);
+  assert.ok(picked.refusal);
+  env.STUB_RC = "1";
+  assert.deepEqual(await store.pickAndKeepImages(2), {}, "a cancel is no error");
+  assert.deepEqual(fs.readdirSync(st.dir).sort(), [png.image.path, shot.image.path].map((p) => path.basename(p)).sort());
+});
+
+test("macOS pasteboard script: a copy after any read but the last of its types and data steps writes nothing", () => {
+  const jxa = MAC_PROGRAM.split('PASTEBOARD_JXA = r"""')[1].split('"""')[0];
+  const paste = (changeAfter) => {
+    let count = 1, reads = 0, wrote = null;
+    const seen = (v) => { if (++reads === changeAfter) count++; return v; };
+    const pb = {
+      get changeCount() { return seen(count); },
+      get types() { return seen(Object.assign(["public.tiff"], { isNil: () => false })); },
+      dataForType: () => seen({ isNil: () => false, length: 4, copy: count }),
+    };
+    const $ = { NSPasteboard: { generalPasteboard: pb }, NSFileHandle: { fileHandleWithStandardOutput: { writeData: (d) => { wrote = d.copy; } } }, exit: (rc) => { throw rc; } };
+    const run = new Function("$", "ObjC", `${jxa}\nreturn run;`)($, { import() {}, deepUnwrap: (t) => t });
+    const count0 = run(["types", ""]).split("\n")[0];
+    try { run(["data", "public.tiff", "100", count0, ""]); } catch (rc) { return { rc, wrote, reads }; }
+  };
+  const stable = paste(0);
+  assert.deepEqual([stable.rc, stable.wrote], [0, 1], "an unchanged clipboard gives its bytes");
+  for (let k = 1; k < stable.reads; k++) {
+    const { rc, wrote } = paste(k);
+    assert.deepEqual([rc, wrote], [5, null], `a copy after read ${k}`);
+  }
 });
 
 test("Enter while an image is checked: nothing is sent", () => {

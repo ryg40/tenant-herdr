@@ -257,6 +257,7 @@ export function parseTableField(raw, fixedLabels = {}) {
   return {
     status: "ok",
     error: null,
+    ...(raw.set_active === true ? { set_active: true } : {}),
     active: parseActive(raw.active),
     rows,
     leftOut: parseLeftOut(raw.left_out),
@@ -393,6 +394,19 @@ export function tableGroups(machineModels) {
   return [...groups.values()];
 }
 
+/** Only the helper can enable account changes. Keep the first occurrence of each account. */
+export function accountFamilies(machineModels) {
+  const table = usableTable(machineModels);
+  if (table?.set_active !== true) return [];
+  const choices = [];
+  for (const { family, rows } of tableGroups(machineModels)) {
+    const accounts = [...new Set(rows.flatMap((row) => row.accounts))];
+    const active = table.active[family];
+    if (accounts.length > 1 && accounts.includes(active)) choices.push({ family, accounts, active });
+  }
+  return choices;
+}
+
 /** The muted text at the right of a row line: `harness · account`, or the harness alone for a row with one account. */
 export function rowMeta(row) {
   return row.accounts.length > 1 ? `${row.harness} · ${row.account}` : row.harness;
@@ -402,9 +416,12 @@ export function rowMeta(row) {
  * The tooltip of a row line: the exact model of the active account, the accounts of the row and how the owner
  * changes the account (a row with more than one), then the account problem of the helper.
  */
-export function rowTooltip(row) {
+export function rowTooltip(row, table) {
+  const change = table?.set_active === true
+    ? "The owner changes the account in the Role models panel."
+    : `The owner sets the account: model_table.py active ${row.family} <account>.`;
   const base = row.accounts.length > 1
-    ? `${row.model}: account ${row.account} of ${row.accounts.join(", ")}. The owner sets the account: model_table.py active ${row.family} <account>.`
+    ? `${row.model}: account ${row.account} of ${row.accounts.join(", ")}. ${change}`
     : `${row.model}.`;
   return row.problem ? `${base} ${row.problem}` : base;
 }

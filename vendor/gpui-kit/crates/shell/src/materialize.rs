@@ -137,6 +137,9 @@ use gpui_base::{
 
 mod components;
 mod text_view;
+// HERDR-FORK: let the app's tests exercise the real loader with a scratch home.
+#[cfg(all(feature = "render-test-support", target_os = "linux"))]
+pub use text_view::local_image;
 
 use crate::{
     capability::is_openable_url,
@@ -316,6 +319,9 @@ struct Behavior {
     disabled: bool,
     selectable: Option<bool>,
     text_scrollable: Option<bool>,
+    // HERDR-FORK: recorded method arguments participate in SpecOp equality.
+    code_highlight: bool,
+    local_images: Option<text_view::LocalImages>,
     on_link_click: Option<CallbackId>,
 
     /// Whether a `NumberInput` stacks both step buttons to the right of the
@@ -1125,6 +1131,14 @@ fn materialize_component(
             if let Some(scrollable) = behavior.text_scrollable {
                 view = view.scrollable(scrollable);
             }
+            // HERDR-FORK: scroll_to_item addresses children of a plain area only.
+            if let Some(scroll) = behavior.virtual_scroll.and_then(|h| runtime.entities().scroll(h)) {
+                scroll.pending.take();
+                let line = scroll.line.take();
+                if behavior.text_scrollable == Some(true) {
+                    view = view.track_scroll(scroll.text, line);
+                }
+            }
             if let Some(callback) = behavior.on_link_click {
                 let route = crate::script_callback::ScriptCallbackRoute::new(
                     Rc::downgrade(runtime),
@@ -1149,7 +1163,11 @@ fn materialize_component(
                 });
             }
             Styled::style(&mut view).refine(&refinement);
-            text_view::with_policy(view, spec.policy).into_any_element()
+            // HERDR-FORK: share highlights across frames until the host changes theme.
+            if behavior.code_highlight {
+                view = crate::syntax::highlight_code_blocks(view, cx);
+            }
+            text_view::with_policy(view, spec.policy, behavior.local_images).into_any_element()
         }
         Component::Text(value) => {
             // A text run, not a `div` holding one. GPUI implements
@@ -2238,6 +2256,10 @@ fn flex_element(
     }
     let stateful = components::tooltip::with_tooltip(stateful, &behavior, window);
     let scroll_handle = behavior.virtual_scroll.and_then(|handle| runtime.entities().scroll(handle));
+    // HERDR-FORK: a plain area cannot consume a source line later as Markdown.
+    if let Some(scroll) = &scroll_handle {
+        scroll.line.take();
+    }
     if behavior.scrollbar {
         let mut stateful = stateful;
         stateful.style().refine(&refinement);
@@ -3468,6 +3490,14 @@ fn apply_behavior(behavior: &mut Behavior, name: &str, args: &[Bridged]) {
         "disabled" => behavior.disabled = flag.unwrap_or(true),
         "selectable" => behavior.selectable = Some(flag.unwrap_or(true)),
         "scrollable" => behavior.text_scrollable = Some(flag.unwrap_or(true)),
+        "code_highlight" => behavior.code_highlight = flag.unwrap_or(true),
+        "local_images" => {
+            behavior.local_images = match args {
+                [Bridged::Str(base)] | [Bridged::Str(base), Bridged::Nil] => Some(text_view::LocalImages::new(base, base)),
+                [Bridged::Str(base), Bridged::Str(root)] => Some(text_view::LocalImages::new(base, root)),
+                _ => None,
+            };
+        }
         "selected" => behavior.selected = flag.unwrap_or(true),
         "checked" => behavior.checked = flag.unwrap_or(true),
         "value" => behavior.value = args.first().and_then(|value| value.as_f32().ok()),

@@ -535,12 +535,12 @@ export default class ChatPane extends View {
     this.lastHairline = null;
     this.lastViewMode = null;
     this.localHomeDir = this.isCheck ? null : (() => { try { return home(); } catch { return null; } })();
-    // Image input (tickets 486, 499): Linux first, running chats and local Desktop Chat drafts.
-    // Ctrl+V of an image and the picker keep a copy in <appHome>/data/chat-pane/images/; macOS and
-    // Windows paste text as before.
+    // Image input (tickets 486, 499): Linux and macOS, running chats and local Desktop Chat drafts.
+    // A paste of an image (Ctrl+V, Cmd+V on macOS) and the picker keep a copy in
+    // <appHome>/data/chat-pane/images/; Windows pastes text as before.
     this.appHomeDir = this.isCheck ? null : (() => { try { return appHome(); } catch { return null; } })();
-    this.imageInput = !this.isCheck && herdrWindow()?.platform === "linux"
-      && Boolean(imagesDir(this.appHomeDir));
+    const platform = this.isCheck ? null : herdrWindow()?.platform;
+    this.imageInput = (platform === "linux" || platform === "macos") && Boolean(imagesDir(this.appHomeDir));
     this.composerImages = [];
     this.imageRefusal = null;
     this.imageBusy = false;
@@ -2097,7 +2097,7 @@ export default class ChatPane extends View {
     }
   }
 
-  // The image tray shows on Linux across all themes for running Claude/Pi chats (chat mode and
+  // The image tray shows on Linux and macOS across all themes for running Claude/Pi chats (chat mode and
   // Desktop Chat) and local Claude/Pi drafts; remote drafts, agy, and startup cards stay without it.
   imageTrayShown(live) {
     if (!this.imageInput) return false;
@@ -2113,7 +2113,7 @@ export default class ChatPane extends View {
     return target?.kind === "ready" && (target.agent === "claude" || target.agent === "pi");
   }
 
-  // A draft of a space on another machine: no terminal exists before Send, so Ctrl+V of an image
+  // A draft of a space on another machine: no terminal exists before Send, so a paste of an image
   // shows one refusal line and builds no copy.
   isRemoteImageDraft() {
     return Boolean(
@@ -4523,6 +4523,7 @@ export default class ChatPane extends View {
                       iconSize: 16,
                       imageBusy: this.imageBusy,
                       onPickImage: sending ? null : (cx) => this.handlePickImages(cx),
+                      mac,
                     }),
                   ))
                   .child(

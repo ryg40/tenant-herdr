@@ -15,6 +15,9 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / "mods-local"
+DEFAULT_KEYS = "keys.macos.json" if sys.platform == "darwin" else "keys.json"
+SECONDARY = "cmd" if sys.platform == "darwin" else "ctrl"
+CHAT_KEY = f"{SECONDARY}-shift-m"
 PERMISSION_HOOK_TIMEOUT_S = 630
 # Runs the tool with a stand-in for a full disk: the first write of the record after the file
 # WATCHED (in a target of the install) changed in the home fails.
@@ -193,8 +196,9 @@ class ModsLocal(unittest.TestCase):
         """A small defaults-local/ in the checkout: two settings, the start layout and three bindings."""
         self.src("defaults-local/settings.json", json.dumps({"ui_font": "F", "theme": "t"}, indent=2) + "\n")
         self.src("defaults-local/shared.json", json.dumps({"layout": "tenant-pill"}, indent=2) + "\n")
-        self.src("defaults-local/keys.json", json.dumps({"global": {"ctrl-shift-d": "pane.split:right", "alt-x": "tab.new"},
-                                                         "terminal": {"ctrl-shift-a": "terminal.select_all"}}, indent=2) + "\n")
+        self.src(f"defaults-local/{DEFAULT_KEYS}", json.dumps({
+            "global": {"ctrl-shift-d": "pane.split:right", "alt-x": "tab.new"},
+            "terminal": {"ctrl-shift-a": "terminal.select_all"}}, indent=2) + "\n")
 
     def test_install_never_replaces_a_value_that_the_user_chose(self):
         self.fork_defaults()
@@ -211,12 +215,13 @@ class ModsLocal(unittest.TestCase):
     def test_a_default_that_the_user_removed_does_not_come_back(self):
         self.fork_defaults()
         shipped = json.dumps({"global": {"ctrl-shift-p": "app.palette"}}, indent=2) + "\n"
-        self.src("defaults/keys.json", shipped)  # the keys.json that the app ships: no person chose it
+        self.src(f"defaults/{DEFAULT_KEYS}", shipped)  # the keys.json that the app ships: no person chose it
         self.write(self.home / "settings.json", '{\n  "zoom": 1.0\n}\n')  # the app makes it at its first start
         self.ok("install")
         settings, shared, keys = (self.home / name for name in ("settings.json", "shared.json", "keys.json"))
         written = json.loads(settings.read_text(encoding="utf-8"))
         self.assertIn("theme", written)
+        self.assertEqual(keys.read_bytes(), (self.repo / "defaults-local" / DEFAULT_KEYS).read_bytes())
         self.write(settings, json.dumps({k: v for k, v in written.items() if k != "theme"}) + "\n")
         self.write(shared, "{}\n")
         # The shipped file again: only the one-time mark keeps the fork keys from coming back.
@@ -224,6 +229,27 @@ class ModsLocal(unittest.TestCase):
         removed = {path: path.read_bytes() for path in (settings, shared, keys)}
         self.ok("install")
         self.assertEqual({path: path.read_bytes() for path in (settings, shared, keys)}, removed)
+
+    def test_install_upgrades_unmarked_app_keys_only_for_this_platform(self):
+        self.ok("install")  # an earlier install with no fork keys and no marks for keys.json
+        root = TOOL.parent.parent
+        for folder in ("defaults", "defaults-local"):
+            (self.repo / folder).mkdir()
+            for source in (root / folder).glob("keys*.json"):
+                shutil.copyfile(source, self.repo / folder / source.name)
+        shipped = self.repo / "src/keys/shipped"
+        shutil.copytree(root / "src/keys/shipped", shipped)
+        keys = self.home / "keys.json"
+        fork = (self.repo / "defaults-local" / DEFAULT_KEYS).read_bytes()
+        current = self.repo / "defaults" / DEFAULT_KEYS
+        for original in [current, *sorted(shipped.glob("*.json"))]:
+            with self.subTest(original.name):
+                before = original.read_bytes()
+                keys.write_bytes(before)
+                self.ok("install")
+                self.assertEqual(keys.read_bytes(), fork if original.name.endswith(DEFAULT_KEYS) else before)
+                self.ok("rollback")
+                self.assertEqual(keys.read_bytes(), before)
 
     def test_a_failed_placement_never_deletes_the_file_that_the_user_had(self):
         self.fork_defaults()
@@ -270,7 +296,7 @@ class ModsLocal(unittest.TestCase):
         self.panels()
         self.ok("install")
         self.assertTrue((self.home / "mods/a/main.js").is_file())
-        for name in ("todo-panel", "timeline-panel", "browser"):
+        for name in ("todo-panel", "timeline-panel"):
             self.assertFalse(os.path.lexists(self.home / "mods" / name), name)
         self.ok("install", "--with-todo-panel")
         self.assertEqual((self.home / "mods/todo-panel/main.js").read_bytes(),
@@ -630,6 +656,8 @@ class ModsLocal(unittest.TestCase):
     def test_install_adds_chat_mode_key_only_when_free_and_never_changes_existing_bindings(self):
         self.src("mods-local/flat-tabs/main.js", "export default {};\n")
         self.src("mods-local/flat-tabs/mod.json", "{}\n")
+        self.src(f"defaults-local/{DEFAULT_KEYS}", json.dumps({
+            "global": {CHAT_KEY: "flat-tabs.toggle-chat", "alt-x": "tab.new"}}))
         keys_path = self.home / "keys.json"
 
         # Case 1: both key and command are free -> adds global binding, preserves existing ones, rolls back cleanly.
@@ -638,9 +666,7 @@ class ModsLocal(unittest.TestCase):
         before = keys_path.read_bytes()
         self.ok("install")
         after = json.loads(keys_path.read_text(encoding="utf-8"))
-        self.assertEqual(after["global"]["ctrl-shift-p"], "app.palette")
-        self.assertEqual(after["global"]["ctrl-shift-m"], "flat-tabs.toggle-chat")
-        self.assertEqual(after["terminal"], base["terminal"])
+        self.assertEqual(after, {**base, "global": {**base["global"], CHAT_KEY: "flat-tabs.toggle-chat"}})
         installed = keys_path.read_bytes()
         self.ok("install")
         self.assertEqual(keys_path.read_bytes(), installed)
@@ -649,9 +675,10 @@ class ModsLocal(unittest.TestCase):
 
         # Case 2: key already bound (in global, in terminal, or with reordered modifiers) -> untouched.
         for label, doc in (
-            ("global conflict", {"global": {"ctrl-shift-m": "pane.zoom"}, "terminal": {}}),
-            ("terminal conflict", {"global": {}, "terminal": {"ctrl-shift-m": "terminal"}}),
-            ("reordered modifiers", {"global": {"shift-ctrl-m": "tab.new"}, "terminal": {}}),
+            ("global conflict", {"global": {CHAT_KEY: "pane.zoom"}, "terminal": {}}),
+            ("terminal conflict", {"global": {}, "terminal": {CHAT_KEY: "terminal"}}),
+            ("reordered modifiers", {"global": {f"shift-{SECONDARY}-m": "tab.new"}, "terminal": {}}),
+            ("chord prefix", {"global": {"secondary-shift-m x": "tab.close"}}),
             ("command already bound", {"global": {"alt-m": "flat-tabs.toggle-chat"}, "terminal": {}}),
         ):
             with self.subTest(label):

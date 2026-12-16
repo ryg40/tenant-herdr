@@ -29,14 +29,39 @@ const IMAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type ImageResult = Result<Arc<RenderImage>, ImageCacheError>;
 
-pub(super) fn with_policy(view: TextView, policy: Rc<Policy>) -> impl IntoElement {
-    PolicyTextView { view, policy }
+// HERDR-FORK: an opt-in document scope, not a grant to use GPUI's path loader.
+#[derive(Clone, Debug)]
+pub(super) struct LocalImages {
+    base: SharedString,
+    root: SharedString,
+}
+
+impl LocalImages {
+    pub(super) fn new(base: &str, root: &str) -> Self {
+        Self {
+            base: base.into(),
+            root: root.into(),
+        }
+    }
+}
+
+pub(super) fn with_policy(
+    view: TextView,
+    policy: Rc<Policy>,
+    local: Option<LocalImages>,
+) -> impl IntoElement {
+    PolicyTextView {
+        view,
+        policy,
+        local,
+    }
 }
 
 /// CLI check constructs elements without drawing. Only layout may initialize
 /// the keyed image owner; GPUI's Asset still owns all loading and notifications.
 struct PolicyTextView {
     view: TextView,
+    local: Option<LocalImages>,
     policy: Rc<Policy>,
 }
 
@@ -67,7 +92,13 @@ impl Element for PolicyTextView {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        self.view = image_sources(self.view.clone(), self.policy.clone(), window, cx);
+        self.view = image_sources(
+            self.view.clone(),
+            self.policy.clone(),
+            self.local.clone(),
+            window,
+            cx,
+        );
         self.view.request_layout(id, inspector_id, window, cx)
     }
 
@@ -102,11 +133,13 @@ impl Element for PolicyTextView {
 fn image_sources(
     view: TextView,
     policy: Rc<Policy>,
+    local: Option<LocalImages>,
     window: &mut Window,
     cx: &mut App,
 ) -> TextView {
     let key = SharedString::from(format!(
-        "{}/shell-images/{:p}",
+        // HERDR-FORK: never reuse a cached image after a change of base or root.
+        "{}/shell-images/{:p}/{local:?}",
         view.id().expect("TextView has an element id"),
         Rc::as_ptr(&policy),
     ));
@@ -124,6 +157,7 @@ fn image_sources(
         .detach();
         DocumentImages {
             policy,
+            local,
             used: HashSet::new(),
         }
     });
@@ -142,6 +176,7 @@ fn image_sources(
 struct DocumentImages {
     // Retaining the immutable policy also keeps its identity from being reused.
     policy: Rc<Policy>,
+    local: Option<LocalImages>,
     used: HashSet<SharedUri>,
 }
 
@@ -157,14 +192,33 @@ impl Asset for DocumentImage {
         (owner, uri): Self::Source,
         cx: &mut App,
     ) -> impl Future<Output = ImageResult> + Send + 'static {
-        let capabilities = owner
-            .upgrade()
-            .map(|images| images.read(cx).policy.capabilities().clone());
+        let scope = owner.upgrade().map(|images| {
+            let images = images.read(cx);
+            (images.policy.capabilities().clone(), images.local.clone())
+        });
         let client = cx.http_client();
         let renderer = cx.svg_renderer();
         let timeout = cx.background_executor().timer(IMAGE_TIMEOUT);
         async move {
-            let capabilities = capabilities.ok_or_else(denied_image)?;
+            let (capabilities, local) = scope.ok_or_else(denied_image)?;
+            // HERDR-FORK: GPUI runs the asset future on its background executor.
+            // Only HTTP(S) targets can reach request_image, under the original policy.
+            #[cfg(target_os = "linux")]
+            if let Some(local) = local
+                && !is_openable_url(uri.as_ref())
+            {
+                let home = std::env::home_dir().ok_or_else(denied_image)?;
+                return local_image(
+                    &capabilities,
+                    &home,
+                    local.base.as_str().as_ref(),
+                    local.root.as_str().as_ref(),
+                    uri.as_ref(),
+                    renderer,
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = local;
             let url = image_url(&capabilities, uri.as_ref())?;
             smol::future::race(
                 async move {
@@ -181,6 +235,124 @@ impl Asset for DocumentImage {
             .await
         }
     }
+}
+
+// HERDR-FORK: keep this independent of root containment and script permissions.
+#[cfg(target_os = "linux")]
+fn root_in_home(root: &std::path::Path, home: &std::path::Path) -> bool {
+    home.is_absolute() && home.canonicalize().is_ok_and(|home| root.starts_with(home))
+}
+
+// HERDR-FORK: match the preview's linkTarget. URL joining would collapse
+// `link/..` before the filesystem can resolve the symbolic link.
+#[cfg(target_os = "linux")]
+fn image_path(target: &str) -> Option<String> {
+    let target = target.trim();
+    if target.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let mut path = target.split(['?', '#']).next()?;
+    if let Some((scheme, rest)) = path.split_once(':')
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    {
+        if !scheme.eq_ignore_ascii_case("file") || !rest.starts_with('/') {
+            return None;
+        }
+        path = rest;
+        if let Some(authority) = rest.strip_prefix("//") {
+            let (host, file) = authority.split_at(authority.find('/')?);
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            path = file;
+        }
+    }
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut bytes = path.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            (hi * 16 + lo) as u8
+        } else {
+            byte
+        };
+        if byte.is_ascii_control() {
+            return None;
+        }
+        decoded.push(byte);
+    }
+    let path = String::from_utf8(decoded).ok()?;
+    (!path.is_empty() && !path.starts_with("//")).then_some(path)
+}
+
+// HERDR-FORK: local previews are for Linux spaces. Tests inject a scratch home.
+#[cfg(target_os = "linux")]
+pub fn local_image(
+    capabilities: &Capabilities,
+    home: &std::path::Path,
+    base: &std::path::Path,
+    root: &std::path::Path,
+    target: &str,
+    renderer: SvgRenderer,
+) -> ImageResult {
+    use cap_std::fs::{OpenOptions, OpenOptionsExt};
+    use std::{io::Read, os::fd::AsRawFd};
+
+    let read = || -> Option<Vec<u8>> {
+        if !base.is_absolute() || !root.is_absolute() {
+            return None;
+        }
+        let target = image_path(target)?;
+        // Check the directory we actually opened through the script's grant.
+        // Keep the handle for the narrower open even if the name changes.
+        let (grant, folder) = capabilities
+            .open(root, crate::capability::Access::Read)
+            .ok()?
+            .into_parts();
+        let dir = grant.open_dir(folder).ok()?;
+        let root = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()?;
+        if !root_in_home(&root, home) {
+            return None;
+        }
+        let path = base.join(target).canonicalize().ok()?;
+        let relative = path.strip_prefix(&root).ok()?;
+        if !dir.metadata(relative).ok()?.is_file() {
+            return None;
+        }
+        let file = dir
+            .open_with(
+                relative,
+                OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK),
+            )
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= MAX_IMAGE_BYTES).then_some(bytes)
+    };
+    let bytes =
+        read().ok_or_else(|| ImageCacheError::Asset("Local TextView image refused".into()))?;
+    // Cap the canvas before decoding a compressed raster. GPUI separately
+    // limits SVG rasters to 8192 per side.
+    if let Ok(format) = image::guess_format(&bytes) {
+        let (w, h) =
+            image::ImageReader::with_format(Cursor::new(&bytes), format).into_dimensions()?;
+        if u64::from(w) * u64::from(h) > 16 * 1024 * 1024 {
+            return Err(ImageCacheError::Asset(
+                "Local TextView image is too large".into(),
+            ));
+        }
+    }
+    decode_image(bytes, renderer)
 }
 
 fn denied_image() -> ImageCacheError {

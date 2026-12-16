@@ -185,12 +185,15 @@ One rail can show the cards of two to four producers, with one connection to eac
 
 ## Install
 
-Linux is Tier 1. macOS is supported next. Windows is not supported.
+Linux and macOS are supported. Windows is not supported.
 
 Install with `scripts/mods-local install` from this checkout: it copies each mod of
-`mods-local/` (`browser` only with `--with-browser`), the shared modules of `mods-local/_lib/`,
+`mods-local/`, the shared modules of `mods-local/_lib/`,
 the local themes and the missing layout templates into the app home (`~/.config/herdr-app` by
-default), and saves what it replaces for `scripts/mods-local rollback`. Close the app first,
+default), and saves what it replaces for `scripts/mods-local rollback`.
+The two right-rail panels `todo-panel` and `timeline-panel` come without a flag when a
+layout template needs them and their folder is missing. Otherwise, and for each later
+update, they need `--with-todo-panel` or `--with-timeline-panel`. Close the app first,
 and read `scripts/mods-local diff` before (it writes nothing).
 `scripts/mods-local --help` names the limits.
 

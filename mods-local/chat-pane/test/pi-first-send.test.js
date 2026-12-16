@@ -94,6 +94,11 @@ function loadChatPane() {
   return chatPanePromise;
 }
 
+// Use the resolved paths that chat_read.py returns when a test supplies the expected path itself.
+function piHome(label) {
+  return fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), `pi-first-send-${label}-`));
+}
+
 function piEnv(tmpHome) {
   return {
     HOME: tmpHome,
@@ -403,7 +408,7 @@ test("first send delivers with matching record condition, accepts matching appea
 });
 
 test("invalid paths, fresh target changes, non-Pi/no-record/guessed, aged menu binding, and missing fileId refuse", async () => {
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-first-send-refuse-"));
+  const tmpHome = piHome("refuse");
   try {
     const agentDir = path.join(tmpHome, ".pi", "agent");
     const sessionsDir = path.join(agentDir, "sessions");
@@ -560,7 +565,7 @@ test("invalid paths, fresh target changes, non-Pi/no-record/guessed, aged menu b
 
 test("real ChatPane lock lifecycle: retention past cap and partial snapshots, draft_held retry, exception cleanup, bound file_id check, and remote dispatch", async () => {
   const ChatPane = await loadChatPane();
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-first-send-view-"));
+  const tmpHome = piHome("view");
   try {
     const sessionsDir = path.join(tmpHome, ".pi", "agent", "sessions");
     fs.mkdirSync(sessionsDir, { recursive: true });
@@ -1114,7 +1119,7 @@ test("Send drops stale and unbound tray entries without a session sync", async (
 
 test("closing a pane frees its first-send lock before dispatch and keeps it unconfirmed after dispatch", async () => {
   const ChatPane = await loadChatPane();
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "pi-first-send-close-"));
+  const tmpHome = piHome("close");
   const never = () => new Promise(() => {});
   const waitFor = async (cond) => {
     for (let i = 0; i < 1000 && !cond(); i += 1) await new Promise((resolve) => setImmediate(resolve));

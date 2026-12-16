@@ -11,8 +11,8 @@ use markup5ever_rcdom::{Node, NodeData, RcDom};
 
 use crate::text::document::ParsedDocument;
 use crate::text::node::{
-    self, BlockNode, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, Table, TableRow,
-    TextMark,
+    self, BlockNode, CodeBlock, ImageNode, InlineNode, LinkMark, NodeContext, Paragraph, Span,
+    Table, TableRow, TextMark,
 };
 
 const BLOCK_ELEMENTS: [&str; 35] = [
@@ -345,6 +345,9 @@ fn parse_paragraph(paragraph: &mut Paragraph, node: &Rc<Node>) {
             paragraph.push_str(&part);
         }
         NodeData::Element { name, attrs, .. } => match name.local {
+            // HERDR-FORK: nested markup in <pre> may contain explicit breaks.
+            local_name!("br") => paragraph.push_str("\n"),
+            local_name!("style") | local_name!("script") => {}
             local_name!("em") | local_name!("i") => {
                 merge_children_with_mark(node, paragraph, Some(TextMark::default().italic()));
             }
@@ -595,7 +598,31 @@ fn parse_node(
                     span: None,
                 })
             }
-            local_name!("style") | local_name!("script") => None,
+            // HERDR-FORK: skip document metadata and port gpui-kit's <pre>
+            // handling to this version's paragraph and block types.
+            local_name!("head") | local_name!("style") | local_name!("script") => None,
+            local_name!("pre") => {
+                let mut code = Paragraph::default();
+                for child in node.children.borrow().iter() {
+                    parse_paragraph(&mut code, child);
+                }
+                let code = code.text();
+                let code = code.strip_suffix('\n').unwrap_or(&code);
+                if code.is_empty() {
+                    return None;
+                }
+                let mut children = vec![];
+                consume_paragraph(&mut children, paragraph);
+                children.push(BlockNode::CodeBlock(CodeBlock::new(
+                    code.to_string().into(),
+                    pre_lang(node, attrs).map(Into::into),
+                    None::<Span>,
+                )));
+                Some(BlockNode::Root {
+                    children,
+                    span: None,
+                })
+            }
             _ => {
                 if BLOCK_ELEMENTS.contains(&name.local.trim()) {
                     let mut children: Vec<BlockNode> = vec![];
@@ -646,6 +673,34 @@ fn parse_node(
         | NodeData::Comment { .. }
         | NodeData::ProcessingInstruction { .. } => None,
     }
+}
+
+// HERDR-FORK: from the newer gpui-kit HTML parser.
+/// The language named by a `language-x` or `lang-x` class, on the `<code>`
+/// inside a `<pre>` or else on the `<pre>`.
+fn pre_lang(pre: &Node, pre_attrs: &RefCell<Vec<html5ever::Attribute>>) -> Option<String> {
+    fn class_lang(attrs: &RefCell<Vec<html5ever::Attribute>>) -> Option<String> {
+        attr_value(attrs, local_name!("class"))?
+            .split_whitespace()
+            .find_map(|class| {
+                class
+                    .strip_prefix("language-")
+                    .or_else(|| class.strip_prefix("lang-"))
+                    .filter(|lang| !lang.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    pre.children
+        .borrow()
+        .iter()
+        .find_map(|child| match &child.data {
+            NodeData::Element { name, attrs, .. } if name.local == local_name!("code") => {
+                class_lang(attrs)
+            }
+            _ => None,
+        })
+        .or_else(|| class_lang(pre_attrs))
 }
 
 fn consume_children_nodes(

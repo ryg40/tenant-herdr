@@ -1732,7 +1732,7 @@ const ELEMENT_METHODS: &str = r#"    /**
      */
     track_focus<Self extends Element>(this: Self, handle: FocusHandle): Self;
     /**
-     * Gives a plain overflow scroll area the position held by a `ScrollHandle`,
+     * Gives a plain overflow area or scrollable TextView the position held by a `ScrollHandle`,
      * or gives a virtual list the scroll position held by a
      * `VirtualListScrollHandle`, so the script can drive it with
      * `scroll_to_item` and `scroll_to_bottom`.
@@ -2462,6 +2462,11 @@ const BASE: &str = r#"  /** A row. */
   export const Switch: ComponentType;
   /** Rich HTML or Markdown text. CSS in HTML is not supported. */
   export interface TextViewElement extends NativeElement {
+    // HERDR-FORK: both options are off by default.
+    /** Use the editor's syntax colors for code blocks with a known language. */
+    code_highlight(value?: boolean): this;
+    /** Linux: load local images up to 8 MiB under root (default: base), inside the home folder. Both paths must be absolute. */
+    local_images(base: string, root?: string): this;
     /** Overrides TextView's default URL opening and reports the resolved URL. */
     on_link_click(handler: (url: string, cx: Context) => void): this;
     selectable(value?: boolean): this;
@@ -3054,13 +3059,29 @@ const BASE: &str = r#"  /** A row. */
     render: (range: ItemRange, cx: Context) => Element[],
   ): NativeElement;
 
-  /** A plain scroll area's position. Create in init() and attach with track_scroll. */
+  // HERDR-FORK: track a scrollable TextView as well as plain areas.
+  /** Create outside render and attach with track_scroll.
+   * A scrollable Markdown or HTML TextView keeps its first visible block and offset across changes of id, time away and temporary empty text.
+   * HTML tracks blocks inside containers. Edits keep the block or a same-kind replacement in its place.
+   * Otherwise the view shows a nearby surviving block or the start if none survives.
+   */
   export interface ScrollHandle {
     /** Reveal the zero-based direct child with the smallest scroll needed.
      * Works on plain overflow_*_scroll and overflow_*_scrollbar elements.
      * Requests are consumed once, after layout; already visible children stay put.
      */
     scroll_to_item(index: number): void;
+    /** Reveal a one-based source line of a scrollable Markdown TextView.
+     * Plain areas and HTML ignore this method, and TextView ignores scroll_to_item.
+     * A non-positive or unsafe integer, a non-integer or an unknown strategy throws TypeError.
+     * A line past the end means the last line.
+     * For unrendered lines the view uses the next rendered line or, failing that, the previous one.
+     * "visible" (default) keeps a fully visible line in place after layout. Otherwise it aligns the line as high as possible.
+     * "top" always uses that alignment, even for a visible line.
+     * Only the last request runs, once, after this frame's text parses.
+     * A request still waiting for the parse after three seconds expires.
+     */
+    scroll_to_line(line: number, strategy?: "visible" | "top"): void;
     /** Releases the handle. Using it afterwards throws. */
     release(): boolean;
   }

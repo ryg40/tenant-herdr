@@ -18,5 +18,4 @@ The copies here come from the sources pinned in `inventory.json`. simdutf's embe
 
 Cargo-about covers the vendored GPUI crates as part of the Cargo graph. The separate native inventory covers Ghostty's VT build, not the unrelated libraries used only by Ghostty's full desktop app.
 
-<!-- HERDR-FORK: the servo feature. -->
-This fork's `just notices` runs cargo-about with `--all-features`, so the notices also cover a build with the Linux `servo` feature: the Servo, stylo and mozjs crates through Cargo, and through `inventory.json` FreeType (the copy `freetype-sys` 0.20.1 builds when pkg-config finds no FreeType 2.13 or later, with its zlib and the FTL credit line), HarfBuzz (bundled by `harfbuzz-sys`) and SpiderMonkey (the prebuilt static library of `mozjs_sys`). The SpiderMonkey entry lists the parts found in that library with `ar t` and `nm`, and `SpiderMonkey-file-notices.txt` copies the notices in the headers of the files it compiles (trailing spaces removed). ICU4C's license is not in the `mozjs_sys` crate and comes from unicode-org/icu at the commit in `intl/icu/GIT-INFO`.
+The inventory also covers FreeType and its zlib. `freetype-sys` 0.20.1 builds this copy when pkg-config finds no FreeType 2.13 or later.

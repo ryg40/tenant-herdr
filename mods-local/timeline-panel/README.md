@@ -4,6 +4,8 @@ A right-rail mod that lists one row for each prompt of the focused agent session
 
 ## Install and add to a layout
 
+Linux and macOS are supported. Windows is not supported.
+
 1. Close Herdr, inspect the plan with `scripts/mods-local diff --with-timeline-panel`, then install:
    ```sh
    scripts/mods-local install --with-timeline-panel
@@ -32,9 +34,9 @@ A right-rail mod that lists one row for each prompt of the focused agent session
 
 ## Agents and remote terminals
 
-- **Claude Code**: uses the `desktop-chat` OSC 7501 record (`claude-session.py` hook, see `mods-local/chat-pane/README.md`) or `props.file`.
+- **Claude Code**: uses the `desktop-chat` OSC 7501 record (`claude-session.py` hook, see `mods-local/chat-pane/README.md`) or `props.file`. Without the hook record, the process fallback needs Linux `/proc`, so on macOS Claude Code needs the hook or `props.file`.
 - **Pi**: uses the `desktop-chat` record of `pi-session.js`, a validated saved pane record, or an unambiguous session file for the terminal's folder.
-- **agy (Antigravity CLI)**: runs `mods/_lib/chat_read.py --agent agy --pid <foreground pid> --shell-pid <terminal pid>` on Linux only. After `/fork` or `/resume`, the reader switches to the new `transcript_full.jsonl` from offset 0 and clears rows from the old session. Defaults: a fork shows only its own prompts, and a subagent row does not open the subagent's log.
+- **agy (Antigravity CLI)**: runs `mods/_lib/chat_read.py --agent agy --pid <foreground pid> --shell-pid <terminal pid>` on Linux only. Automatic discovery reads Linux `/proc`; on macOS, live `agy` terminals show no session (use `props.file` to preview a local transcript file). After `/fork` or `/resume`, the reader switches to the new `transcript_full.jsonl` from offset 0 and clears rows from the old session. Defaults: a fork shows only its own prompts, and a subagent row does not open the subagent's log.
 - **Remote terminals**: for a terminal on another machine (`<machine>/<bare>`), `../_lib/chat-read.js` sends `mods/_lib/chat_read.py` as program text (`python3 -I -c`) with `{ on: machine }`, so the other machine needs `python3` on `PATH` and its session files under the account's standard roots.
 
 ## Props

@@ -34,8 +34,9 @@ const rootsAt = (name, more = {}) => ({
 });
 
 test("the folders are private, and a runtime folder that is a link is refused", async () => {
-  const roots = rootsAt("it's a \"home\" $(touch x)", { nvimSetup: "/bin/true" });
-  assert.equal(await prepare(exec, roots), "/bin/true");
+  // /bin/sh: an executable at the same path on Linux and macOS (macOS has no /bin/true).
+  const roots = rootsAt("it's a \"home\" $(touch x)", { nvimSetup: "/bin/sh" });
+  assert.equal(await prepare(exec, roots), "/bin/sh");
   assert.equal(statSync(roots.runtime).mode & 0o777, 0o700);
   for (const folder of [roots.states, roots.outbox, roots.sessions]) assert.equal(statSync(folder).mode & 0o777, 0o700);
 
@@ -49,7 +50,8 @@ test("the folders are private, and a runtime folder that is a link is refused", 
 test("preparation refuses a missing Neovim", async () => {
   const bare = (cmd, args) => exec("env", ["-i", `PATH=${join(top, "bin")}`, "/bin/sh", ...args]);
   mkdirSync(join(top, "bin"));
-  for (const name of ["mkdir", "chmod"]) symlinkSync(`/usr/bin/${name}`, join(top, "bin", name));
+  // /bin holds both on macOS and on Linux (with or without the merged /usr).
+  for (const name of ["mkdir", "chmod"]) symlinkSync(`/bin/${name}`, join(top, "bin", name));
   await assert.rejects(prepare(bare, rootsAt("bare", { nvimSetup: "/nowhere/nvim" })));
 });
 

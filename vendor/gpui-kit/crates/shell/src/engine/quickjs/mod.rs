@@ -2149,16 +2149,7 @@ impl ShellRuntime {
     /// while the previous runtime is alive. Its copies keep it until they finish
     /// closing, and it is freed when the last of them drops it.
     pub fn replace_default(cx: &mut App) -> Result<Rc<Self>> {
-        Self::replace_default_with_components(cx, FrozenComponentRegistry::default())
-    }
-
-    /// HERDR: [`Self::replace_default`] with a component catalog, for a host
-    /// whose runtime was made with one ([`Self::new_with_components`]).
-    pub fn replace_default_with_components(
-        cx: &mut App,
-        components: FrozenComponentRegistry,
-    ) -> Result<Rc<Self>> {
-        let runtime = Self::new_isolated_with_components(components)?;
+        let runtime = Self::new_isolated_with_components(FrozenComponentRegistry::default())?;
         runtime.set_global(cx);
         Ok(runtime)
     }
@@ -6815,6 +6806,13 @@ globalThis.__gpui = (() => {
       }
       __scroll_to_item(handle, index);
     },
+    // HERDR-FORK: source lines are one-based, unlike direct child indices.
+    scroll_to_line: (line, strategy = "visible") => {
+      if (!Number.isSafeInteger(line) || line < 1 || (strategy !== "visible" && strategy !== "top")) {
+        throw new TypeError('scroll_to_line needs a positive whole line and "visible" or "top"');
+      }
+      __scroll_to_line(handle, line, strategy === "top");
+    },
     release: () => __scroll_release(handle),
   });
 
@@ -7520,6 +7518,9 @@ impl ShellRuntime {
                 "disabled",
                 "selectable",
                 "scrollable",
+                // HERDR-FORK: TextView options are ordinary SpecOp::Method calls.
+                "code_highlight",
+                "local_images",
                 "selected",
                 "checked",
                 "accessibility_label",
@@ -8555,6 +8556,8 @@ impl ShellRuntime {
             "disabled"
             | "selectable"
             | "scrollable"
+            | "code_highlight"
+            | "local_images"
             | "selected"
             | "checked"
             | "accessibility_label"
@@ -8613,6 +8616,8 @@ impl ShellRuntime {
                     "disabled" => "disabled",
                     "selectable" => "selectable",
                     "scrollable" => "scrollable",
+                    "code_highlight" => "code_highlight",
+                    "local_images" => "local_images",
                     "selected" => "selected",
                     "checked" => "checked",
                     "tooltip" => "tooltip",

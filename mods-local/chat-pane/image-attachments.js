@@ -35,6 +35,8 @@ export const PUT_FAILED_LINE = "Cannot copy the image to the agent's machine. Me
 export const FOLDER_LINE = "Cannot use the image folder safely. No image added.";
 export const PICK_FAILED_LINE = "The file picker failed. No image added.";
 export const DECODER_LINE = "Install Pillow for python3 (python3-pil or python3-pillow) or ImageMagick 7 (magick) to add images.";
+/** macOS: the steps run on python3, which comes with the Command Line Tools. */
+export const MAC_TOOLS_LINE = "Install the Command Line Tools (xcode-select --install) to add images.";
 export const HIDDEN_IMAGES_LINE = "This chat cannot show the images of the draft. Message not sent.";
 export const WINDOWS_LINE = "Images cannot go to a terminal on Windows. Message not sent.";
 export const UNKNOWN_SYSTEM_LINE = "Images go only to a terminal whose machine shows a Linux or macOS folder. Message not sent.";
@@ -170,8 +172,8 @@ export function cleanupNames(entries, nowMs = Date.now()) {
 
 /**
  * The output of the picker script: `stderr` ends with `picker <tool> <exit status>` (or `missing`),
- * and `stdout` is the picker's own output. zenity joins the picked paths with `//`, which no
- * absolute path from the picker holds; kdialog picks one file. Each path stays one record, also
+ * and `stdout` is the picker's own output. zenity and osascript (macOS) join the picked paths
+ * with `//`, which no absolute path from the picker holds; kdialog picks one file. Each path stays one record, also
  * with a line break in it. Returns { paths }, { cancel }, { missing } or { failed }.
  * A name that is not valid UTF-8 reaches the mod with U+FFFD in place of its bytes
  * (src/mods.rs, exec output): such a result could name another file, so it fails.
@@ -179,7 +181,7 @@ export function cleanupNames(entries, nowMs = Date.now()) {
 export function parsePickerOutput({ stdout = "", stderr = "" } = {}) {
   const status = String(stderr ?? "").trimEnd().split("\n").pop() ?? "";
   if (status === "missing") return { missing: true };
-  const m = /^picker (zenity|kdialog) (\d+)$/.exec(status);
+  const m = /^picker (zenity|kdialog|osascript) (\d+)$/.exec(status);
   if (!m) return { failed: true };
   const rc = Number(m[2]);
   if (rc === 1) return { cancel: true };
@@ -189,7 +191,7 @@ export function parsePickerOutput({ stdout = "", stderr = "" } = {}) {
   if (raw === "" || raw === "\n") return { cancel: true };
   if (!raw.endsWith("\n")) return { failed: true };
   const body = raw.slice(0, -1);
-  const paths = m[1] === "zenity" ? body.split("//") : [body];
+  const paths = m[1] === "kdialog" ? [body] : body.split("//");
   const whole = (p) => p.length > 1 && p.startsWith("/") && !p.endsWith("/") && !p.includes("\0");
   if (!paths.every(whole)) return { failed: true };
   return { paths };

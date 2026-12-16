@@ -2,10 +2,10 @@
 """Install the local mods, themes and layout templates of this checkout into a Herdr app home,
 show what that changes first, and undo it.
 
-    scripts/mods-local install [--home PATH] [--dry-run] [--with-browser] [--with-todo-panel]
+    scripts/mods-local install [--home PATH] [--dry-run] [--with-todo-panel]
                                [--with-timeline-panel] [--with-chat-bridge] [--no-defaults]
                                [--bin PATH]
-    scripts/mods-local diff [--home PATH] [--with-browser] [--with-todo-panel] [--with-timeline-panel]
+    scripts/mods-local diff [--home PATH] [--with-todo-panel] [--with-timeline-panel]
                             [--with-chat-bridge] [--no-defaults]
     scripts/mods-local layout-plan NAME [--home PATH] [--apply]
     scripts/mods-local claude-hook --config DIR [--config DIR ...] [--home PATH] [--apply]
@@ -23,11 +23,10 @@ What install manages (nothing else in the app home is touched):
   mods-local/_lib/    -> mods/_lib/    the shared modules (mods import ../_lib/x.js)
   themes-local/*.json -> themes/
   layouts-local/*.json -> layouts/     only when missing: a layout that exists is never written
-  keys.json           the chat line of flat-tabs: adds global "ctrl-shift-m": "flat-tabs.toggle-chat"
-                      only when keys.json exists, neither the key nor the command is bound there,
-                      no chord starts with that key, and no earlier install added it (the record
-                      marks it, so a person who removes it does not get it back). It is the only
-                      change of a keys.json that a person chose, also with --no-defaults.
+  keys.json           the global shortcut for flat-tabs.toggle-chat: cmd-shift-m on macOS,
+                      ctrl-shift-m elsewhere. Install adds it once to an existing file if neither
+                      the key nor the command has a binding and no chord starts with that key.
+                      This is the only change to a personal file, even with --no-defaults.
   mods/role-set/      retired: saved in the backup and removed
   defaults-local/     the fork defaults, each written one time (see below); --no-defaults: none
 
@@ -39,13 +38,13 @@ not come back.
                       runs on the home: the app keeps these files in memory and writes them whole.
                       The tool never makes settings.json: in a home without one, the settings
                       defaults come with the next install after the first start of the app.
-  keys.json           not on macOS. The whole file, only when keys.json is absent or no person
-                      chose it (byte for byte a keys.json that the app shipped, defaults/keys.json
-                      or src/keys/shipped/, that file with the ctrl-shift-m line of install, or an
-                      earlier fork default, defaults-local/keys-earlier/), and no binding of the
-                      fork default has a mark yet. The tool leaves the fork default out of a
-                      keys.json that a person chose (there its only change is the chat line
-                      above); the plan says so and marks the default as kept.
+  keys.json           Install uses defaults-local/keys.macos.json on macOS and defaults-local/keys.json
+                      elsewhere. It writes the whole file only if no binding has a mark yet and the
+                      home has no keys.json or an exact default for this platform. This includes
+                      current and earlier app originals (defaults/ and src/keys/shipped/), with or
+                      without the chat line from install, and earlier fork defaults (keys-earlier/).
+                      For personal files, install marks the default as kept. Only the chat line
+                      above can change.
   themes-local/<theme>.json of the "theme" of defaults-local/settings.json: written only when the
                       home has no file of that name, or the file is still the copy that the tool
                       wrote; not with --no-defaults. It is a theme file, no setting: a later
@@ -64,9 +63,9 @@ gpui-kit.d.ts and jsconfig.json into a mod folder when it loads the mod: they do
 change. A mod folder that is a symbolic link is replaced by a real folder; the backup keeps the
 link itself, and nothing is written through it.
 
-The opt-in mods and their flags: browser (--with-browser, needs a servo build), and the panels of
-the right rail todo-panel (--with-todo-panel) and timeline-panel (--with-timeline-panel). An
-opt-in mod that a layout template of layouts-local/ needs comes without its flag, also with
+The opt-in mods are the panels of the right rail: todo-panel (--with-todo-panel) and
+timeline-panel (--with-timeline-panel).
+An opt-in mod that a layout template of layouts-local/ needs comes without its flag, also with
 --no-defaults, while the home has no folder of it: the template names it and this install writes
 the template (the home has no file of its name), or the file of that name in the home names it
 (the app does not offer a layout whose mod is missing). A folder of it that is there is replaced
@@ -182,7 +181,7 @@ SHARED = "_lib"
 # title are those of its entry in RAIL of mods-local/flat-tabs/rail-buttons.js.
 PANELS = {"todo-panel": ("todo-panel", "To-do"), "timeline-panel": ("timeline-panel", "Timeline")}
 # The mods that install puts in only with their flag --with-<mod>.
-OPT_IN = ("browser", *PANELS)
+OPT_IN = tuple(PANELS)
 # The node of the right rail (as the rail buttons of flat-tabs find it), and the size keys of a
 # panel block: those of the other blocks of the rail of layouts-local/ (min: their folded header).
 RAIL_NODE = "right"
@@ -230,8 +229,19 @@ HOOK_MATCHERS = {"PreToolUse": "AskUserQuestion"}
 PERMISSION_HOOK_WAIT_S = 600
 PERMISSION_HOOK_TIMEOUT_S = 630
 HOOK_TIMEOUTS = {"PermissionRequest": PERMISSION_HOOK_TIMEOUT_S}
+# The app uses different originals and shortcut modifiers, but the home and record always use keys.json.
 KEYS_FILE = "keys.json"
-CHAT_MODE_KEY = "ctrl-shift-m"
+if sys.platform == "darwin":
+    DEFAULT_KEYS = "keys.macos.json"
+    EARLIER_KEYS = FORK_SRC / "keys-earlier" / "macos"
+    SECONDARY = "cmd"
+else:
+    DEFAULT_KEYS = KEYS_FILE
+    EARLIER_KEYS = FORK_SRC / "keys-earlier"
+    SECONDARY = "ctrl"
+CHAT_MODE_KEY = f"{SECONDARY}-shift-m"
+# Older installs used ctrl-shift-m even on a Mac. Honor their marks, but add only the current shortcut.
+CHAT_MODE_KEYS = {CHAT_MODE_KEY, "ctrl-shift-m"}
 CHAT_MODE_ACTION = "flat-tabs.toggle-chat"
 HAIRLINE_THEME = "obsidian-hairline"
 DIVIDER = {"width": 1, "color": "border"}
@@ -1329,7 +1339,7 @@ def clean_staged(home):
 
 # The modifiers of a keystroke as GPUI reads them: secondary is ctrl, or cmd on macOS.
 MODIFIERS = {"ctrl": "ctrl", "alt": "alt", "shift": "shift", "fn": "fn", "cmd": "cmd", "super": "cmd", "win": "cmd",
-             "secondary": "cmd" if sys.platform == "darwin" else "ctrl"}
+             "secondary": SECONDARY}
 
 
 def stroke_of(text):
@@ -1560,16 +1570,13 @@ def print_plan(home, items, left_out, detail, opted=(), more=False):
 # "pending"), and after the write the mark that it settles to. A pending mark that a stopped run
 # left proves no write: the next run settles it to kept (done, no write claimed) and drops the
 # claim "created"; rollback acts on no pending mark. A key that rollback takes back gets kept too.
-# The chat binding of flat-tabs (global ctrl-shift-m) has one mark: that of the whole fork default
+# The chat binding of flat-tabs has one mark: that of the whole fork default
 # when install writes it, else that of the chat line (plan_keys) when install adds the line.
 
 FORK_MARKS = "defaults"
 FORK_JSON = (SETTINGS, "shared.json")
 BINDING_MARKS = ("added", "there", "kept", "declined", "pending")
 APP_SOCKET = "herdr-app.sock"
-EARLIER_KEYS = FORK_SRC / "keys-earlier"
-# The keys.json of defaults-local/ is a default for Linux and Windows; macOS keeps the app's own.
-MACOS = sys.platform == "darwin"
 
 
 def template_mods(home):
@@ -1712,16 +1719,15 @@ def recover_moved(home, write):
 
 
 def unchosen_keys():
-    """The texts of a keys.json that no person chose: each keys.json that the app shipped for Linux
-    and Windows (defaults/keys.json and src/keys/shipped/, read from this checkout), each of them
-    with the ctrl-shift-m line of install, and each earlier fork default in defaults-local/keys-earlier/."""
+    """Exact app originals for this platform, with or without the chat line, and earlier fork defaults."""
     shipped = ROOT / "src" / "keys" / "shipped"
-    paths = [ROOT / "defaults" / KEYS_FILE] + (sorted(shipped.glob("*-keys.json")) if shipped.is_dir() else [])
+    paths = [ROOT / "defaults" / DEFAULT_KEYS] + sorted(shipped.glob(f"*-{DEFAULT_KEYS}"))
     texts = set()
     for path in paths:
         try:
             text = path.read_bytes().decode("utf-8")
-            texts.update((text, key_plan(text)[0]))
+            texts.update(key_plan(text, key)[0] for key in CHAT_MODE_KEYS)
+            texts.add(text)
         except (OSError, ValueError, Refuse):
             continue
     for path in sorted(EARLIER_KEYS.glob("*.json")) if EARLIER_KEYS.is_dir() else []:
@@ -1772,16 +1778,14 @@ def settle_fork_json(manifest):
 
 def plan_fork_keys(home, want, manifest, defaults):
     """The keys.json part of install: (the keys.json item or None, the marks to record, notes).
-    defaults-local/keys.json (not on macOS) is written whole or not at all: whole when the home has
-    no keys.json or one that no person chose (unchosen_keys), and no binding of it has a mark yet.
-    A keys.json of the person stays byte for byte, and the bindings get the mark kept. Else the only
-    change is the chat line of flat-tabs (plan_keys), one time: its binding gets a mark too."""
+    Install writes the platform default only when keys.json is missing or unchosen and no binding
+    has a mark yet. A personal file gets only the chat line (plan_keys), once."""
     done = fork_marks(manifest, KEYS_FILE)
-    fork = None if MACOS else fork_file(KEYS_FILE)
+    fork = fork_file(DEFAULT_KEYS)
     marks, notes = {}, []
     if fork is not None:
         fork_text, fork_map = fork
-        source = rel_to(ROOT, FORK_SRC / KEYS_FILE)
+        source = rel_to(ROOT, FORK_SRC / DEFAULT_KEYS)
         if not all(isinstance(keys, dict) for keys in fork_map.values()):
             raise Refuse(f"{source} is no object of sections")
         todo = [(s, k) for s, keys in fork_map.items() for k in keys if k not in done.get(s, {})]
@@ -1825,7 +1829,7 @@ def plan_fork_keys(home, want, manifest, defaults):
             notes.append(f"keys.json: the home has its own key bindings: {source} is not written (its bindings are "
                          "marked as kept)")
     item = None
-    if CHAT_MODE_KEY not in {**done.get("global", {}), **marks.get("global", {})}:
+    if CHAT_MODE_KEYS.isdisjoint(done.get("global", {})) and CHAT_MODE_KEY not in marks.get("global", {}):
         item = plan_keys(home, want)
         if item is not None and item.get("spec") is not None:
             marks.setdefault("global", {})[CHAT_MODE_KEY] = "pending"
@@ -1898,8 +1902,6 @@ def plan_fork(home, manifest, want, defaults):
     fork = {"settled": bool(manifest) and settle_fork_json(manifest), "notes": [], "json": [], "mods": set()}
     fork["keys_item"], fork["keys_marks"], notes = plan_fork_keys(home, want, manifest, defaults)
     fork["notes"].extend(notes)
-    if MACOS and defaults and fork_file(KEYS_FILE) is not None:
-        fork["notes"].append(f"keys.json: {rel_to(ROOT, FORK_SRC / KEYS_FILE)} is for Linux and Windows; macOS keeps the app's keys")
     fork["json"] = plan_fork_json(home, manifest, defaults)
     return fork
 
@@ -4139,7 +4141,6 @@ def main():
             "is planned again at each install, and a stopped step that wrote such a theme or layout template\n"
             "counts as not known." + two_runs)
     p.add_argument("--dry-run", action="store_true", help="print the plan and write nothing at all")
-    p.add_argument("--with-browser", action="store_true", help="also install the browser mod (needs a servo build)")
     for name in PANELS:
         p.add_argument(f"--with-{name}", action="store_true",
                        help=f"also install the panel mod {name} (layout-plan then adds its block to a layout)")
@@ -4156,7 +4157,6 @@ def main():
             "Only a layout with a finding is named. The audit runs the plan of layout-plan in memory and says\n"
             "what it does with each layout, also when layout-plan refuses it. diff writes nothing.\n"
             "Exit 1: something to install or a finding, and also a failure: read the output.")
-    p.add_argument("--with-browser", action="store_true", help="count the browser mod in")
     for name in PANELS:
         p.add_argument(f"--with-{name}", action="store_true", help=f"count the panel mod {name} in")
     p.add_argument("--with-chat-bridge", action="store_true", help=f"count the launcher ~/.local/bin/{LAUNCHER} in")

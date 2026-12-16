@@ -10,12 +10,15 @@ from the `+` menu (`plus-menu`) starts its agent on the first Send.
 
 ## Install
 
-Linux is Tier 1. macOS is supported next. Windows is not supported.
+Linux and macOS are supported. Windows is not supported.
 
 Install with `scripts/mods-local install` from this checkout: it copies each mod of
-`mods-local/` (`browser` only with `--with-browser`), the shared modules of `mods-local/_lib/`,
+`mods-local/`, the shared modules of `mods-local/_lib/`,
 the local themes and the missing layout templates into the app home (`~/.config/herdr-app` by
-default), and saves what it replaces for `scripts/mods-local rollback`. Close the app first,
+default), and saves what it replaces for `scripts/mods-local rollback`.
+The two right-rail panels `todo-panel` and `timeline-panel` come without a flag when a
+layout template needs them and their folder is missing. Otherwise, and for each later
+update, they need `--with-todo-panel` or `--with-timeline-panel`. Close the app first,
 and read `scripts/mods-local diff` before (it writes nothing).
 `scripts/mods-local --help` names the limits.
 A remote agent needs `chat-pane` in the Herdr home of its machine too: see the install part of
@@ -327,7 +330,8 @@ made-up texts.
   its parent must be the user's, no link, no group or other bits. The claim stays unless no key went
   out (then the owner checks ownership before the move; attempts to restore a replacement), and is
   stale at 10 minutes; takeover marks with contents stop holding when the bridge detects that the
-  process is gone or can verify a different start time (Linux `/proc`), however many there are
+  process is gone or can verify a different start time (Linux `/proc`, macOS `ps -o lstart=` in
+  UTC), however many there are
   (without a start time a reused PID, and an empty fallback mark, can delay recovery up to 10
   minutes). Before each key the owner checks that the claim is still its own.
   Then `deliverQuestionAnswers` of `_lib/question-keys.js`, the path of the chat view's card, builds
@@ -456,8 +460,8 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
   still starts. The picker offers concrete model IDs only: an `enabledModels` entry that is a pattern (for example `*sonnet*`) is left out, because `--model` does not take it. A profile folder given as a relative path offers `Default` only. For Claude Code, the lists are `fable`, `opus`, `sonnet`, `haiku` and `low`,
   `medium`, `high`, `xhigh`, `max`. Any flag already present in `run` (`--model`, `--thinking`, or
   `--effort`) is shown as fixed and is not added a second time. Running chats keep their existing
-  read-only model display and have no model picker. On Linux, a local Claude Code or Pi draft and a
-  running Claude Code or Pi Desktop Chat also take images (Ctrl+V or the picker button, the same
+  read-only model display and have no model picker. On Linux and macOS, a local Claude Code or Pi draft and a
+  running Claude Code or Pi Desktop Chat also take images (Ctrl+V, Cmd+V on macOS, or the picker button, the same
   image tray, limits, and kept copies under `<appHome>/data/chat-pane/images/`): directly before
   `tab.new` in a draft, each kept copy is hash-checked and placement is rechecked, the first
   message goes as `task` with an empty line and `[image: <path>]` lines (trimmed on both ends with
@@ -518,7 +522,7 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
 - `chatMode` (optional boolean), `termPane` (optional string), and `wasZoomed` (optional boolean):
   chat mode ("Folded history") for flipping any live agent terminal pane (Claude Code, Pi, or
   read-only agy) in place. Open it from the **Chat** button in `pane-local`, the command
-  `flat-tabs.toggle-chat`, or the default key `ctrl-shift-m` (added to `keys.json` by
+  `flat-tabs.toggle-chat`, or the default key `ctrl-shift-m` on Linux or `cmd-shift-m` on macOS (added to `keys.json` by
   `scripts/mods-local install` when neither the key nor the command is bound there). Chat mode has
   two theme-selected thread views sharing one centered reading column, earlier folded turns (one
   quiet row each, clickable to expand), hover **Copy** actions, and sticky-bottom scrolling with a
@@ -826,9 +830,11 @@ In both chat mode and Desktop Chat composers:
 
 ## Image input
 
-On Linux, a running Claude Code or Pi chat (Desktop Chat and chat mode) and a local Claude Code or
-Pi draft accept images. Paste an image with Ctrl+V or add files with the picker button. A remote
+On Linux and macOS, a running Claude Code or Pi chat (Desktop Chat and chat mode) and a local Claude Code or
+Pi draft accept images. Paste an image with Ctrl+V (Cmd+V on macOS) or add files with the picker button.
+A paste of text stays a text paste: only a paste without text looks for an image. A remote
 draft has no terminal yet and accepts no images. `agy` stays read-only and accepts no images.
+Windows accepts no images.
 
 A live `desktop-chat` record identifies the conversation, including before Pi creates its first file.
 Running Pi image input requires the live record from `pi-session.js`. A verified saved pane record allows manual text-only sends, not images.
@@ -836,7 +842,7 @@ The chat checks the live identity before and after image input and before each r
 If it cannot check the identity, it keeps the unsent copy for a retry in the original conversation.
 If the conversation changes, it removes the old images from the tray. A folder guess allows neither text nor images.
 
-What it needs:
+What it needs on Linux:
 
 - Pillow for `python3` (`python3-pil` or `python3-pillow`) or ImageMagick 7 (`magick`) to decode
   and verify images.
@@ -844,13 +850,35 @@ What it needs:
 - `wl-paste` (from `wl-clipboard`) on Wayland or `xclip` on X11 to paste from the clipboard.
 - `zenity` or `kdialog` for the file picker (`kdialog` first on KDE, `zenity` first elsewhere).
 
+What it needs on macOS: `python3` (the system Python 3.9 of the Command Line Tools, or a later
+one; standard library only), and `osascript`, `sips` and `file` of macOS. Without the Command Line
+Tools the chat runs no `python3` (it would ask to install them) and says
+`Install the Command Line Tools (xcode-select --install) to add images.`
+
+- One Python program (`image-files-macos.js`) does the steps of the Linux scripts under the same
+  rules: each folder part is opened from the one before without following a link, and the later
+  steps work in that open folder (exclusive create, hard link to the final name, rename in the
+  folder, `flock` on the folder).
+- Paste reads the clipboard through AppKit (`osascript`): PNG, JPEG, WebP or GIF data as it is,
+  else a TIFF (a screenshot copy) converted to PNG by `sips`. The TIFF of a file copied in Finder
+  (its icon) is not taken. The types and the data come from two reads of the clipboard; the data
+  read refuses when the clipboard changed after the types read (its change count), and the paste
+  then keeps nothing and says `Cannot read the image.`
+- The picker is the system file dialog (`choose file`, several files). A cancel adds nothing and
+  shows no line.
+
 Limits:
 
 - At most 3 images per message.
 - At most 5 MB per image.
 - Formats: PNG, JPEG, WebP, or GIF. Each image is checked by its first bytes, by `file` MIME type
   when present, and by a full decode (at most 64 MP; ImageMagick also limits width and height to
-  16 KP).
+  16 KP). On macOS: a walk of the whole file structure (each frame at most 16,384 px a side and
+  64 MP, all frames of an animation together at most 256 MP), the type that `sips` reads, and a
+  full decode by `sips` of the first frame, in one time limit (25 seconds for a paste or a picked
+  file); the later frames of an animation are checked by that walk, not decoded. `file` and
+  `sips` read a copy of the bytes that the check read, in a private temporary folder of the
+  system, never the kept file; the copy and the decoded copy are deleted after the check.
 - A sent message appends an empty line and one `[image: <path>]` line per image, or sends only the
   image lines when the composer text is empty.
 
@@ -1245,7 +1273,7 @@ its MIT copyright and permission notice.
   of another option, is not understood.
 - Known limit (images in a remote draft): a draft of a space on another machine has no terminal
   before its first Send, so `hc put` has no target. It shows no image tray and no picker button,
-  and Ctrl+V of an image shows a refusal line without copying a file; send the first message, then
+  and a paste of an image shows a refusal line without copying a file; send the first message, then
   add images in the running chat. Agy drafts stay without image input.
 - A draft starts no second agent after an app restart only when its claim reached
   `shared.json`. The app saves shared state after it changes it in memory, and it does not tell
@@ -1332,7 +1360,7 @@ its MIT copyright and permission notice.
   window (starting at 120 rows, up to 160 mounted rows) over the in-memory parsed transcript.
 - **Chat mode in a tab with 2 or more panes**: chat mode enters with `pane.split` and `pane.zoom`,
   so while chat mode is open it hides the other panes of that tab too. Flipping back via
-  **Terminal** or `flat-tabs.toggle-chat` (`ctrl-shift-m`) closes the chat pane and restores the
+  **Terminal** or `flat-tabs.toggle-chat` (`ctrl-shift-m` on Linux, `cmd-shift-m` on macOS) closes the chat pane and restores the
   tab's pane count and zoom state from before the flip.
 - Hidden tabs do not pause polling while the mod instance remains mounted.
 - Not included: chat list sidebar, outputs panel, model/thinking/effort pickers in a running chat,

@@ -977,6 +977,41 @@ test("remote waiting row opens through a proven forward; other facts, no answer,
   }
 });
 
+test("a Mac accepts a forward only with the user's own listener at each exact address", async (t) => {
+  const home = await scratch(t);
+  const checkScript = `
+import importlib.util, json, os, subprocess, sys
+from unittest.mock import patch
+spec = importlib.util.spec_from_file_location("walkr_read", sys.argv[1])
+r = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(r)
+reply = dict(status="ok", service="tenant-servr", schema=2, port=6790, pid=10, uid=50,
+             modules=["walkr"], pages=dict(walkr="/walkr"))
+def lsof(uid, *ips):
+    return f"p123\\nu{uid}\\n" + "".join(f"f{5 + i}\\nn{ip}:16790\\n" for i, ip in enumerate(ips))
+me = os.getuid()
+def probe(host, data):
+    found = subprocess.CompletedProcess([], 0, data, "")
+    with patch.object(sys, "platform", "darwin"), patch.object(r, "read_proc_file", side_effect=FileNotFoundError), \
+         patch.object(subprocess, "run", return_value=found), patch.object(r, "ask_health", return_value=(200, reply, None)):
+        return r.probe_forward(f"http://{host}:16790", "6790")
+print(json.dumps({
+    "own4": probe("127.0.0.1", lsof(me, "127.0.0.1")),
+    "own6": probe("[::1]", lsof(me, "[::1]")),
+    "ownBoth": probe("localhost", lsof(me, "127.0.0.1", "[::1]")),
+    "localhostOnly4": probe("localhost", lsof(me, "127.0.0.1")),
+    "wildcard": probe("127.0.0.1", lsof(me, "*")),
+    "otherUser": probe("127.0.0.1", lsof(me, "127.0.0.1") + lsof(me + 1, "127.0.0.1")),
+    "noUser": probe("127.0.0.1", "p123\\nf5\\nn127.0.0.1:16790\\n"),
+}))
+`;
+  const out = spawn(["-I", "-B", "-c", checkScript, reader], home);
+  assert.equal(out.status, 0, out.stderr);
+  const got = JSON.parse(out.stdout);
+  for (const ok of ["own4", "own6", "ownBoth"]) assert.ok(got[ok].identity, ok);
+  for (const no of ["localhostOnly4", "wildcard", "otherUser", "noUser"]) assert.deepEqual(got[no], { none: "refused" }, no);
+});
+
 test("forward listener ownership rejects another user or malformed /proc/net/tcp, and differing servr modules reject the match", async (t) => {
   const home = await scratch(t);
   const checkScript = `

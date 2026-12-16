@@ -75,6 +75,12 @@ impl<'a> Context<'a> {
         (preceding_whitespace || self.trim_left(), self.trim_right())
     }
 
+    // HERDR-FORK: from gpui-kit. <pre> preserves space inside <code> too.
+    fn preserves_whitespace(&self) -> bool {
+        matches!(&self.parent.data, NodeData::Element { name, .. } if preserve_whitespace(name.local.as_ref()))
+            || self.parent_context.is_some_and(Self::preserves_whitespace)
+    }
+
     fn trim_left(&self) -> bool {
         self.left.map_or_else(
             || is_block_element(self.parent) || self.parent_trim_left(),
@@ -203,8 +209,16 @@ where
                         }
                     });
 
-                if skip_collapse_whitespace {
-                    return self.w.write_all(contents.as_bytes());
+                if ctx.as_ref().is_some_and(Context::preserves_whitespace) {
+                    // HERDR-FORK: keep a leading line feed across the second
+                    // HTML parse, and do not turn escaped code into markup.
+                    if skip_collapse_whitespace
+                        && contents.starts_with('\n')
+                        && ctx.as_ref().is_some_and(|context| context.left.is_none())
+                    {
+                        self.w.write_all(b"\n")?;
+                    }
+                    return self.write(contents.as_bytes(), reserved_entity);
                 }
 
                 if contains_code {

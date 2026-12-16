@@ -513,8 +513,7 @@ impl AppWindow {
     }
 
     fn with_file_events(core: Arc<Core>, requests: async_channel::Receiver<Request>, file_events: Option<crate::files::FileEvents>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // HERDR-FORK: the app's component catalog (src/components.rs).
-        let runtime = ShellRuntime::new_with_components(cx, crate::components::catalog()).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok();
+        let runtime = ShellRuntime::new(cx).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok();
         if let (Some(runtime), Some(events)) = (&runtime, &file_events) {
             runtime.set_source_revision_provider(events.revision_provider());
         }
@@ -4151,8 +4150,7 @@ impl AppWindow {
     /// Which copies are on screen, for `<mod>.<command>` (`mods::send_command`).
     fn publish_shown_copies(&self) {
         let (_, shown) = self.visible();
-        // HERDR-FORK: a copy whose view failed to load (no root) reads no command: it takes none,
-        // so `<mod>.<command>` says so instead of `{ok: true}` (browser/link.js without servo).
+        // HERDR-FORK: a view that failed to load cannot read commands. Do not report delivery to it.
         mods::set_shown_copies(shown.iter().filter_map(|(s, i)| self.copies.get(s).filter(|c| c.inst == *i && c.root.is_some())).map(|c| c.id).collect());
     }
 
@@ -4489,8 +4487,7 @@ impl AppWindow {
     /// dialogs and windows too (toasts close). Hidden copies start fresh when
     /// shown. Terminals, the core and the layout stay.
     fn restart_mods(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // HERDR-FORK: the new VM keeps the app's component catalog.
-        let fresh = match ShellRuntime::replace_default_with_components(cx, crate::components::catalog()) {
+        let fresh = match ShellRuntime::replace_default(cx) {
             Ok(fresh) => fresh,
             Err(e) => {
                 tracing::error!("could not start a new script runtime: {e:#}");
@@ -8304,8 +8301,7 @@ export default class Probe extends View { render() { return div().child("probe")
         );
     }
 
-    // HERDR-FORK: runResult() (src/mods.rs, `send_run_result`) and the local
-    // browser mod's link.js on it. One block, kept at the end of the tests.
+    // HERDR-FORK: runResult() (src/mods.rs, `send_run_result`) and link handling.
 
     /// Whether a reply names an id under each of `keys`: what a caller reads.
     /// A reply may hold more keys.
@@ -8409,12 +8405,8 @@ export default class Probe extends View { render() { return div().child("probe")
         in_own_process("browser_link_reaches_shown_live_views");
     }
 
-    /// The local browser mod's link.js: a Ctrl-click passes on (at the end,
-    /// to the system browser) unless a shown copy whose view loaded takes
-    /// `browser.link:<url>`. A view that does not load (as the real one in a
-    /// build without the `servo` feature) takes none. Copies that loaded and
-    /// then got hidden (a hidden block, a hidden parent, an inactive stack
-    /// child, a hidden float) take none either; a stack's header takes it.
+    /// A test link handler passes on a Ctrl-click unless a shown view takes
+    /// its command. Failed and hidden views take none. A stack header can take it.
     #[gpui::test]
     fn browser_link_reaches_shown_live_views(cx: &mut gpui::TestAppContext) {
         use serde_json::json;
@@ -8422,12 +8414,15 @@ export default class Probe extends View { render() { return div().child("probe")
         if !running_alone("browser_link_reaches_shown_live_views") {
             return;
         }
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("mods-local/browser");
         let folder = crate::mods::app_dir().join("mods/browser");
         std::fs::create_dir_all(&folder).unwrap();
-        for file in ["address.js", "link.js"] {
-            std::fs::copy(source.join(file), folder.join(file)).unwrap();
-        }
+        std::fs::write(folder.join("link.js"), r#"
+            import { runResult } from "herdr";
+            export async function handleLink({ link }) {
+                const reply = await runResult("browser.link:" + link.url);
+                return reply?.ok === true ? "handled" : "pass";
+            }
+        "#).unwrap();
         // Fails to load in every build.
         let broken = r#"throw new Error("this view does not load");"#;
         let terminal = json!({ "id": "main", "type": "block", "content": { "tab": "active" } });

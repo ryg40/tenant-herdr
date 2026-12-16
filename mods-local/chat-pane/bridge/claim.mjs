@@ -3,6 +3,7 @@
 // after a reconnect, finds the file and sends no key. The claim stays after a partial or uncertain
 // send; only a refusal that proves that no key went out removes it. A claim older than
 // CLAIM_MAX_AGE_MS is stale: one later answer can take it over.
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync,
@@ -58,9 +59,20 @@ export function claimName({ instanceKey, session, item }) {
   return `${createHash("sha256").update(JSON.stringify([instanceKey, session, item])).digest("hex")}.claim`;
 }
 
-// The start time of a process (Linux: field 22 of /proc/<pid>/stat), or null: with the PID, it
-// names one process, also after its PID is used again.
+// The start time of a process, or null: with the PID, it names one process, also after its PID is
+// used again. Linux: field 22 of /proc/<pid>/stat. macOS has no /proc: the start as `ps` prints it
+// (to the second) in the C locale and UTC, so two reads give the same text; one short `ps` each.
 function startOf(pid) {
+  if (process.platform === "darwin") {
+    try {
+      const out = execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
+        encoding: "utf8", env: { LC_ALL: "C", TZ: "UTC0" }, stdio: ["ignore", "pipe", "ignore"], timeout: 2_000,
+      });
+      return out.trim().replace(/\s+/g, " ") || null;
+    } catch {
+      return null;
+    }
+  }
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;
@@ -69,17 +81,23 @@ function startOf(pid) {
   }
 }
 
-const SELF = { pid: process.pid, start: startOf(process.pid) };
+// The PID and start time of this process, read at its first mark.
+let self = null;
+const selfMark = () => (self ??= { pid: process.pid, start: startOf(process.pid) });
 
 // True when the process of a mark is gone: no process with its PID, or one with another start time.
-function gone({ pid, start }) {
+// A mark without a start time (an older version wrote it) holds while its PID runs. `starts`: the
+// start times read so far in one walk of the marks, so that a PID is read once.
+function gone({ pid, start }, starts = new Map()) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return true;
   try {
     process.kill(pid, 0);
   } catch (error) {
     if (error?.code === "ESRCH") return true;
   }
-  const now = start == null ? null : startOf(pid);
+  if (start == null) return false;
+  if (!starts.has(pid)) starts.set(pid, startOf(pid));
+  const now = starts.get(pid);
   return now !== null && now !== start;
 }
 
@@ -93,7 +111,7 @@ const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
 // treats a young empty or unreadable file as held.
 function create(path, fields) {
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW;
-  const text = `${JSON.stringify({ ...SELF, ...fields })}\n`;
+  const text = `${JSON.stringify({ ...selfMark(), ...fields })}\n`;
   const write = (target) => {
     const fd = openSync(target, flags, 0o600);
     try {
@@ -154,6 +172,7 @@ function takeOver(path, now, maxAge) {
   }
   if (!info.isFile() || now - info.mtimeMs < maxAge) return false;
   const stem = `${path}.${info.ino}-${Math.trunc(info.mtimeMs)}.takeover`;
+  const starts = new Map();
   for (let n = 0; ; n += 1) {
     const mark = `${stem}.${n}`;
     if (create(mark, { at: now }) !== null) break;
@@ -165,7 +184,7 @@ function takeOver(path, now, maxAge) {
       age = 0;
     }
     // A taker that runs now (or one whose mark cannot be read): it takes the claim file.
-    if ((other === null || !gone(other)) && age < maxAge) return false;
+    if ((other === null || !gone(other, starts)) && age < maxAge) return false;
   }
   try {
     const again = lstatSync(path);
@@ -259,7 +278,8 @@ function reclaimStaleSlot(path, now) {
   }
   if (!info.isFile()) return false;
   const holder = readMark(path);
-  const stale = holder !== null ? gone(holder) : now - info.mtimeMs >= EMPTY_SLOT_STALE_MS;
+  const starts = new Map();
+  const stale = holder !== null ? gone(holder, starts) : now - info.mtimeMs >= EMPTY_SLOT_STALE_MS;
   if (!stale) return false;
   const stem = `${path}.${info.ino}-${Math.trunc(info.mtimeMs)}.takeover`;
   let mark = null;
@@ -276,7 +296,7 @@ function reclaimStaleSlot(path, now) {
     } catch {
       age = 0;
     }
-    if ((other === null || !gone(other)) && age < EMPTY_SLOT_STALE_MS) return false;
+    if ((other === null || !gone(other, starts)) && age < EMPTY_SLOT_STALE_MS) return false;
   }
   try {
     const again = lstatSync(path);
