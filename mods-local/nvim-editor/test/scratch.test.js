@@ -125,6 +125,16 @@ function harness(t, { key = "k1", scratchName = "scratch-k1.md", scratchPath: cu
   };
 }
 
+test("Ctrl-Z in Normal mode explains the shortcut without suspending the editor", options, async (t) => {
+  const ed = await harness(t).start();
+  // The server can still answer RPC while the terminal client is suspended.
+  await ed.expr("execute('autocmd VimSuspend * let g:suspended = 1')");
+  await ed.keys("<C-z>");
+  assert.equal(await ed.expr("exists('g:suspended')"), "0", "Ctrl-Z must not trigger VimSuspend");
+  assert.equal(await ed.expr("mode()"), "n");
+  assert.match(await ed.expr("execute('messages')"), /Ctrl-Z/i);
+});
+
 test("start page opens per space, restores session behind scratch, honors open requests, and refuses rpc close", options, async (t) => {
   const p1 = harness(t, { key: "sp1", scratchName: "scratch-alpha.md" });
   const p2 = harness(t, { key: "sp2", scratchName: "scratch-beta.md" });

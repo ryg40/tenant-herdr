@@ -12,10 +12,10 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -157,8 +157,10 @@ test("callWithText sends small payloads inline, uses 0700 dir + create_new 0600 
   const replaceRes = await callWithText({
     call: async (req) => {
       replacedPath = req.file;
-      unlinkSync(req.file);
-      writeFileSync(req.file, "replacement file", { mode: 0o600 });
+      // Create both files before the rename so the filesystem cannot reuse the payload inode.
+      const replacement = `${req.file}.new`;
+      writeFileSync(replacement, "replacement file", { mode: 0o600, flag: "wx" });
+      renameSync(replacement, req.file);
       return { error: "busy" };
     },
     execFn: execNode,

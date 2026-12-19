@@ -435,7 +435,7 @@ test("editor panel refresh clears errors and preserves the composer and unsaved 
 });
 
 // A private Neovim with the real tenant_editor Lua modules, behind the panel's restart action.
-async function restartEditor(t) {
+async function restartEditor(t, { scratch = false } = {}) {
   const nvim = process.env.TENANT_EDITOR_TEST_NVIM || "nvim";
   try { execFileSync(nvim, ["--version"]); } catch { return null; }
   const panel = await setupPanel(t);
@@ -443,7 +443,16 @@ async function restartEditor(t) {
   const socket = join(base, `${key}.sock`);
   const env = { PATH: process.env.PATH, HOME: base, XDG_RUNTIME_DIR: base, TENANT_EDITOR_KEY: key };
   const lua = new URL("../nvim", import.meta.url).pathname;
-  const args = ["--headless", "--clean", "-n", "--listen", socket, "--cmd", `set rtp^=${lua}`, join(base, "note")];
+  const args = ["--headless", "--clean", "-n", "--listen", socket];
+  if (scratch) {
+    env.XDG_STATE_HOME = base;
+    env.TENANT_EDITOR_STATE = join(base, "state.json");
+    env.TENANT_EDITOR_SCRATCH = join(base, "scratch-alpha.md");
+    env.TENANT_EDITOR_FEATURES = JSON.stringify({ lazyvim: false });
+    args.push("-u", join(lua, "init.lua"));
+  } else {
+    args.push("--cmd", `set rtp^=${lua}`, join(base, "note"));
+  }
   const child = spawn(nvim, args, { env, cwd: base, stdio: "ignore" });
   t.after(() => { if (child.exitCode === null) child.kill(); });
   await until(() => existsSync(socket), { label: "private Neovim" });
@@ -468,8 +477,28 @@ async function restartEditor(t) {
     click("editor-side-restart");
     await until(() => sideCopy.editor.notice !== before || child.exitCode !== null, { timeoutMs: 6000, label });
   }
-  return { child, commands, expr, send, restart };
+  return { child, commands, expr, send, restart, nvim, env };
 }
+
+test("editor panel restart saves a single scratch window", async (t) => {
+  const editor = await restartEditor(t, { scratch: true });
+  if (!editor) return t.skip("no Neovim");
+  const { child, expr, restart, nvim, env } = editor;
+  assert.equal(expr("expand('%:p')"), env.TENANT_EDITOR_SCRATCH);
+  assert.equal(expr("winnr('$')"), "1");
+  assert.equal(expr("exists('#tenant_editor_scratch#QuitPre')"), "1");
+  await restart("scratch restart");
+  await until(() => child.exitCode !== null, { timeoutMs: 6000, label: "scratch quit" });
+  assert.equal(child.exitCode, 0);
+
+  // Restore the saved layout without the plugin opening its own start page.
+  const session = join(env.XDG_STATE_HOME, "tenant-herdr-nvim", "sessions", `${env.TENANT_EDITOR_KEY}.vim`);
+  const restored = execFileSync(nvim, [
+    "--headless", "--clean", "-n", "-S", session,
+    '+lua io.write(vim.fn.expand("%:p"), "\\n", #vim.api.nvim_list_wins())', "+qa",
+  ], { env, cwd: env.HOME, encoding: "utf8", timeout: 3000 });
+  assert.equal(restored, `${env.TENANT_EDITOR_SCRATCH}\n1`);
+});
 
 test("editor panel restart refuses unsaved files and quits normally after saving", async (t) => {
   const editor = await restartEditor(t);

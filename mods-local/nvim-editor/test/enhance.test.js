@@ -2960,9 +2960,9 @@ test("Findings 8, 10 & Item 11: space-scoped start errors, final Packet line cla
   const f10SE = "<<<ENHANCE_SNIPPET_END_f10>>>";
   const f10PB = "<<<ENHANCE_PACKET_BEGIN_f10>>>";
   const f10PE = "<<<ENHANCE_PACKET_END_f10>>>";
-  // Earlier bullet mentions f10PrefPath, body is <= 20,000 chars before Packet line (so parseMediumAnswer accepts it),
-  // and appending `Packet: <altPath>` pushes it past 20,000 chars so ensureFinalPacketLine clamps the body cleanly!
-  const f10Body = `- Earlier bullet referencing ${f10PrefPath}\n${"b".repeat(19_850)}`;
+  // Fill the limit regardless of the temp path. Only the final Packet line should force a clamp.
+  const f10Prefix = `- Earlier bullet referencing ${f10PrefPath}\n`;
+  const f10Body = f10Prefix + "b".repeat(20_000 - Array.from(f10Prefix).length);
   writeFileSync(
     join(f10Dir, "result.txt"),
     `ROLE: scout\n${f10SB}\n${f10Body}\n${f10SE}\n${f10PB}\n# F10 packet\n${f10PE}\n`,

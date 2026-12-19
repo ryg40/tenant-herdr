@@ -413,7 +413,7 @@ export function render(copy) {
     .when(Number.isSafeInteger(editor.outdated?.pid) && editor.outdated.pid > 0, (el) => el.child(
       h_flex().flex_none().mx(padX).mt(5).child(actionButton({
         id: "editor-side-restart", label: "Restart editor", t, hairline,
-        tip: "Quit only if all files are saved. The next use starts the updated editor.",
+        tip: "Quit only when the editor is idle with all files saved and no unsent marks. The next use starts the updated editor.",
         onClick: (cx) => runPanel(copy, cx, editor, "restart"),
       })),
     ))

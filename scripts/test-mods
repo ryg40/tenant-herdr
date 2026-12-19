@@ -7,8 +7,9 @@
          at any depth of the folder, outside node_modules. One generated entry module imports
          them all, and Node's module cache loads each file one time, also when test files
          import each other, so each test runs one time. A stub hc exits 1 unless a test puts
-         its own hc first on PATH. A folder that takes over five minutes fails, and the next
-         folder still runs. Then the script runs
+         its own hc first on PATH. The time limit is 15 minutes for nvim-editor and five minutes
+         for each other folder. A timeout fails that folder, but the next folder still runs.
+         Then the script runs
          scripts/check-upstream-forks.mjs: it fails when a shipped mod that a local mod copies
          changed since mods-local/UPSTREAM-BASES.json. When only one of these two files exists,
          the run fails; when neither exists (a small test tree), the guard is skipped.
@@ -70,7 +71,7 @@ def test_files(folder):
     return sorted(p for p in folder.rglob("*.test.js") if "node_modules" not in p.relative_to(folder).parts)
 
 
-def unit(scratch, timeout=300):
+def unit(scratch, timeout=None):
     totals = {key: 0 for key in COUNTS}
     failed, unknown = [], []
     for folder in folders(MODS):
@@ -79,6 +80,8 @@ def unit(scratch, timeout=300):
         if not paths:
             print(f"--   {name}: no tests")
             continue
+        # The editor integration tests start many runner processes, especially slow on macOS CI.
+        limit = timeout if timeout is not None else (900 if name == "nvim-editor" else 300)
         base = scratch / "unit" / name
         env = scratch_env(base)
         # Even `hc get` can start a core. Tests that need a reply put their own hc first.
@@ -94,7 +97,7 @@ def unit(scratch, timeout=300):
         with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, start_new_session=True) as child:
             try:
-                output, _ = child.communicate(timeout=timeout)
+                output, _ = child.communicate(timeout=limit)
             except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
                 try:
                     if hasattr(os, "killpg"):
@@ -107,7 +110,7 @@ def unit(scratch, timeout=300):
                     raise
                 failed.append(name)
                 unknown.append(name)
-                print(f"FAIL {name}: timed out after {timeout} seconds", flush=True)
+                print(f"FAIL {name}: timed out after {limit} seconds", flush=True)
                 if exc.output:
                     print((exc.output.decode(errors="replace") if isinstance(exc.output, bytes) else exc.output).rstrip())
                 continue

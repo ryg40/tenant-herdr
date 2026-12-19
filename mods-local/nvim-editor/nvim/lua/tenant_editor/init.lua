@@ -86,6 +86,12 @@ function M.setup()
   if file == "" or inside_the_editor(key) then return end
   M.started = true
 
+  -- The editor terminal has no shell to resume a suspended Neovim client.
+  vim.keymap.set({ "n", "x", "s", "o" }, "<C-z>", function()
+    M.warn("Ctrl-Z is off. Use u in Normal mode to undo.")
+    return "" -- Consume only Ctrl-Z, not a pending operator.
+  end, { expr = true })
+
   start("state", vim.fn.fnamemodify(file, ":p"), key)
   start("rpc", M, key)
   start("chrome")

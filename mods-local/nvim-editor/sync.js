@@ -1480,7 +1480,7 @@ class Controller {
     if (restart && (address !== terminal || !peer?.outdated || peer.pid !== pid)) return;
     if (reply.error) {
       if (restart) {
-        peer.refused = true;
+        peer.refused = reply.error === BUSY ? RESTART_REASONS.get("4") : true;
         this.show(current);
         return;
       }
@@ -1495,13 +1495,16 @@ class Controller {
     // mode without a pending register, operator or typeahead counts as idle.
     // A count or a key prefix blocks the request until the next key or timeout.
     // The marks check runs a second time only to return its refusal code.
+    // Older scratch guards recognize :qa via CmdlineLeave. Run it synchronously
+    // without mappings; a bare execute('qa') makes QuitPre add a guard split
+    // that VimLeavePre saves. A refused quit leaves all guards in place.
     let refusal = null;
     if (Number.isSafeInteger(pid) && pid > 0) {
       const marks = `luaeval('${MARKS_CHECK}')`;
       const expr = `getpid() != ${pid} || $TENANT_EDITOR_KEY !=# '${key}' ? 0`
         + " : mode(1) !=# 'n' || state() =~# '[mo]' ? 4"
         + " : !empty(getbufinfo({'bufmodified': 1})) ? 2"
-        + ` : ${marks} != 0 ? ${marks} : execute('qa')`;
+        + ` : ${marks} != 0 ? ${marks} : execute("normal! :qa\\<CR>")`;
       const result = await exec(this.nvim ?? "nvim", ["--server", this.socketOf(key), "--remote-expr", expr],
         { timeout: RPC_TIMEOUT_MS }).catch(() => null);
       const code = result?.stdout?.trim();
