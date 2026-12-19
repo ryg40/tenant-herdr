@@ -8,13 +8,24 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const MODS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const REPO = path.resolve(MODS, "..");
 const SID = "7b8f4a21-3d19-4c6e-8b5a-91d2e3f4a501";
 const NEXT_SID = "c0a1f6d2-52b7-4e0f-9c3d-5f6e7a8b9c02";
+
+// Run the Python launcher and load the reader's modules before the first timed list. The empty
+// scratch home has no sessions. Each bridge still verifies its own files with the real reader.
+let python;
+function prepareReader(home) {
+  const interpreter = execFileSync("python3", ["-I", "-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim();
+  execFileSync(interpreter, ["-I", path.join(home, "mods/_lib/chat_read.py"), "--agent", "claude", "--claude-id", SID, "--verify-only"], {
+    env: { HOME: home },
+  });
+  return interpreter;
+}
 
 // The bin folder of the fake `hc` with this shell text, or with no `hc` when it is null.
 function layout(t, hcText) {
@@ -25,6 +36,8 @@ function layout(t, hcText) {
   }
   const bin = path.join(home, "bin");
   fs.mkdirSync(bin);
+  python ??= prepareReader(home);
+  fs.symlinkSync(python, path.join(bin, "python3"));
   if (hcText !== null) fs.writeFileSync(path.join(bin, "hc"), `#!/bin/sh\n${hcText}\n`, { mode: 0o755 });
   return { home, bin };
 }
