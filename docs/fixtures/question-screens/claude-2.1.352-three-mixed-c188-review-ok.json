@@ -1,0 +1,100 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.352",
+  "columns": 188,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.352 screen (hc read --json --lines 0), full-screen mode, 188 columns, 2026-12-17. Three questions with a multi-select question in the middle, the Review step.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red",
+            "description": "Warm primary"
+          },
+          {
+            "label": "Blue",
+            "description": "Cool primary"
+          }
+        ]
+      },
+      {
+        "question": "Pick sizes?",
+        "header": "Sizes",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Small",
+            "description": "Compact"
+          },
+          {
+            "label": "Medium",
+            "description": "Standard"
+          },
+          {
+            "label": "Large",
+            "description": "Spacious"
+          }
+        ]
+      },
+      {
+        "question": "Pick a shape?",
+        "header": "Shape",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Square",
+            "description": "Four equal sides"
+          },
+          {
+            "label": "Round",
+            "description": "Smooth circle"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    [
+      0,
+      2
+    ],
+    1
+  ],
+  "keys": [
+    "2",
+    "1",
+    "3",
+    "tab",
+    "2",
+    "enter"
+  ],
+  "step": {
+    "kind": "review",
+    "picks": [
+      1,
+      [
+        0,
+        2
+      ],
+      1
+    ]
+  },
+  "form": {
+    "name": "claude-2.1.352-three-mixed-c188",
+    "index": 5,
+    "count": 6
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  Ask  Color ✔   Sizes ✔   Shape ✔   Submit\n\n  Color:  Blue\n  Sizes:  Small, Large\n  Shape:  Round\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"
+  }
+}

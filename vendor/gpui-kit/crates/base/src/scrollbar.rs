@@ -3261,9 +3261,10 @@ mod tests {
                             painted.get().origin.x + grab
                         };
                         let expected = if vertical { position.y } else { position.x };
+                        // HERDR: omit geometry values from assertion message (CodeQL rust/cleartext-logging).
                         assert!(
                             (actual - expected).abs() < px(0.1),
-                            "touch={touch} vertical={vertical} delta={delta}: painted grab {actual:?}, pointer {expected:?}"
+                            "painted thumb grab point must track the pointer"
                         );
                     }
                     // Release contains a final displacement without an intervening move.

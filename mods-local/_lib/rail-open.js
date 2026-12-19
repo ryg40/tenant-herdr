@@ -30,10 +30,36 @@ export const OPEN_MAX_AGE_MS = 10_000;
 const ID = /^[0-9a-z]{1,16}-[0-9a-z]{1,16}$/;
 /** The most characters of a block id in a request. */
 const BLOCK_CHARS = 200;
+const ARTIFACT_SLUG = /^[A-Za-z0-9_-]{32}$/;
+const WALKR_SESSION_ID = /^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}$/;
+const MACHINE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
-/** A new request at `now` for the layout block `block`: `{ id, at, block }`, with a random id. */
-export function newRequest(now, block, random = Math.random) {
-  return { id: `${Math.floor(now).toString(36)}-${Math.floor(random() * 2 ** 40).toString(36)}`, at: now, block };
+// Optional item target on an open request (from a signal toast click): either an artifact slug
+// `{ slug }` or a Walkr session `{ id, feedback, machine }`. Invalid values are dropped (null).
+function itemOf(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) return undefined;
+  if (typeof value.slug === "string" && ARTIFACT_SLUG.test(value.slug) && Object.keys(value).length === 1) {
+    return { slug: value.slug };
+  }
+  if (typeof value.id === "string" && WALKR_SESSION_ID.test(value.id)) {
+    const feedback = value.feedback === true;
+    if (value.feedback !== undefined && typeof value.feedback !== "boolean") return undefined;
+    const rawMachine = value.machine;
+    const machine = rawMachine === undefined || rawMachine === null ? null
+      : (typeof rawMachine === "string" && MACHINE_NAME.test(rawMachine) ? rawMachine : undefined);
+    if (machine === undefined) return undefined;
+    return { id: value.id, feedback, machine };
+  }
+  return undefined;
+}
+
+/** A new request at `now` for the layout block `block`: `{ id, at, block, item? }`, with a random id. */
+export function newRequest(now, block, random = Math.random, item = undefined) {
+  const req = { id: `${Math.floor(now).toString(36)}-${Math.floor(random() * 2 ** 40).toString(36)}`, at: now, block };
+  const cleanItem = itemOf(item);
+  if (cleanItem) req.item = cleanItem;
+  return req;
 }
 
 // The request in a shared value, or null when the value has no request form.
@@ -42,7 +68,9 @@ function requestOf(value) {
   const { id, at, block } = value;
   if (typeof id !== "string" || !ID.test(id) || typeof at !== "number" || !Number.isFinite(at)) return null;
   if (typeof block !== "string" || !block || block.length > BLOCK_CHARS) return null;
-  return { id, at, block };
+  const item = itemOf(value.item);
+  if (item === undefined) return null;
+  return item ? { id, at, block, item } : { id, at, block };
 }
 
 /**
@@ -106,7 +134,7 @@ export function takeRequest(value, now, requests, owners, plan) {
   if (requests.mounted.has(request.id)) return drop("taken");
   if (requestState(value, now, requests.startedAt) !== "fresh") return drop("stale");
   if (count > 1) return drop("twins");
-  const planned = plan();
+  const planned = plan(request.item ?? null);
   if (!planned || planned.wait) return { state: "wait", clear: false, target: null };
   const target = planned.target ?? null;
   requests.taken.add(request.id);

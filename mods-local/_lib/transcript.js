@@ -360,19 +360,33 @@ function applyQuestionResult(question, { toolUseResult = null, details = null, i
 // A Pi prompt without text adds no public turn. Only items after that prompt can be live
 // while the displayed turn still carries the earlier reply.
 const PI_HIDDEN_PROMPT_START = new WeakMap();
+// A Claude Code Stop hook block continues the finished turn without a new user turn. Only items
+// from later assistant work after that block can be live while the earlier reply stays on the turn.
+const CLAUDE_STOP_HOOK_START = new WeakMap();
+const CLAUDE_FINAL_STOP_REASONS = new Set(["end_turn", "max_tokens", "stop_sequence", "refusal"]);
+
+function isClaudeStopHookFeedback(d) {
+  if (!d || d.isSidechain || !d.isMeta) return false;
+  if (d.hookFeedback && typeof d.hookFeedback === "object" && d.hookFeedback.event === "Stop") return true;
+  if (d.rowSource !== undefined && d.rowSource !== "hook") return false;
+  const msg = d.message;
+  if (!msg || typeof msg !== "object" || msg.role !== "user") return false;
+  return typeof msg.content === "string" && msg.content.trimStart().startsWith("Stop hook feedback:");
+}
 
 /**
  * The active (last) turn of `turns` when it is still open for live tool calls and questions,
- * or null. A finished turn stays closed unless a hidden Pi prompt follows its reply. In that
- * case only the items after the prompt are in the returned view. An interrupted notice is closed.
- * Other notices are open only for their own items; this never walks back to an earlier turn.
+ * or null. A finished turn stays closed unless a hidden Pi prompt or later Claude Code assistant
+ * work after a Stop hook block follows its reply. In that case only the items after that boundary
+ * are in the returned view. An interrupted notice is closed. Other notices are open only for their
+ * own items; this never walks back to an earlier turn.
  */
 export function activeOpenTurn(turns) {
   if (!Array.isArray(turns) || turns.length === 0) return null;
   const lastTurn = turns[turns.length - 1];
   if (!lastTurn || lastTurn.notice === INTERRUPTED_NOTICE) return null;
   if (!lastTurn.reply) return lastTurn;
-  const start = PI_HIDDEN_PROMPT_START.get(lastTurn);
+  const start = PI_HIDDEN_PROMPT_START.get(lastTurn) ?? CLAUDE_STOP_HOOK_START.get(lastTurn);
   return start === undefined ? null : { ...lastTurn, items: lastTurn.items.slice(start) };
 }
 
@@ -1023,6 +1037,7 @@ export class TranscriptParser {
     this.writeById = new Map();
     this.toolTurnById = new Map();
     this.claudeMessages = new Map();
+    this.claudeStopHookPending = null;
     this.piMessages = new Map();
     this.piFinishedTurn = null;
     this.agyOpenCalls = [];
@@ -1149,6 +1164,7 @@ export class TranscriptParser {
   }
 
   pushNoticeTurn(notice, ts) {
+    this.claudeStopHookPending = null;
     const turn = {
       id: this.nextTurnId++,
       user: null,
@@ -1179,6 +1195,7 @@ export class TranscriptParser {
   // `claude`: a user entry of Claude Code. The text inside its paste envelope goes to
   // `pastedUser` (a candidate, see claudePastedText), apart from `user` and `rawUser`.
   startUserTurn(text, ts, { claude = false } = {}) {
+    this.claudeStopHookPending = null;
     // Claude Code writes the end of a background task as a user entry; the owner did not type it.
     if (/^\s*<task-notification>/.test(text)) return this.pushNoticeTurn("Background task ended", ts);
     const hcFrom = parseHcSender(text);
@@ -1613,10 +1630,22 @@ export class TranscriptParser {
     // Known metadata/system entry types in Claude Code or Pi: ignore without error.
   }
 
+  noteClaudeStopHookBlock() {
+    const turn = this.turns.at(-1);
+    if (!turn || turn.notice === INTERRUPTED_NOTICE || !turn.reply) return;
+    if (this.claudeStopHookPending?.turn === turn) return;
+    this.claudeStopHookPending = { turn, start: turn.items.length };
+  }
+
   consumeClaudeAttachment(d) {
     if (d.isSidechain) return;
     const a = d.attachment;
-    if (!a || typeof a !== "object" || a.type !== "queued_command") return;
+    if (!a || typeof a !== "object") return;
+    if (a.type === "hook_blocking_error" && a.hookEvent === "Stop") {
+      this.noteClaudeStopHookBlock();
+      return;
+    }
+    if (a.type !== "queued_command") return;
     const originKind = a.origin && typeof a.origin === "object" ? a.origin.kind : "human";
     if (originKind !== undefined && originKind !== "human") return;
     const text = typeof a.prompt === "string" ? a.prompt.trim() : "";
@@ -1630,7 +1659,11 @@ export class TranscriptParser {
 
   consumeClaudeUser(d, line) {
     this.openNoIdAttempt = null;
-    if (d.isSidechain || d.isMeta) return;
+    if (d.isSidechain) return;
+    if (d.isMeta) {
+      if (isClaudeStopHookFeedback(d)) this.noteClaudeStopHookBlock();
+      return;
+    }
     const ts = parseTimestamp(d.timestamp);
     this.noteSessionTime(ts);
     if (d.isCompactSummary) {
@@ -1807,6 +1840,7 @@ export class TranscriptParser {
     }
 
     const isToolStop = msg.stop_reason === "tool_use" || acc.hasToolUse;
+    const isFinalStop = !isToolStop && !isFailedStop && CLAUDE_FINAL_STOP_REASONS.has(msg.stop_reason);
     let reply = null;
     if (isToolStop || isFailedStop) {
       if (msgId && turn.replyMsgId === msgId) {
@@ -1816,13 +1850,25 @@ export class TranscriptParser {
         turn.finalReplyItemKey = null;
         this.syncTurnBlockCount(turn);
       }
+      if (!isFailedStop && this.claudeStopHookPending?.turn === turn) {
+        CLAUDE_STOP_HOOK_START.set(turn, this.claudeStopHookPending.start);
+        this.claudeStopHookPending = null;
+      }
     } else if (acc.texts.length > 0) {
       reply = acc.texts.join("\n\n");
       turn.reply = reply;
       turn.replyMsgId = msgId;
       // Only an explicit stop proves a reply. Keep its position even when it spans several items.
       turn.finalReplyItemKey = msg.stop_reason === "end_turn" ? acc.lastTextKey : null;
+      CLAUDE_STOP_HOOK_START.delete(turn);
+      if (this.claudeStopHookPending?.turn === turn) this.claudeStopHookPending = null;
       this.syncTurnBlockCount(turn);
+    } else if (isFinalStop) {
+      CLAUDE_STOP_HOOK_START.delete(turn);
+      if (this.claudeStopHookPending?.turn === turn) this.claudeStopHookPending = null;
+    } else if (turn.items.length > firstItem && this.claudeStopHookPending?.turn === turn) {
+      CLAUDE_STOP_HOOK_START.set(turn, this.claudeStopHookPending.start);
+      this.claudeStopHookPending = null;
     }
     this.noteNoIdRecord(turn, msgId, msg.stop_reason, firstItem, reply);
   }

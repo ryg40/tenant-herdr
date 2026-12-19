@@ -10,8 +10,9 @@ import {
 } from "../target.js";
 import { isDeepStrictEqual } from "node:util";
 import {
-  deliverQuestionAnswers, questionFormSupported, questionKeyCondition, questionKeysForSubmission,
-  questionScreensBeforeKeys, readQuestionScreen, verifyQuestionScreenRead,
+  QUESTION_SCROLL_BOTTOM_KEY, deliverQuestionAnswers, isScreenReasonCode, questionFormSupported,
+  questionKeyCondition, questionKeysForSubmission, questionScreensBeforeKeys, readQuestionScreen,
+  sendQuestionScrollBottomKey, verifyQuestionScreenRead,
 } from "../../_lib/question-keys.js";
 import { readTerminal } from "../../_lib/stop.js";
 import { newestUnansweredToolCall } from "../../_lib/transcript.js";
@@ -62,6 +63,14 @@ export const NOT_BLOCKED_REASON = "the agent is not blocked";
 export const OTHER_BLOCK_REASON = "the agent waits for something other than a question";
 export const UNREAD_LINES_REASON = "the session has lines that the stream did not read yet";
 export const SCREEN_REASON = "the terminal does not show the question as expected";
+export const SCREEN_SCROLLED_REASON = "The terminal view is scrolled up. Scroll it to the bottom, then send again.";
+export const SCREEN_CURSOR_MOVED_REASON = "The cursor in the terminal is not on option 1. Move it back, then send again.";
+export const SCREEN_OTHER_MODIFIED_REASON = "A typed answer is open in the terminal.";
+export const SCREEN_TRANSCRIPT_OPEN_REASON = "The transcript view (ctrl+o) is open in the terminal.";
+export const SCREEN_REVIEW_ACTIVE_REASON = "The terminal dialog is already at the Submit step.";
+export const SCREEN_CHECKED_BOX_REASON = "A box is already checked in the terminal.";
+export const SCREEN_PAST_START_REASON = "The terminal dialog is past its start.";
+export const SCREEN_UNREADABLE_REASON = "Could not read the terminal screen.";
 export const KEY_CHANGED_REASON = "the agent changed before the key went";
 export const HC_KEYS_REASON = "hc cannot check the key conditions";
 export const CORE_KEYS_REASON = "the core cannot check the key conditions";
@@ -89,7 +98,47 @@ const CORE_REASONS = new Map([
 // counts it as a refusal on this machine.
 const MAY_HAVE_TYPED = new Set(["unavailable"]);
 
-const refused = (reason) => ({ result: "refused", reason });
+const SCREEN_REASON_MAP = Object.freeze({
+  screen_scrolled: SCREEN_SCROLLED_REASON,
+  screen_cursor_moved: SCREEN_CURSOR_MOVED_REASON,
+  screen_other_modified: SCREEN_OTHER_MODIFIED_REASON,
+  screen_transcript_open: SCREEN_TRANSCRIPT_OPEN_REASON,
+  screen_review_active: SCREEN_REVIEW_ACTIVE_REASON,
+  screen_checked_box: SCREEN_CHECKED_BOX_REASON,
+  screen_question_answered: SCREEN_PAST_START_REASON,
+  screen_wrong_question: SCREEN_PAST_START_REASON,
+  screen_unreadable: SCREEN_UNREADABLE_REASON,
+  screen_invalid_json: SCREEN_UNREADABLE_REASON,
+  screen_incomplete: SCREEN_UNREADABLE_REASON,
+  screen_not_exact: SCREEN_UNREADABLE_REASON,
+  screen_empty: SCREEN_UNREADABLE_REASON,
+  screen_control_chars: SCREEN_UNREADABLE_REASON,
+  screen_read_error: SCREEN_UNREADABLE_REASON,
+});
+
+/** Plain refusal sentence for a fixed `verifyQuestionScreenRead` reason code; never includes screen text. */
+export function screenRefusalReason(code) {
+  return (typeof code === "string" && Object.hasOwn(SCREEN_REASON_MAP, code))
+    ? SCREEN_REASON_MAP[code]
+    : SCREEN_REASON;
+}
+
+const safeScreenCode = (code) => (isScreenReasonCode(code) ? code : "screen_unrecognized");
+const LOG_STEP_KINDS = new Set(["question", "toggled", "review", "pi_single_multi_submit"]);
+function logScreenFailure(log, { address, keyIndex, stepKind, code, recovered }) {
+  if (typeof log !== "function") return;
+  const safeAddr = String(address ?? "").replace(/[^\w./:-]/g, "") || "unknown";
+  const safeStep = LOG_STEP_KINDS.has(stepKind) ? stepKind : "unknown";
+  const safeCode = safeScreenCode(code);
+  const safeKey = Number.isInteger(keyIndex) && keyIndex >= 0 ? keyIndex : 0;
+  log(`chat-bridge: question.answer screen check failed terminal=${safeAddr} key=${safeKey} step=${safeStep} code=${safeCode} recovered=${Boolean(recovered)}`);
+}
+
+const refused = (reason, reasonCode = null) => (
+  typeof reasonCode === "string" && reasonCode
+    ? { result: "refused", reason, reason_code: reasonCode }
+    : { result: "refused", reason }
+);
 const sameFile = (a, b) => a.path === b.path && a.fileId === b.fileId;
 
 /**
@@ -158,17 +207,17 @@ const remoteTakes = (fresh, agent) => chatTarget(appTerminal(fresh)).agent === a
 
 export function streamHandlers({
   stream, hcFn, execFn = exec, sleep = sleepMs, now = () => performance.now(), answerWaitMs = ANSWER_WAIT_MS,
-  claimFolder = defaultClaimFolder(), remote = false,
+  claimFolder = defaultClaimFolder(), remote = false, log = (line) => console.error(line),
 }) {
   const rejectRemote = (bound, agent) => (remoteDisallowed(stream, bound, remote, agent) ? refused(OTHER_MACHINE_REASON) : null);
   return {
     "prompt.send": (command, signal, bound) => rejectRemote(bound) ?? sendPrompt(command, { signal, stream, hcFn, bound }),
     "turn.stop": (command, signal, bound) => rejectRemote(bound) ?? stopAgent({ signal, stream, hcFn, bound }),
     "question.answer": (command, signal, bound) => rejectRemote(bound) ?? answerQuestion(command, {
-      signal, stream, hcFn, execFn, bound, sleep, now, answerWaitMs, claimFolder,
+      signal, stream, hcFn, execFn, bound, sleep, now, answerWaitMs, claimFolder, log,
     }),
     "request.respond": (command, signal, bound) => rejectRemote(bound, respondAgent(stream, command?.request_id)) ?? respondRequest(command, {
-      signal, stream, hcFn, execFn, bound, sleep, now, answerWaitMs, claimFolder,
+      signal, stream, hcFn, execFn, bound, sleep, now, answerWaitMs, claimFolder, log,
     }),
   };
 }
@@ -395,19 +444,21 @@ const GUARD_REASONS = {
   unproven_harness: TERMINAL_FORM_REASON, unproven_form: TERMINAL_FORM_REASON,
 };
 
+// Refusals of the core before the first key (hc keys --help: no key goes out in each of them).
+const CORE_KEY_REFUSALS = {
+  status_mismatch: KEY_CHANGED_REASON, usage: HC_KEYS_REASON, needs_update: CORE_KEYS_REASON,
+  draft_held: DRAFT_HELD_REASON, invalid_params: CORE_REFUSED_KEYS_REASON,
+};
+
 // The refusal for an answer that `deliverQuestionAnswers` did not send, when it proves that no key
 // went out; else null.
 function keysRefusal(outcome) {
   if (outcome.stoppedMidSequence || (outcome.sentCount ?? 0) > 0) return null;
-  // No `hc keys` ran: the guard of question-keys.js or the screen check at the start said no.
-  if (outcome.screenCheckFailed) return SCREEN_REASON;
+  // No answer key went out: the guard of question-keys.js or the screen check at the start said no.
+  if (outcome.screenCheckFailed) return screenRefusalReason(outcome.reason);
+  if (outcome.scrollRecoveryFailed) return CORE_KEY_REFUSALS[outcome.reason] ?? SCREEN_SCROLLED_REASON;
   if (outcome.keys === undefined) return GUARD_REASONS[outcome.reason] ?? NO_OPEN_QUESTION_REASON;
-  // Refusals of the core before the first key (hc keys --help: no key goes out in each of them).
-  const reasons = {
-    status_mismatch: KEY_CHANGED_REASON, usage: HC_KEYS_REASON, needs_update: CORE_KEYS_REASON,
-    draft_held: DRAFT_HELD_REASON, invalid_params: CORE_REFUSED_KEYS_REASON,
-  };
-  return reasons[outcome.reason] ?? null;
+  return CORE_KEY_REFUSALS[outcome.reason] ?? null;
 }
 
 // The receipt of one `hc keys` that went: exit 0 and the JSON object of terminal.keys of the core,
@@ -439,7 +490,7 @@ function terminalRefusal(fresh, { bound, condition }) {
 }
 
 async function answerQuestion({ item, answers }, ctx, request = null) {
-  const { signal, stream, hcFn, bound, sleep, now, claimFolder } = ctx;
+  const { signal, stream, hcFn, bound, sleep, now, claimFolder, log } = ctx;
   if (typeof item !== "string" || item === "") return refused(NO_ITEM_REASON);
   if (!Array.isArray(answers) || answers.length === 0) return refused(NO_ANSWERS_REASON);
   const reason = boundRefusal(stream, bound, OTHER_PROCESS_REASON);
@@ -465,6 +516,8 @@ async function answerQuestion({ item, answers }, ctx, request = null) {
   const seen = {};
   // The reason of the last check that stopped a key: no key went out then.
   let stoppedBy = null;
+  let screenFailure = null;
+  let recoveredScroll = false;
   let claim = null;
 
   // The checks of the session file and of the stream, directly before the claim and before each key:
@@ -490,18 +543,82 @@ async function answerQuestion({ item, answers }, ctx, request = null) {
     claim = taken.claim;
     const fresh = chatTarget(appTerminal(seen.fresh));
     let index = 0;
-    // Before each key: a new read of the terminal, the screen of that step, then the last checks.
-    const beforeKey = async (key) => {
-      if (key !== keys[index]) return SCREEN_REASON;
+    // Checks terminal, claim, and stream right before sending the single ctrl+end scroll-recovery key.
+    const guardScrollKey = async () => {
+      if (recoveredScroll) return SCREEN_SCROLLED_REASON;
       const why = terminalRefusal(await readTerminal(hcFn, address), { bound, condition });
       if (why) return why;
-      let shown = false;
-      for (let attempt = 0; attempt < SCREEN_TRIES && !shown; attempt += 1) {
+      if (!claim.held()) return ANSWER_SENT_REASON;
+      const last = await streamRefusal();
+      if (last) return last;
+      return claim.held() ? null : ANSWER_SENT_REASON;
+    };
+    const scrollHcFn = async (args) => {
+      if (args[0] !== "keys" || args.at(-1) !== QUESTION_SCROLL_BOTTOM_KEY) {
+        return { code: 6, stdout: "", stderr: "" };
+      }
+      const why = await guardScrollKey();
+      if (why) {
+        stoppedBy = why;
+        return { code: 10, stdout: "", stderr: "" };
+      }
+      recoveredScroll = true;
+      const res = await hcFn(args);
+      return res?.code === 0 && !keyReceipt(res) ? { code: 1, stdout: "", stderr: "" } : res;
+    };
+    // Before each key: a new read of the terminal, the screen of that step, then the last checks.
+    const beforeKey = async (key) => {
+      if (key !== keys[index]) {
+        screenFailure = { code: "screen_unrecognized", keyIndex: index, stepKind: screens[index]?.kind, recovered: recoveredScroll };
+        return SCREEN_REASON;
+      }
+      const why = terminalRefusal(await readTerminal(hcFn, address), { bound, condition });
+      if (why) return why;
+      const step = screens[index];
+      let verdict = null;
+      for (let attempt = 0; attempt < SCREEN_TRIES; attempt += 1) {
         if (attempt > 0) await sleep(SCREEN_RETRY_MS);
         const screenRead = await readQuestionScreen({ address, hcFn });
-        shown = verifyQuestionScreenRead({ ...form, screenRead, step: screens[index] }).ok;
+        verdict = verifyQuestionScreenRead({ ...form, screenRead, step });
+        if (verdict.ok) break;
+        if (verdict.reason === "screen_scrolled" && index === 0 && !recoveredScroll && target.agent === "claude") {
+          break;
+        }
       }
-      if (!shown) return SCREEN_REASON;
+      if (!verdict?.ok && verdict?.reason === "screen_scrolled" && index === 0 && !recoveredScroll && target.agent === "claude") {
+        // Recover once from a scrolled-up fullscreen viewport when every dialog row is in place.
+        const scrollWhy = await guardScrollKey();
+        if (scrollWhy) return scrollWhy;
+        recoveredScroll = true;
+        const scrollRes = await sendQuestionScrollBottomKey({
+          address,
+          condition,
+          hcFn: async (args) => {
+            const res = await hcFn(args);
+            return res?.code === 0 && !keyReceipt(res) ? { code: 1, stdout: "", stderr: "" } : res;
+          },
+        });
+        if (!scrollRes.ok) {
+          const coreWhy = CORE_KEY_REFUSALS[scrollRes.reason];
+          if (coreWhy) return coreWhy;
+          screenFailure = { code: "screen_scrolled", keyIndex: index, stepKind: step?.kind, recovered: true };
+          return SCREEN_SCROLLED_REASON;
+        }
+        const afterWhy = terminalRefusal(await readTerminal(hcFn, address), { bound, condition });
+        if (afterWhy) return afterWhy;
+        verdict = null;
+        for (let attempt = 0; attempt < SCREEN_TRIES; attempt += 1) {
+          if (attempt > 0) await sleep(SCREEN_RETRY_MS);
+          const screenRead = await readQuestionScreen({ address, hcFn });
+          verdict = verifyQuestionScreenRead({ ...form, screenRead, step });
+          if (verdict.ok) break;
+        }
+      }
+      if (!verdict?.ok) {
+        const code = safeScreenCode(verdict?.reason);
+        screenFailure = { code, keyIndex: index, stepKind: step?.kind, recovered: recoveredScroll };
+        return screenRefusalReason(code);
+      }
       // Another answer took the claim over (after a long pause of this one): it sends the keys.
       if (!claim.held()) return ANSWER_SENT_REASON;
       const last = await streamRefusal();
@@ -520,6 +637,8 @@ async function answerQuestion({ item, answers }, ctx, request = null) {
       readFresh: async () => ({ target: fresh, verifiedSession: seen.checked, turns: session.reader.parser.turns }),
       sleepFn: sleep,
       stepDelayMs: KEY_STEP_MS,
+      scrollRetryDelayMs: SCREEN_RETRY_MS,
+      scrollHcFn,
       hcFn: async (args) => {
         if (args[0] !== "keys") return hcFn(args);
         // The core checks its conditions again as the key goes out.
@@ -544,13 +663,45 @@ async function answerQuestion({ item, answers }, ctx, request = null) {
   if (!result.delivered) return result;
   const delivered = result.delivered;
   if (!delivered.sent) {
+    if (!screenFailure) {
+      if (delivered.screenCheckFailed) {
+        screenFailure = {
+          code: safeScreenCode(delivered.reason),
+          keyIndex: 0,
+          stepKind: screens[0]?.kind,
+          recovered: Boolean(delivered.scrollAttempted || recoveredScroll),
+        };
+      } else if (delivered.scrollRecoveryFailed && !CORE_KEY_REFUSALS[delivered.reason]) {
+        screenFailure = {
+          code: "screen_scrolled",
+          keyIndex: 0,
+          stepKind: screens[0]?.kind,
+          recovered: true,
+        };
+      } else if ((delivered.sentCount ?? 0) > 0 && isScreenReasonCode(delivered.reason)) {
+        const failedStep = delivered.failedStep ?? 0;
+        screenFailure = {
+          code: safeScreenCode(delivered.reason),
+          keyIndex: failedStep,
+          stepKind: screens[failedStep]?.kind,
+          recovered: Boolean(recoveredScroll),
+        };
+      }
+    }
+    if (screenFailure) {
+      logScreenFailure(log, { address: target.address, ...screenFailure });
+    }
     const why = stoppedBy && (delivered.sentCount ?? 0) === 0 ? stoppedBy : keysRefusal(delivered);
     if (why) {
-      // No key went out: a later answer may try again.
+      // No answer key went out: a later answer may try again.
       claim?.release();
-      return refused(why);
+      return refused(why, screenFailure?.code ?? null);
     }
-    return { result: "unconfirmed", reason: (delivered.sentCount ?? 0) > 0 ? PARTWAY_REASON : NO_RECEIPT_REASON };
+    return {
+      result: "unconfirmed",
+      reason: (delivered.sentCount ?? 0) > 0 ? PARTWAY_REASON : NO_RECEIPT_REASON,
+      ...(screenFailure?.code ? { reason_code: screenFailure.code } : {}),
+    };
   }
   return waitForAnswer(ctx, item, callTurn);
 }

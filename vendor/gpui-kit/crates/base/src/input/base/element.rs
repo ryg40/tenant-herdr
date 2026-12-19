@@ -5759,13 +5759,14 @@ mod tests {
                         inset_from_text(&order, GutterColumn::LineNumbers, width);
                     let icon_from_text =
                         inset_from_text(&order, GutterColumn::FoldIcons, width) + icon_inset;
+                    // HERDR: omit geometry values from assertion messages (CodeQL rust/cleartext-logging).
                     assert!(
                         (number - number_from_text).abs() < px(0.01),
-                        "{side:?} gutter, {order:?}: the line number is {number:?} from the text"
+                        "line number inset must match gutter order"
                     );
                     assert!(
                         (icon - icon_from_text).abs() <= px(0.5),
-                        "{side:?} gutter, {order:?}: the fold icon is {icon:?} from the text"
+                        "fold icon inset must match gutter order"
                     );
                 }
             }
@@ -7042,13 +7043,13 @@ mod tests {
 
         let element = TextElement::new(editor.clone());
         let mut bounds = input_bounds;
-        let (carets, offset, _, _) =
+        let (carets, _, _, _) =
             element.layout_cursors(&layout, &mut bounds, scroll_size, false, false, cx);
         let caret = carets.first().expect("a caret").bounds;
+        // HERDR: omit geometry values from assertion message (CodeQL rust/cleartext-logging).
         assert!(
             caret.left() <= input_bounds.right() + px(1.),
-            "scrolling to the end ({offset:?}) leaves the caret at {caret:?} past {:?}",
-            input_bounds.right()
+            "scrolling to the end must reveal the caret inside the viewport"
         );
     }
 

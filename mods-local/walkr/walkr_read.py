@@ -127,7 +127,7 @@ TIME = re.compile(
     r"(\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})\Z"
 )
 # Every control character but newline and tab (Rust's `char::is_control`).
-CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 # The string fields of a row; a field of another type ends the read.
 ROW_TEXT = ("schema", "sessionId", "createdAt", "updatedAt", "status", "workflow", "title")
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)

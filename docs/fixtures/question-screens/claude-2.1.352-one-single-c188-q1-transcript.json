@@ -1,0 +1,50 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.352",
+  "columns": 188,
+  "origin": "The bottom lines of a real Claude Code 2.1.352 screen (hc read --json --lines 0), full-screen mode, 188 columns, 2026-12-17. Detailed transcript view (ctrl+o) is open while the Port question waits: the dialog is hidden behind the transcript and the footer names ctrl+o to toggle.",
+  "question": {
+    "questions": [
+      {
+        "question": "After the review and the main merge, port the visual summary page to the second host and push to the remote, so scheduled runs there get it too?",
+        "header": "Port",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Port and push (Recommended)",
+            "description": "Cherry-pick to /srv/apps/sample-kit, run the full check there, push to the remote. The helper and summary links point into the checkout."
+          },
+          {
+            "label": "Main host only",
+            "description": "Keep the change on the main branch. Scheduled runs on the second host keep the text page."
+          },
+          {
+            "label": "Defer",
+            "description": "Decide after you check the sample."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0
+  ],
+  "keys": [
+    "1"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": null,
+  "expect": {
+    "ok": false,
+    "code": "screen_transcript_open"
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "  Line 68\n  Line 69\n  Line 70\n────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  dialog waiting · Showing detailed transcript · ctrl+o to toggle · ↑/↓ to scroll · v to open in nano · ? for shortcuts"
+  }
+}

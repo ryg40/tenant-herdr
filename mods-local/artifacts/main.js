@@ -3,9 +3,25 @@
 // newest first. A mod shows no web page: each page opens in the system browser.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from "gpui-base";
-import { exec, home, theme, checking, layout, props, run, settings, setShared, shared } from "herdr";
+import { exec, home, notify, theme, checking, layout, props, run, settings, setShared, shared } from "herdr";
 import { FOLD_KEY, foldCommands, isFolded, railBlock } from "../_lib/fold.js";
 import { isHairline, HAIRLINE_SHAPES as S } from "../_lib/look.js";
+import { RAIL_RESIZE_KEY } from "../_lib/rail-resize.js";
+import {
+  OWNER_RAIL_SIBLINGS_KEY,
+  RAIL_DRAG_KEY,
+  SIGNAL_SETTINGS_KEY,
+  buildSignalNotifications,
+  createArrivalTracker,
+  isPanelLookingAt,
+  planStartPeek,
+  signalSettings,
+  stepRailPeek,
+} from "../_lib/rail-signal.js";
+import {
+  checkKey, claimPeek, currentPeek, deferPeek, finishAutomaticPeek, retryPeek, revealCheckedSignal,
+  savePeek, signalOpenFailed, takeSignalCheck, watchPeekDrag, waitingForRestore,
+} from "../_lib/rail-signal-host.js";
 
 /** The name of this mod in a layout block, and the height of its header: the height of the folded block. */
 const FOLD_MOD = "artifacts", FOLD_HEAD = 42;
@@ -18,7 +34,7 @@ const monoFont = () => {
   return "JetBrains Mono";
 };
 import { parseStatus, parseList, afterRead, shownRows, recentRows, listCases, rowCount, rowDetail, ROWS_KEY, ROW_CHOICES, RECENT_MS, commandFailure, rejection, missingProgram, openTarget, confirmClick, CONFIRM_MS, serverId, changedServer, nextRead, LIST_RETRY, runSteps, clean, MAX_ENTRIES, REASON_CHARS } from "./logic.js";
-import { NEW_KEY, SEEN_KEY, countNewPages, isPanelOpen, openPlan, sameSeen } from "./new-mark.js";
+import { NEW_KEY, SEEN_KEY, countNewPages, openPlan, sameSeen } from "./new-mark.js";
 import { OPEN_KEYS, blockOwners, mountRequests, ownBlock, takeRequest } from "../_lib/rail-open.js";
 
 /** Minimum interval in ms between repeated publishes of an unchanged `artifacts.new` count. */
@@ -76,9 +92,9 @@ export default class Artifacts extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
     this.input = InputState.new({ placeholder: "Filter by title or repo" });
-    this.input.on("change", (_e, cx) => { this.query = this.input.value(); cx.notify(); });
-    this.input.on("submit", (_e, cx) => { const first = shownRows(this.entries, this.query, shared(ROWS_KEY)).rows[0]; if (first) this.open(first.url, cx); });
-    this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
+    this.input.on("change", (_e, cx) => { this.claimPeekForOwner(); this.query = this.input.value(); cx.notify(); });
+    this.input.on("submit", (_e, cx) => { this.claimPeekForOwner(); const first = shownRows(this.entries, this.query, shared(ROWS_KEY)).rows[0]; if (first) this.open(first.url, cx); });
+    this.input.on("focus", (_e, cx) => { this.claimPeekForOwner(); this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.programs = {};    // the last path that ran, by command name (`servr`, `artifactr`): on PATH, else ~/.local/bin/<name>
     this.status = null;    // null until the first answer, then {kind: running|stopped|unknown|missing, ...}
@@ -94,6 +110,9 @@ export default class Artifacts extends View {
     this.statusEndedAt = -Infinity; this.listEndedAt = -Infinity; // when the last status and list reads ended
     this.nextExpiryAt = Infinity; // earliest epoch ms when a currently shown recent row leaves the 12-hour window
     this.published = null;
+    this.signalTracker = createArrivalTracker();
+    this.freshUntil = new Map();
+    this.pendingPeek = null;
     // A request of the rail button for this copy's block that is in the store now, or from before
     // this copy started, is never served (rail-open.js): a reload or a new start of the app opens no
     // page. A request of another block stays in the store for its copy.
@@ -102,6 +121,9 @@ export default class Artifacts extends View {
     live.add(this);
     this.requests = mountRequests(shared(OPEN_KEY), this.startedAt, taken, (block) => ownBlock(layout(), block, FOLD_MOD, this.ownProps));
     if (this.requests.clear) setShared(OPEN_KEY, null);
+    const key = checkKey(FOLD_MOD);
+    this.checks = mountRequests(shared(key), this.startedAt, taken, block => ownBlock(layout(), block, FOLD_MOD, this.ownProps));
+    if (this.checks.clear) setShared(key, null);
     this.isCheck = checking();
     if (this.isCheck) {
       this.status = parseStatus(CHECK_STATUS);
@@ -127,8 +149,121 @@ export default class Artifacts extends View {
     this.entries = list.entries; this.archived = list.archived; this.dropped = list.dropped; this.more = list.more;
   }
 
-  isOpen() {
-    return isPanelOpen(layout(), FOLD_MOD, FOLD_HEAD);
+  isOpen(now = Date.now()) {
+    return !waitingForRestore() && isPanelLookingAt(layout(), FOLD_MOD, FOLD_HEAD, currentPeek(), shared("layout"), now);
+  }
+
+  otherCopies() {
+    return [...live].filter(copy => copy !== this).map(copy => copy.ownProps);
+  }
+
+  claimPeekForOwner() {
+    if (this.isCheck) return;
+    this.pendingPeek = null;
+    claimPeek();
+  }
+
+  observeArrivals(cx, now = Date.now()) {
+    if (this.isCheck || !this.isWriter() || this.status?.kind !== "running" || this.listed === null || this.listError) return;
+    const tracker = (this.signalTracker ??= createArrivalTracker());
+    const complete = !this.more && this.dropped === 0;
+    const arrivedSlugs = tracker.observeList(
+      this.entries.map((entry) => entry.slug),
+      { complete, extraSeenKeys: this.archived },
+    );
+    if (arrivedSlugs.length === 0) return;
+    const wanted = new Set(arrivedSlugs);
+    const items = this.entries.filter((entry) => wanted.delete(entry.slug));
+    this.signalNewEntries(items, cx, now);
+  }
+
+  signalNewEntries(entries, _cx, now = Date.now()) {
+    if (this.isCheck || !this.isWriter() || !Array.isArray(entries) || entries.length === 0) return;
+    const cfg = signalSettings(shared(SIGNAL_SETTINGS_KEY), FOLD_MOD);
+    if (!cfg.enabled) return;
+    if (this.isOpen(now)) return;
+    const markUntil = now + Math.max(cfg.peekMs, cfg.toastMs) + 4_000;
+    const fresh = (this.freshUntil ??= new Map());
+    for (const entry of entries) {
+      fresh.set(entry.slug, markUntil);
+    }
+    if (cfg.toast) {
+      for (const payload of buildSignalNotifications(FOLD_MOD, entries, { toastMs: cfg.toastMs })) {
+        notify(payload);
+      }
+    }
+    if (cfg.peek) {
+      this.triggerRailPeek(cfg.peekMs, now);
+    }
+  }
+
+  triggerRailPeek(peekMs, now = Date.now()) {
+    const plan = planStartPeek({
+      root: layout(),
+      mod: FOLD_MOD,
+      head: FOLD_HEAD,
+      layoutName: shared("layout"),
+      existingPeek: currentPeek(),
+      rawRailResize: shared(RAIL_RESIZE_KEY),
+      rawFolds: shared(FOLD_KEY),
+      dragActivity: shared(RAIL_DRAG_KEY),
+      ownerSiblingSizes: shared(OWNER_RAIL_SIBLINGS_KEY),
+      now,
+      peekMs,
+    });
+    if (plan.action === "defer-drag") {
+      this.pendingPeek = deferPeek(now);
+      return;
+    }
+    this.pendingPeek = null;
+    if (plan.action === "clear") {
+      finishAutomaticPeek();
+      return;
+    }
+    if (plan.action === "clear-skip") {
+      claimPeek();
+      return;
+    }
+    if (plan.action === "start" || plan.action === "extend") {
+      savePeek(plan.peek);
+      if (plan.folds) setShared(FOLD_KEY, plan.folds);
+      for (const [name, args] of plan.commands) run(name, args);
+    }
+  }
+
+  stepPeek(cx, now = Date.now()) {
+    if (this.isCheck || !this.isWriter()) return;
+    retryPeek(this, FOLD_MOD, now);
+    const activePeek = currentPeek();
+    if (activePeek !== null && activePeek !== undefined) {
+      const step = stepRailPeek({
+        peek: activePeek,
+        root: layout(),
+        layoutName: shared("layout"),
+        rawFolds: shared(FOLD_KEY),
+        dragActivity: shared(RAIL_DRAG_KEY),
+        now,
+      });
+      if (step.action === "confirm") {
+        savePeek(step.peek);
+      } else if (step.action === "owner-kept") {
+        claimPeek();
+      } else if (step.action === "clear" || step.action === "restore") {
+        finishAutomaticPeek();
+        if (step.folds) setShared(FOLD_KEY, step.folds);
+        for (const [name, args] of step.commands) run(name, args);
+      }
+    }
+    if (this.freshUntil?.size > 0) {
+      let pruned = false;
+      for (const [slug, until] of this.freshUntil.entries()) {
+        if (until <= now) {
+          this.freshUntil.delete(slug);
+          pruned = true;
+        }
+      }
+      if (pruned) cx?.notify?.();
+    }
   }
 
   publishNew(count, now = Date.now()) {
@@ -148,7 +283,7 @@ export default class Artifacts extends View {
     if (served === "wait" || served === "other") return;
     if (!this.isWriter() || this.status?.kind !== "running" || this.listed === null || this.listError) return;
     const prevSeen = shared(SEEN_KEY);
-    const next = countNewPages(this.entries, prevSeen, this.isOpen(), { more: this.more, dropped: this.dropped }, this.archived);
+    const next = countNewPages(this.entries, prevSeen, this.isOpen(now), { more: this.more, dropped: this.dropped }, this.archived);
     if (next.seen !== prevSeen && !sameSeen(prevSeen, next.seen)) setShared(SEEN_KEY, next.seen);
     this.publishNew(next.count, now);
   }
@@ -163,14 +298,17 @@ export default class Artifacts extends View {
     const value = shared(OPEN_KEY);
     if (value === null || value === undefined || this.isCheck) return "none";
     // This copy, and the props that each other live copy read when it started.
-    const others = [...live].filter((copy) => copy !== this).map((copy) => copy.ownProps);
+    const others = this.otherCopies();
     const owners = (block) => blockOwners(layout(), block, FOLD_MOD, props(), others);
-    const step = takeRequest(value, now, this.requests, owners, () => openPlan({
+    const step = takeRequest(value, now, this.requests, owners, (requestedItem) => openPlan({
       status: this.status, listed: this.listed, listError: this.listError, busy: this.busy, entries: this.entries,
-      seen: shared(SEEN_KEY), more: this.more, dropped: this.dropped,
+      seen: shared(SEEN_KEY), more: this.more, dropped: this.dropped, requestedItem,
     }));
     if (step.clear) setShared(OPEN_KEY, null);
-    if (step.target) this.open(step.target, cx);
+    if (step.target) {
+      this.open(step.target, cx);
+      if (value.item && this.openError) signalOpenFailed(FOLD_MOD);
+    }
     return step.state;
   }
 
@@ -183,7 +321,13 @@ export default class Artifacts extends View {
   // re-render once a currently shown page crosses the 12-hour cutoff.
   tick(cx) {
     if (this.busy) return;
+    this.stepPeek(cx);
     this.syncNew(cx);
+    if (!this.reading && shared(checkKey(FOLD_MOD)) && this.isWriter()) {
+      const check = takeSignalCheck(FOLD_MOD, this.checks, this.otherCopies());
+      if (check && this.status?.kind === "running") return this.readList(cx, check);
+      if (check) signalOpenFailed(FOLD_MOD);
+    }
     this.startRead(cx);
     if (!this.isFull() && this.status?.kind === "running" && Date.now() > this.nextExpiryAt) cx.notify();
   }
@@ -285,7 +429,7 @@ export default class Artifacts extends View {
   // same flags and prints the text form (parseList reads both). One read serves the change check and
   // the list: the same output as the last good read changes nothing. A failed read shows why until a
   // read succeeds, and the rows stay.
-  readList(cx) {
+  readList(cx, check = null) {
     const status = this.status;
     const ended = this.beginRead();
     cx.spawn(async (cx) => {
@@ -298,7 +442,16 @@ export default class Artifacts extends View {
         error = e?.missing ? e.message : rejection("artifactr --json --here list", e);
       }
       ended();
-      if (this.current(status)) { this.listEndedAt = Date.now(); this.takeList(status, text, error, cx); }
+      if (this.current(status)) {
+        this.listEndedAt = Date.now();
+        this.takeList(status, text, error, cx);
+      }
+      if (check && live.has(this)) {
+        const matched = this.current(status) && this.isWriter() && openPlan({
+          status, listed: this.listed, listError: this.listError, busy: this.busy, entries: this.entries, requestedItem: check.item,
+        }).target;
+        if (revealCheckedSignal(FOLD_MOD, check, this.startedAt, this.otherCopies(), matched)) this.serveOpen(cx);
+      }
       this.startRead(cx);
     });
   }
@@ -318,6 +471,7 @@ export default class Artifacts extends View {
     const changed = read.list !== this.listed;
     if (changed) { this.take(read.list); this.listed = read.list; this.count = read.list.total; }
     this.syncNew(cx);
+    this.observeArrivals(cx);
     if (changed || failed) cx.notify();
   }
 
@@ -381,6 +535,7 @@ export default class Artifacts extends View {
   // system browser: `cx.open_url`, which takes only an absolute http or https URL with a host. What
   // the browser does after that, the panel does not see.
   open(url, cx) {
+    this.claimPeekForOwner();
     const target = openTarget(this.status, url);
     if (!target) {
       this.openError = "Not opened: the address is not a page of the running servr server.";
@@ -402,6 +557,8 @@ export default class Artifacts extends View {
     const hairline = isHairline();
     const full = this.isFull();
     return v_flex().id("artifacts").size_full().min_h(0)
+      .when(!this.isCheck, el => watchPeekDrag(el, this))
+      .on_mouse_down("left", () => this.claimPeekForOwner())
       .when(hairline, (el) => el.rounded(S.radius.panel).overflow_hidden().bg(t.chrome).border_1().border_color(t.border).text_color(t.foreground).text_size(S.fontSize.body))
       .when(!hairline, (el) => el.rounded(12).overflow_hidden().bg(t.chrome).border_1().border_color(t.border).text_color(t.foreground).text_size(12))
       .track_focus(this.handle)
@@ -423,7 +580,7 @@ export default class Artifacts extends View {
         .when(!primary, (el) => el.bg(t.raised).border_1().border_color(t.input).font_medium().text_color(enabled ? t.foreground : t.dim)
           .when(enabled, (b) => b.cursor_pointer().hover((s) => s.bg(t.hover))))
         .when(!enabled && primary, (el) => el.bg(t.raised).border_1().border_color(t.input).font_semibold().text_color(t.dim))
-        .on_click((_e, cx) => { cx.stop_propagation(); if (enabled) action(cx); })
+        .on_click((_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); if (enabled) action(cx); })
         .child(label);
     }
     return div().id(id).h(primary ? 24 : 22).px(10).flex().flex_none().items_center().rounded_full().text_size(primary ? 11 : 10.5).font_semibold()
@@ -432,7 +589,7 @@ export default class Artifacts extends View {
       .when(!primary, (el) => el.text_color(enabled ? t.muted : t.dim))
       .when(!enabled && primary, (el) => el.bg(t.raised).text_color(t.dim))
       .when(enabled, (el) => el.cursor_pointer().hover((s) => (primary ? s.opacity(0.9) : s.bg(t.hover).text_color(t.foreground))))
-      .on_click((_e, cx) => { cx.stop_propagation(); if (enabled) action(cx); })
+      .on_click((_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); if (enabled) action(cx); })
       .child(label);
   }
 
@@ -440,12 +597,13 @@ export default class Artifacts extends View {
     return div().id(id).h(20).px(8).flex().flex_none().items_center().rounded_full()
       .text_size(10.5).font_semibold().text_color(t.foreground)
       .cursor_pointer().hover((s) => s.bg(t.raised))
-      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
+      .on_click((_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); action(cx); })
       .child(label);
   }
 
   // A click on the header folds this panel in the right rail to its header, or opens it again (fold.js).
   foldClick() {
+    this.claimPeekForOwner();
     const next = foldCommands(layout(), FOLD_MOD, FOLD_HEAD, shared(FOLD_KEY));
     if (!next) return;
     setShared(FOLD_KEY, next.saved);
@@ -547,11 +705,11 @@ export default class Artifacts extends View {
     if (hairline) {
       return h_flex().flex_none().mx(S.padX).mt(6).px(8).py(6).gap(8).items_start().rounded(S.radius.card).bg(alpha(t.ansi1, "14")).border_1().border_color(alpha(t.ansi1, "66"))
         .child(div().flex_1().min_w(0).text_size(S.fontSize.small).child(text))
-        .child(div().id(`${id}-dismiss`).flex_none().text_size(S.fontSize.body).text_color(t.muted).cursor_pointer().on_click((_e, cx) => { dismiss(); cx.notify(); }).child("×"));
+        .child(div().id(`${id}-dismiss`).flex_none().text_size(S.fontSize.body).text_color(t.muted).cursor_pointer().on_click((_e, cx) => { this.claimPeekForOwner(); dismiss(); cx.notify(); }).child("×"));
     }
     return h_flex().flex_none().mx(10).mt(8).px(10).py(6).gap(8).items_start().rounded(10).bg(alpha(t.ansi1, "24")).border_1().border_color(alpha(t.ansi1, "66"))
       .child(div().flex_1().min_w(0).text_size(11.5).child(text))
-      .child(div().id(`${id}-dismiss`).flex_none().text_size(12).text_color(t.muted).cursor_pointer().on_click((_e, cx) => { dismiss(); cx.notify(); }).child("×"));
+      .child(div().id(`${id}-dismiss`).flex_none().text_size(12).text_color(t.muted).cursor_pointer().on_click((_e, cx) => { this.claimPeekForOwner(); dismiss(); cx.notify(); }).child("×"));
   }
 
   idle(t, hairline = false, full = false) {
@@ -582,7 +740,7 @@ export default class Artifacts extends View {
       const on = c === count;
       const chip = div().id(`rows-${c}`).h_full().flex().flex_none().items_center()
         .tooltip(c === "all" ? "Show all rows" : `Show ${c} rows`)
-        .on_click((_e, cx) => { cx.stop_propagation(); if (!on) setShared(ROWS_KEY, c); cx.notify(); })
+        .on_click((_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); if (!on) setShared(ROWS_KEY, c); cx.notify(); })
         .child(c === "all" ? "All" : String(c));
       if (hairline) {
         return chip.px(6).text_size(S.fontSize.small).when(i > 0, (el) => el.border_l(S.border).border_color(t.input))
@@ -596,11 +754,11 @@ export default class Artifacts extends View {
     if (hairline) {
       return h_flex().id("row-count").h(S.inputHeight).flex_none().items_center().overflow_hidden()
         .rounded(S.radius.control).border_1().border_color(t.input).bg(t.canvas)
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_mouse_down("left", (_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); })
         .children(chips);
     }
     return h_flex().id("row-count").h(28).flex_none().items_center().gap(1).p(3).rounded_full().bg(t.canvas).border_1().border_color(t.input)
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_down("left", (_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); })
       .children(chips);
   }
 
@@ -625,7 +783,7 @@ export default class Artifacts extends View {
       return v_flex().flex_1().min_h(0)
         .when(full, (el) => el.child(h_flex().flex_none().px(S.padX).pb(8).gap(S.gap).items_center().border_b(S.border).border_color(t.border)
           .child(div().id("filter").flex_1().min_w(0).h(S.inputHeight).px(8).flex().items_center().rounded(S.radius.input).border_1().border_color(this.typing ? t.ring : t.input).bg(t.canvas).cursor_text()
-            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_mouse_down("left", (_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); })
             .child(Input.new(this.input).h_full().w_full().text_size(S.fontSize.small).text_color(t.foreground)))
           .child(this.countChoice(t, count, true))))
         .when(Boolean(note), (el) => el.child(div().flex_none().px(S.padX).py(6).text_size(S.fontSize.small).text_color(failed ? t.ansi1 : t.dim).child(note)))
@@ -635,14 +793,14 @@ export default class Artifacts extends View {
             .child(div().absolute().inset_0()
               .child(v_virtual_list("artifact-rows", rows.length, HAIRLINE_ROW, (i) => rows[i].slug, (range) => rows.slice(range.start, range.end).map((e) => this.row(t, e, true, now)))
                 .size_full()
-                .on_item_click((slug, cx) => { const e = this.entries.find((x) => x.slug === slug); if (e) this.open(e.url, cx); })))
+                .on_item_click((slug, cx) => { this.claimPeekForOwner(); const e = this.entries.find((x) => x.slug === slug); if (e) this.open(e.url, cx); })))
             .child(Scrollbar.vertical("artifact-rows").absolute().inset_0()))
         .when(Boolean(rest), (el) => el.child(div().id("rows-hidden").flex_none().px(S.padX).py(6).border_t(S.border).border_color(t.border).text_size(S.fontSize.small).text_color(t.dim).truncate().child(rest)));
     }
     return v_flex().flex_1().min_h(0)
       .when(full, (el) => el.child(h_flex().flex_none().px(10).pt(8).pb(4).gap(6).items_center()
         .child(div().id("filter").flex_1().min_w(0).h(28).px(12).flex().items_center().rounded_full().border_1().border_color(this.typing ? t.accent : t.input).bg(t.chrome).cursor_text()
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_mouse_down("left", (_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); })
           .child(Input.new(this.input).h_full().w_full().text_size(11.5).text_color(t.foreground)))
         .child(this.countChoice(t, count, false))))
       .when(Boolean(note), (el) => el.child(div().flex_none().px(12).when(!full, (n) => n.pt(6)).pb(6).text_size(11).text_color(failed ? t.ansi1 : t.dim).child(note)))
@@ -653,7 +811,7 @@ export default class Artifacts extends View {
           .child(div().absolute().inset_0().px(8).pt(full ? 4 : 6).pb(8)
             .child(v_virtual_list("artifact-rows", rows.length, ROW, (i) => rows[i].slug, (range) => rows.slice(range.start, range.end).map((e) => this.row(t, e, false, now)))
               .size_full()
-              .on_item_click((slug, cx) => { const e = this.entries.find((x) => x.slug === slug); if (e) this.open(e.url, cx); })))
+              .on_item_click((slug, cx) => { this.claimPeekForOwner(); const e = this.entries.find((x) => x.slug === slug); if (e) this.open(e.url, cx); })))
           .child(Scrollbar.vertical("artifact-rows").absolute().inset_0()))
       .when(Boolean(rest), (el) => el.child(div().id("rows-hidden").flex_none().px(12).pb(8).text_size(11).text_color(t.dim).truncate().child(rest)));
   }
@@ -663,15 +821,19 @@ export default class Artifacts extends View {
   // with none known (an older CLI, no expiry), the title stands alone in the same row height.
   row(t, e, hairline = false, now = Date.now()) {
     const detail = rowDetail(e, now);
+    const fresh = (this.freshUntil?.get(e.slug) ?? 0) > now;
     if (hairline) {
       return v_flex().h(HAIRLINE_ROW).flex_none().w_full().px(S.padX).justify_center().gap(1)
         .cursor_pointer().hover((s) => s.bg(t.hover))
+        .when(fresh, (el) => el.bg(alpha(t.accent, "18")).border_l(2).border_color(t.accent))
         .child(div().text_size(S.fontSize.body).text_color(t.foreground).truncate().child(e.title))
         .when(Boolean(detail), (el) => el.child(div().text_size(S.fontSize.small).text_color(t.muted).truncate().child(detail)));
     }
     return div().h(ROW).flex_none().w_full().pb(4)
       .child(
-        v_flex().size_full().px(10).justify_center().gap(2).rounded(8).bg(alpha(t.raised, "59")).cursor_pointer().hover((s) => s.bg(t.hover))
+        v_flex().size_full().px(10).justify_center().gap(2).rounded(8).bg(fresh ? alpha(t.accent, "22") : alpha(t.raised, "59"))
+          .when(fresh, (el) => el.border_1().border_color(alpha(t.accent, "88")))
+          .cursor_pointer().hover((s) => s.bg(t.hover))
           .child(div().text_size(12).text_color(t.foreground).truncate().child(e.title))
           .when(Boolean(detail), (el) => el.child(div().text_size(10.5).text_color(t.muted).truncate().child(detail))),
       );

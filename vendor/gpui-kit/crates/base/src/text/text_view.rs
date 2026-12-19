@@ -2648,9 +2648,10 @@ mod tests {
             "text before and after the image share its line"
         );
         let gap = inline_bounds[1].left() - inline_bounds[0].right();
+        // HERDR: omit geometry value from assertion message (CodeQL rust/cleartext-logging).
         assert!(
             gap > px(180.),
-            "the image reserves its intrinsic width, not a line-height placeholder; gap {gap:?}"
+            "the image reserves its intrinsic width, not a line-height placeholder"
         );
     }
 
@@ -2996,10 +2997,10 @@ mod tests {
             let (bounds, data) = draw_table_with_actions(cx, scroll);
 
             // Header plus two data rows are painted above the actions row.
+            // HERDR: omit geometry value from assertion message (CodeQL rust/cleartext-logging).
             assert!(
                 bounds.top() > px(40.),
-                "actions should sit below the table (scroll: {scroll}), got {:?}",
-                bounds.top()
+                "actions should sit below the table"
             );
             assert_eq!(data.headers, vec!["Name", "Age"]);
             assert_eq!(data.rows, vec![vec!["Alice", "30"], vec!["Bob", "41"]]);
@@ -3794,9 +3795,10 @@ mod tests {
         });
         for (case, preview_zoom) in [("16px", 1.), ("zoom-1.25", 1.25), ("zoom-1.5", 1.5)] {
             let (plain_origin, code_origin) = draw(&mut app, preview_zoom);
+            // HERDR: omit geometry values from assertion message (CodeQL rust/cleartext-logging).
             assert_eq!(
                 code_origin, plain_origin,
-                "{case}: code list body paint origin {code_origin:?} must match plain {plain_origin:?}"
+                "{case}: code list body paint origin must match plain"
             );
         }
     }

@@ -5,20 +5,22 @@
 // keeps the read-only preview), and marks the editor's current buffer.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, terminals, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, layout, run, shared, setShared, appHome, home, checking } from "herdr";
+import { spaces, terminals, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, layout, run, shared, setShared, appHome, home, checking, notify } from "herdr";
 import { FOLD_KEY, foldCommands, isFolded, railBlock, railFilesHead } from "../_lib/fold.js";
 import { isHairline, HAIRLINE_SHAPES as S } from "../_lib/look.js";
 import { featureOn, readFeatures } from "../_lib/editor/features.js";
 import { editorRoots } from "../_lib/editor/paths.js";
 import { readState } from "../_lib/editor/state-read.js";
+import { TREE_REVEAL_KEY, TREE_ROOT_KEY, clearTreeRoot, formatRootDisplay, matchTreeReveal } from "../_lib/editor/tree-root.js";
 import {
+  DIRECTORY_LIST_SCRIPT,
   ancestorFolders,
-  currentEditorFile,
   decideFileClick,
+  fallbackFromRootError,
+  followEditorFile,
   isStateChange,
   joinPath,
   loadSpaceState,
-  relativePath,
   resolveContext,
   saveSpaceState,
 } from "./editor-tree.js";
@@ -78,6 +80,9 @@ const monoFont = () => {
 };
 
 const storageOf = () => (typeof localStorage !== "undefined" ? localStorage : null);
+const safeHome = () => {
+  try { return home() || null; } catch { return null; }
+};
 const safeRoots = () => {
   try {
     return editorRoots({ appHome: appHome() || "/tmp", home: home() || "/tmp" });
@@ -100,9 +105,8 @@ async function directory(path, on) {
     return Array.isArray(result) ? result : [result];
   };
   if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
-  const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
-  try { r = await exec("sh", ["-c", script, "files", path], { on }); }
+  try { r = await exec("sh", ["-c", DIRECTORY_LIST_SCRIPT, "files", path], { on }); }
   catch (e) {
     if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectory();
     throw e;
@@ -123,6 +127,8 @@ export default class Files extends View {
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.selected = null;
     this.editorFile = null;
+    this.notice = null;
+    this.lastReveal = null;
     this.rootWatch = null; this.rootWatchGen = 0;
     this.stateWatch = null; this.stateWatchDir = null; this.stateWatchGen = 0;
     this.stateRetryContext = null;
@@ -133,6 +139,7 @@ export default class Files extends View {
       this.on = this.context.on;
       return;
     }
+    this.lastReveal = matchTreeReveal(shared(TREE_REVEAL_KEY), null, null).seen;
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
@@ -163,7 +170,8 @@ export default class Files extends View {
     if (featureOn(features, "tree") && activeSpace && !activeSpace.machine) {
       const fallbackFolder = activeSpace.folder
         || terminals().find((t) => t.state === "live" && t.labels?.["herdr.space"] === activeSpace.id)?.cwd || home();
-      const ctx = resolveContext({ activeSpace, fallbackFolder, features, roots: this.roots });
+      const treeRoots = shared(TREE_ROOT_KEY);
+      const ctx = resolveContext({ activeSpace, fallbackFolder, features, treeRoots, roots: this.roots });
       if (ctx.mode === "space") return ctx;
     }
     return resolveContext({ activeSpace, focused: focused(), panes: panes(), features, roots: this.roots });
@@ -171,6 +179,10 @@ export default class Files extends View {
 
   persistSpaceState() {
     if (this.isCheck || this.context?.mode !== "space" || !this.context.spaceKey) return;
+    if (this.context.isCustomRoot) {
+      this.saved.set(this.context.key, { folders: new Set(this.folders), selected: this.selected });
+      return;
+    }
     saveSpaceState(storageOf(), this.context.spaceKey, { folders: this.folders, selected: this.selected });
   }
 
@@ -219,6 +231,11 @@ export default class Files extends View {
           if (this.closed || this.rootWatchGen !== gen) return;
           if (!changed?.length) {
             if (this.rootWatchGen === gen) this.watched = null;
+            if (this.current(context) && context.mode === "space" && context.isCustomRoot && !context.watchCheckDone) {
+              context.watchCheckDone = true;
+              context.dirtyAt = Date.now() + 1;
+              this.refreshIfDue(cx);
+            }
             return;
           }
           if (this.current(context)) {
@@ -230,6 +247,11 @@ export default class Files extends View {
         if (this.rootWatchGen === gen) {
           this.rootWatch = null;
           this.watched = null;
+        }
+        if (this.current(context) && context.mode === "space" && context.isCustomRoot && !context.watchCheckDone) {
+          context.watchCheckDone = true;
+          context.dirtyAt = Date.now() + 1;
+          this.refreshIfDue(cx);
         }
       }
     });
@@ -324,13 +346,13 @@ export default class Files extends View {
     cx.spawn(async cx => {
       const state = await readState(readTextFile, context.statePath);
       if (this.closed || this.editorStateGen !== gen || !this.current(context)) return;
-      const absFile = currentEditorFile(state);
-      const relFile = absFile && context.cwd ? relativePath(absFile, context.cwd) : null;
+      const followed = followEditorFile(state, context.cwd);
+      const { absFile, relFile } = followed;
       const markChanged = this.editorFile !== relFile;
       this.editorFile = relFile;
       let expanded = false;
-      if (relFile && absFile && this.expandedFor.get(context.spaceKey) !== absFile) {
-        this.expandedFor.set(context.spaceKey, absFile);
+      if (relFile && absFile && this.expandedFor.get(context.key) !== absFile) {
+        this.expandedFor.set(context.key, absFile);
         this.expandAncestors(relFile, context, cx);
         expanded = true;
       }
@@ -365,11 +387,16 @@ export default class Files extends View {
       this.entries = new Map(); this.pending = new Set(); this.marks = {}; this.editorFile = null;
       this.watched = null; this.error = null; this.limited = false; this.loading = false;
       this.editorStateGen += 1;
+      if (this.notice && (next.mode !== "space" || next.spaceKey !== this.notice.spaceKey || next.isCustomRoot)) {
+        this.notice = null;
+      }
       if (next.mode === "space") {
-        const saved = loadSpaceState(storageOf(), next.spaceKey);
-        this.folders = new Set(saved.folders);
+        const saved = next.isCustomRoot
+          ? this.saved.get(next.key)
+          : loadSpaceState(storageOf(), next.spaceKey);
+        this.folders = new Set(saved?.folders);
         this.show(null);
-        this.selected = saved.selected;
+        this.selected = saved?.selected ?? null;
       } else {
         const saved = this.saved.get(next.key);
         this.folders = new Set(saved?.folders);
@@ -443,7 +470,23 @@ export default class Files extends View {
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
         this.marks = marks; this.error = null;
-      } catch (e) { if (this.current(context)) this.error = String(e); }
+      } catch (e) {
+        if (!this.current(context)) return;
+        const fb = fallbackFromRootError({
+          context,
+          treeRoots: shared(TREE_ROOT_KEY),
+          error: e,
+          homeDir: safeHome(),
+        });
+        if (fb.fallback) {
+          this.notice = { spaceKey: context.spaceKey, text: fb.notice };
+          this.error = null;
+          setShared(fb.key, fb.nextRoots);
+          notify({ title: "Files", body: fb.notice, level: "warning" });
+        } else {
+          this.error = fb.error;
+        }
+      }
       finally {
         if (this.context === context) this.loading = false;
         cx.notify();
@@ -575,9 +618,25 @@ export default class Files extends View {
     for (const [name, args] of next.commands) run(name, args);
   }
 
+  goHome(cx) {
+    if (this.isCheck || this.context?.mode !== "space" || !this.context.spaceKey) return;
+    this.notice = null;
+    if (this.file) this.show(null);
+    setShared(TREE_ROOT_KEY, clearTreeRoot(shared(TREE_ROOT_KEY), this.context.spaceKey));
+    cx.notify();
+  }
+
   render(cx) {
-    if (!this.isCheck && this.resolveNow().key !== this.context?.key) this.refresh(cx);
-    else this.refreshIfDue(cx);
+    if (!this.isCheck) {
+      if (this.resolveNow().key !== this.context?.key) this.refresh(cx);
+      else this.refreshIfDue(cx);
+      const reveal = matchTreeReveal(shared(TREE_REVEAL_KEY), this.lastReveal, this.context);
+      this.lastReveal = reveal.seen;
+      if (reveal.closePreview) {
+        this.notice = null;
+        if (this.file) this.show(null);
+      }
+    }
     const t = theme();
     const bare = props()?.bare === true;
     const block = railBlock(layout(), FOLD_MOD);
@@ -586,6 +645,30 @@ export default class Files extends View {
     const mono = monoFont();
     const hairline = isHairline();
     const font = this.code ? settings() : null;
+    const homeDir = safeHome();
+    const showHome = this.context?.mode === "space" && Boolean(this.context.isCustomRoot);
+    const homeTip = showHome
+      ? `Return to space folder (${formatRootDisplay(this.context.spaceFolder, homeDir) || this.context.spaceFolder || ""})`
+      : "";
+    const rootLabel = this.file
+      ?? (showHome
+        ? formatRootDisplay(this.root, homeDir)
+        : (this.root === "/" ? "/" : (this.root?.split(/[\\/]/).pop() ?? "")));
+    const rootTip = this.file ? null : (this.root ?? null);
+    const noticeText = !this.file && this.notice && this.notice.spaceKey === this.context?.spaceKey ? this.notice.text : null;
+    const stop = (_e, cx) => cx.stop_propagation();
+
+    const noticeBar = noticeText
+      ? h_flex().id("files-notice").flex_none().px(hairline ? S.padX : 10).py(4).gap(6).items_center()
+          .bg(alpha(t.blocked, "1f")).border_b(1).border_color(alpha(t.blocked, "45"))
+          .text_size(hairline ? S.fontSize.small : 11).text_color(t.blocked)
+          .child(div().flex_1().min_w(0).truncate().tooltip(noticeText).child(noticeText))
+          .child(div().id("files-notice-dismiss").size(16).flex().flex_none().items_center().justify_center()
+            .rounded(hairline ? S.radius.chip : 999).cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); this.notice = null; cx.notify(); }).child("×"))
+      : null;
+
     if (hairline) {
       return v_flex().id("files").size_full().min_h(0).overflow_hidden()
         .when(!bare, el => el.rounded(S.radius.panel).bg(t.chrome).border_1().border_color(t.border))
@@ -597,11 +680,22 @@ export default class Files extends View {
             div().id("files-back").h(S.controlHeight).px(7).flex().flex_none().items_center().justify_center()
               .rounded(S.radius.control).bg(t.raised).border_1().border_color(t.input)
               .text_size(S.fontSize.small).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+              .on_mouse_down("left", stop)
               .on_click((_e, cx) => { cx.stop_propagation(); this.show(null); cx.notify(); }).child("←"),
           ))
           .when(foldMark !== null, (el) => el.child(div().w(10).flex_none().text_size(S.fontSize.label).text_color(t.dim).child(foldMark)))
-          .child((bare ? div().font_medium() : div().font_semibold()).text_size(S.fontSize.body).text_color(t.foreground).child("Files"))
-          .child(div().flex_1().min_w(0).truncate().text_right().font_family(mono).text_size(S.fontSize.small).text_color(t.muted).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
+          .child((bare ? div().font_medium() : div().font_semibold()).flex_none().text_size(S.fontSize.body).text_color(t.foreground).child("Files"))
+          .when(showHome, (el) => el.child(
+            div().id("files-home").h(S.controlHeight).px(7).flex().flex_none().items_center().justify_center()
+              .rounded(S.radius.control).bg(t.raised).border_1().border_color(t.input)
+              .text_size(S.fontSize.small).text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
+              .tooltip(homeTip)
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => { cx.stop_propagation(); this.goHome(cx); }).child("Home"),
+          ))
+          .child(div().flex_1().min_w(0).truncate().text_right().font_family(mono).text_size(S.fontSize.small).text_color(showHome ? t.accent : t.muted)
+            .when(Boolean(rootTip), (el) => el.tooltip(rootTip)).child(rootLabel)))
+        .when(Boolean(noticeBar), (el) => el.child(noticeBar))
         .when(!this.file, (el) => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().py(4).gap(0).children(this.rows("", 0, [], t, mono, true))
           .when(Boolean(this.error) || !this.entries.get("")?.length, (el) => el.child(div().p(8).text_size(S.fontSize.body).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
           .when(this.limited, (el) => el.child(div().p(8).text_size(S.fontSize.small).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
@@ -619,11 +713,22 @@ export default class Files extends View {
           div().id("files-back").h(22).px(7).flex().flex_none().items_center().justify_center()
             .rounded_full().bg(t.surface).border_1().border_color(t.input)
             .text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_mouse_down("left", stop)
             .on_click((_e, cx) => { cx.stop_propagation(); this.show(null); cx.notify(); }).child("←"),
         ))
         .when(foldMark !== null, (el) => el.child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(foldMark)))
-        .child((bare ? div().font_medium() : div().font_bold()).text_size(12.5).text_color(t.foreground).child("Files"))
-        .child(div().flex_1().min_w(0).truncate().text_right().font_family(mono).text_size(11).font_medium().text_color(t.accent).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
+        .child((bare ? div().font_medium() : div().font_bold()).flex_none().text_size(12.5).text_color(t.foreground).child("Files"))
+        .when(showHome, (el) => el.child(
+          div().id("files-home").h(22).px(8).flex().flex_none().items_center().justify_center()
+            .rounded_full().bg(t.surface).border_1().border_color(t.input)
+            .text_size(11).text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.hover))
+            .tooltip(homeTip)
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => { cx.stop_propagation(); this.goHome(cx); }).child("Home"),
+        ))
+        .child(div().flex_1().min_w(0).truncate().text_right().font_family(mono).text_size(11).font_medium().text_color(t.accent)
+          .when(Boolean(rootTip), (el) => el.tooltip(rootTip)).child(rootLabel)))
+      .when(Boolean(noticeBar), (el) => el.child(noticeBar))
       .when(!this.file, (el) => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().px(8).py(6).gap(2).children(this.rows("", 0, [], t, mono, false))
         .when(Boolean(this.error) || !this.entries.get("")?.length, (el) => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, (el) => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))

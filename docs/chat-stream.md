@@ -214,6 +214,7 @@ earlier thread comes after this one.
 
 A new turn.
 When Pi continues after a reply without a new prompt, the stream starts a notice turn.
+When a Claude Code Stop hook blocks the end of a turn and later assistant work continues that turn, the earlier reply stays on the turn and items after the Stop hook block (including a pending question) stay open until a later final reply or interruption.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -366,6 +367,7 @@ to its command by `id`, not by the place of the answer, and gives each command i
 | `command` | string or null | The `type` of the command. Null in a refused line with no `type` that is a string, or that is no JSON object or too long. |
 | `result` | string | `accepted`, `refused` or `unconfirmed`. |
 | `reason` | string or null | Why it was refused, or what is not sure (the tables of the part on the commands). For an accepted `turn.stop`: what the core saw after the key. Null for an accepted `prompt.send`. |
+| `reason_code` | string (optional) | Present only when a screen check of `question.answer` fails (a refusal before key 0, or a mid-sequence stop): the fixed safe enum code from `verifyQuestionScreenRead` (for example `screen_scrolled`, `screen_cursor_moved`, `screen_other_modified`, `screen_transcript_open`, `screen_unrecognized`). Never includes terminal screen text. |
 
 ### `error`
 
@@ -578,7 +580,15 @@ A command that a rule refuses gets `refused`, and nothing goes to the terminal:
 | `the agent is not blocked` | `question.answer` | The state of the new read is not `blocked`. |
 | `the agent waits for something other than a question` | `question.answer`, `request.respond` | The new read is `blocked`, but its kind is not `question` (a permission, a login). |
 | `the session has lines that the stream did not read yet` | `question.answer` | Directly before the first key, the session file on disk is longer than the part that the stream read: the question can already have its answer there. Send again after the stream reads it. |
-| `the terminal does not show the question as expected` | `question.answer` | Directly before the first key, the screen of the terminal (`hc read`) does not show the question of the item at its start (see "Screen checks"), or it cannot be read. |
+| `The terminal view is scrolled up. Scroll it to the bottom, then send again.` | `question.answer` | Directly before the first key, the screen shows a scrolled-up full-screen viewport (`reason_code`: `screen_scrolled`) and still fails after one guarded `ctrl+end` scroll-to-bottom key. Zero answer keys went out. |
+| `The cursor in the terminal is not on option 1. Move it back, then send again.` | `question.answer` | Directly before the first key, the dialog cursor is not on option 1 (including on `Type something else`; `reason_code`: `screen_cursor_moved`). No key went out. |
+| `A typed answer is open in the terminal.` | `question.answer` | Directly before the first key, the custom-answer row holds a draft or an open custom-answer editor (`reason_code`: `screen_other_modified`). No key went out. |
+| `The transcript view (ctrl+o) is open in the terminal.` | `question.answer` | Directly before the first key, Claude Code's detailed transcript view (`ctrl+o`) covers the dialog (`reason_code`: `screen_transcript_open`). No key went out. |
+| `The terminal dialog is already at the Submit step.` | `question.answer` | Directly before the first key, the terminal already shows the Review or Submit step (`reason_code`: `screen_review_active`). No key went out. |
+| `A box is already checked in the terminal.` | `question.answer` | Directly before the first key, a multi-select checkbox is already checked (`reason_code`: `screen_checked_box`). No key went out. |
+| `The terminal dialog is past its start.` | `question.answer` | Directly before the first key, the terminal shows another question of the call or an already-answered question (`reason_code`: `screen_wrong_question` or `screen_question_answered`). No key went out. |
+| `Could not read the terminal screen.` | `question.answer` | Directly before the first key, `hc read --json --lines 0` failed or returned an incomplete, empty, or invalid screen (`reason_code`: `screen_unreadable`, `screen_invalid_json`, `screen_incomplete`, `screen_not_exact`, `screen_empty`, `screen_control_chars`, or `screen_read_error`). No key went out. |
+| `the terminal does not show the question as expected` | `question.answer` | Directly before the first key, the screen of the terminal (`hc read`) failed the screen check with any other fixed code (`screen_unrecognized`, `screen_tab_mismatch`, `screen_question_mismatch`, `screen_option_mismatch`, etc.; see "Screen checks"). No key went out. |
 | `the agent changed before the key went` | `question.answer` | The new read of the terminal directly before the first key gave other key conditions, or failed; or as the first key went out, the core found that a condition was no longer true (blocked with the kind `question`, the app or the record). No key went out. |
 | `hc cannot check the key conditions` | `question.answer` | `hc keys` ended with a usage error (exit code 2). Key conditions exist only in a current tenant-herdr-core; on another core, answer in the terminal. |
 | `the core cannot check the key conditions` | `question.answer` | The core has no conditions for `hc keys`: update tenant-herdr-core. On another core, answer in the terminal. |
@@ -672,32 +682,44 @@ ms apart, and needs the screen of that step:
 
 | Key | The screen before it |
 | --- | --- |
-| The first key of a question | The question of the item at its start: its text, its options in order, the row `Type something` untouched, the cursor on option 1, no box checked, no answer mark, the tab bar (Claude Code: `☐ <header>` alone for one single-select question; else `← ☐ ... ✔ Submit →` with the questions before it marked). Claude Code 2.1.339 and 2.1.346 draw the dialog in another form, the Ask form (below). |
-| A later digit, or Tab, of a multi-select question | The same question with exactly the boxes of the digits before it checked, its tab marked, and the cursor on an option row (not on `Type something`, which is a text field). The row below `Type something` is `Next` in a call of several questions, `Submit` for one question; on the last question of several, Claude Code 2.1.337 shows `Submit` and an earlier recording shows `Next`: both match. Claude Code 2.1.339 and 2.1.346 show `Next` on each question of several, also the last. |
-| The last Enter | The Review step with the summary of all picks and the cursor on `1. Submit answers`. Claude Code 2.1.339 and 2.1.346 have no Review step for one multi-select question: Tab puts the cursor on its `Submit` row. That screen must show exactly the boxes of the picks checked. |
+| The first key of a question | The question of the item at its start: its text, its options in order, the row `Type something` untouched, the cursor on option 1, no box checked, no answer mark, the tab bar (Claude Code: `☐ <header>` alone for one single-select question; else `← ☐ ... ✔ Submit →` with the questions before it marked). Claude Code 2.1.339, 2.1.346 and 2.1.352 draw the dialog in another form, the Ask form (below). |
+| A later digit, or Tab, of a multi-select question | The same question with exactly the boxes of the digits before it checked, its tab marked, and the cursor on an option row (not on `Type something`, which is a text field). The row below `Type something` is `Next` in a call of several questions, `Submit` for one question; on the last question of several, Claude Code 2.1.337 shows `Submit` and an earlier recording shows `Next`: both match. Claude Code 2.1.339, 2.1.346 and 2.1.352 show `Next` on each question of several, also the last. |
+| The last Enter | The Review step with the summary of all picks and the cursor on `1. Submit answers`. Claude Code 2.1.339, 2.1.346 and 2.1.352 have no Review step for one multi-select question: Tab puts the cursor on its `Submit` row. That screen must show exactly the boxes of the picks checked. |
 
-An open custom-answer field (the cursor on its row, or a draft in it), a notes line, another dialog
-step, another program, a hidden dialog, or a screen that cannot be read gives no match: no more keys
-go out (`refused` before the first key, `unconfirmed` after it). Not checked: the key bindings of
-Claude Code (`~/.claude/keybindings.json`); a binding that gives a digit of the question dialog
-another action is not caught.
+An open custom-answer field (the cursor on its row, or a draft in it), detailed transcript view
+(`ctrl+o`), a notes line, another dialog step, another program, a hidden dialog, or a screen that
+cannot be read gives no match: no answer keys go out (`refused` before the first key, `unconfirmed`
+after it). Each failed screen check maps its fixed `verifyQuestionScreenRead` enum code to one plain
+sentence in `command.result.reason`, includes that fixed code (never screen text) in
+`command.result.reason_code`, and writes one diagnostic line to standard error of the bridge
+(`chat-bridge: question.answer screen check failed terminal=... key=... step=... code=... recovered=...`).
+Not checked: the key bindings of Claude Code (`~/.claude/keybindings.json`); a binding that gives a
+digit of the question dialog another action is not caught.
 
-The Ask form of Claude Code 2.1.339 and 2.1.346 differs from the older form in these parts:
+The Ask form of Claude Code 2.1.339, 2.1.346 and 2.1.352 differs from the older form in these parts:
 
 - Below the last rule: `Ask · <header>` for one question. For several questions, the tab bar
   `Ask  <h1>   <h2>   Submit`, with ` ✔` after each answered header. A checked box marks the header
   of its own question too. A narrow terminal puts the tab bar on more lines (4 headers of 12
-  characters take 2 lines at 70 columns). The check reads up to 4 lines of it as one line.
+  characters take 2 lines at 70 columns). The check reads up to 4 lines of it as one line. In plan
+  mode (`--permission-mode plan`, recorded on Claude Code 2.1.352), one `  Planning: <path>` line
+  (wrapping onto up to 4 contiguous 2-space-indented lines in narrow terminals such as 70 or 46
+  columns, ending in `.md`) and exactly one blank line appear immediately below the last rule and
+  above `Ask · <header>` or the tab bar (omitted on the multi-question Review step). The check
+  accepts that optional plan-mode header block and nothing else in that place; scrolled-up
+  `ctrl+end` recovery works the same in plan mode, and Claude Code's plan approval dialog
+  (`ExitPlanMode`, "Would you like to proceed?") is never treated as a question and gets no key.
 - No rule below the options, and no `Chat about this` row. The custom row is `Type something else`.
 - The Review step of several questions has no `Review your answers` heading. It shows one row
   `<header>:  <answer>` for each question in order, then `❯ 1. Submit answers`, `2. Cancel` and the
   footer. A long answer goes on in the rows below its row. Each answer must be the exact text of its
   pick (the labels of a multi-select question in option order, joined with `, `).
-- The footer is the last line and names the step. Claude Code 2.1.346 writes the key names of each
-  footer in lower case. A step accepts only its footer of 2.1.339 or its footer of 2.1.346, exactly;
-  a footer that mixes the two spellings (`Enter to select · esc to cancel`) does not match:
+- The footer is the last line and names the step. Claude Code 2.1.346 and 2.1.352 write the key names
+  of each footer in lower case. A step accepts only its footer of 2.1.339 or its footer of
+  2.1.346/2.1.352, exactly; a footer that mixes the two spellings (`Enter to select · esc to cancel`)
+  does not match:
 
-| Step | Footer of 2.1.339 | Footer of 2.1.346 |
+| Step | Footer of 2.1.339 | Footer of 2.1.346 and 2.1.352 |
 | --- | --- | --- |
 | One single-select question | `↑/↓ to navigate · Enter to select · Esc to cancel` | `↑/↓ to navigate · enter to select · esc to cancel` |
 | One multi-select question | `↑/↓ to navigate · Space to toggle · Esc to cancel` | `↑/↓ to navigate · space to toggle · esc to cancel` |
@@ -706,11 +728,11 @@ The Ask form of Claude Code 2.1.339 and 2.1.346 differs from the older form in t
 | A multi-select question of several | `↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel` | `↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel` |
 
 In a terminal narrower than the whole footer (67 cells with its indent for several questions, 51 or 52
-for one), Claude Code 2.1.346 cuts the footer from the front: first `↑/↓ to navigate · `, then
-`←/→ to switch · `. The hint of the step and `esc to cancel` stay. Each step also accepts the cut
+for one), Claude Code 2.1.346 and 2.1.352 cut the footer from the front: first `↑/↓ to navigate · `,
+then `←/→ to switch · `. The hint of the step and `esc to cancel` stay. Each step also accepts the cut
 footers of its row, exactly and only in lower case (no narrow 2.1.339 screen is recorded):
 
-| Step | Cut footers of 2.1.346 |
+| Step | Cut footers of 2.1.346 and 2.1.352 |
 | --- | --- |
 | One single-select question | `enter to select · esc to cancel` |
 | One multi-select question | `space to toggle · esc to cancel` |
@@ -720,12 +742,29 @@ footers of its row, exactly and only in lower case (no narrow 2.1.339 screen is 
 
 A cut footer is the same text on more than one step; the check takes the step from the question and
 its picks, and the tab bar or the header and the rows above the footer must match that step. A
-screen with a footer that starts with `↑/↓ to navigate`, or with a cut footer above, is checked only
-in the Ask form; any other screen only in the older form. So a mix of the parts of the two forms
-does not match. An open
-custom-answer field shows another footer (`Enter to confirm · ctrl+g to edit in nano · Esc to
-cancel`, or `Enter to submit · ...` for one single-select question; on 2.1.346 `enter to submit ·
-ctrl+g to edit in nano · esc to cancel`) and does not match.
+screen with a footer that starts with `↑/↓ to navigate`, with a cut footer above, with an open
+custom-answer footer, or with the exact scrolled-up footer below is checked only in the Ask form;
+any other screen only in the older form. So a mix of the parts of the two forms does not match. An
+open custom-answer field shows another footer (`Enter to confirm · ctrl+g to edit in nano · Esc to
+cancel`, or `Enter to submit · ...` for one single-select question; on 2.1.346 and 2.1.352 `enter to
+submit · ctrl+g to edit in nano · esc to cancel`, `enter to confirm · ctrl+g to edit in nano · esc
+to cancel`, or with `↑/↓ to navigate · ` in front in a wide terminal) and never matches: when the
+dialog rows match, an untouched focused `Type something else` row reports `screen_cursor_moved`, and
+a typed draft reports `screen_other_modified`. Detailed transcript view (`ctrl+o`, footer starting
+with `dialog waiting · Showing detailed transcript`) never matches and reports
+`screen_transcript_open`. In full-screen mode, a viewport scrolled up even one notch replaces the
+footer with `Waiting for your answer (ctrl+end) ↓`; a digit pressed there only scrolls back down
+without selecting an option. When the last non-blank line is exactly `Waiting for your answer
+(ctrl+end) ↓` and every dialog row required for the step is otherwise in place, the verifier returns
+`screen_scrolled`. Before the first answer key of a Claude Code call, the sender recovers once by
+sending `ctrl+end` (kept outside the answer-key allowlist and sent with the same core conditions
+`--if-blocked question --if-app claude-code --if-record desktop-chat=<session>` after re-checking
+the terminal, claim, and session file), then reads the screen again and continues only if the full
+screen check now passes. If the second read still fails, no answer key goes out, the claim is
+released, and the command is refused with the resulting reason and `reason_code` (`screen_scrolled`
+when still scrolled up). No other failed screen check (including a scrolled-up screen with a moved
+cursor, checked box, missing dialog rows, or partial narrow-terminal overlay) ever sends a recovery
+key.
 
 The recorded screens of these checks are files in `docs/fixtures/question-screens/`, named
 `<harness>-<version>-<form>-<step>-<case>.json` (version `none` for a made-up screen): one screen of
@@ -766,7 +805,25 @@ coordinators; the core gets no new guard for it now.
 
 #### Versions
 
-Proven through the bridge: Claude Code 2.1.337, 2.1.339 and 2.1.346. On 2.1.346 (2026-12-13, a
+Proven through the bridge: Claude Code 2.1.337, 2.1.339, 2.1.346 and 2.1.352. On 2.1.352
+(2026-12-17, an isolated core, full-screen mode, 188 columns), one single-select question with long
+descriptions and a call of 3 mixed questions (single, multi, single) each got its answer; with the
+viewport scrolled up one mouse-wheel notch (`Waiting for your answer (ctrl+end) ↓`), the bridge sent
+`ctrl+end` once, verified the restored dialog, sent option `1`, and returned `accepted` with option 1
+answered; with the cursor moved to `4. Type something else`, the bridge refused with `The cursor in
+the terminal is not on option 1. Move it back, then send again.` (`reason_code`:
+`screen_cursor_moved`), logged one diagnostic line on stderr, and sent zero keys. Live probes on
+2.1.352 proved that `ctrl+end` only scrolls back to the bottom (at bottom, after wheel-up, after
+PageUp, on multi-select, and even with the cursor on `Type something else`: it picks no option,
+types nothing, and leaves the dialog open). Real 2.1.352 screens match the 2.1.346 Ask form and
+footers with no difference: one single-select question at 188, 70, 64 and 46 columns, one
+multi-select question at 70 and 46 columns, and 3 mixed questions at 188, 70, 64 and 46 columns. In
+plan mode (`--permission-mode plan`, 2026-12-18, isolated core, full-screen mode, 188 columns), the
+bridge accepted a single-select answer (choosing option 2), recovered and accepted a scrolled-up
+plan-mode single-select answer via one `ctrl+end`, and refused a moved-cursor plan-mode screen with
+`screen_cursor_moved` and zero keys; real plan-mode screens at 188, 70 and 46 columns (including
+wrapped `Planning:` paths and the 3-question mixed call with Review) pass, while recorded
+`ExitPlanMode` plan approval screens at 188 and 46 columns are refused with zero keys. On 2.1.346 (2026-12-13, a
 sandbox core, full-screen mode), a call of 3 single-select questions with long texts got its answers
 at 182 columns and, with the cut footer, at 64 columns. Before the cut footers were in the check,
 the bridge refused that call at 64 columns with `the terminal does not show the question as

@@ -4,9 +4,19 @@
 import { featureOn } from "../_lib/editor/features.js";
 import { OPEN_KEY, openRequest } from "../_lib/editor/open-request.js";
 import { editorPaths, editorRoots } from "../_lib/editor/paths.js";
+import { TREE_ROOT_KEY, clearTreeRoot, formatRootDisplay, treeRootFor } from "../_lib/editor/tree-root.js";
 
 /** Key in the mod's localStorage holding per-space `{ folders, selected }`. */
 export const STORAGE_KEY = "rail-files.spaces";
+
+/**
+ * POSIX `sh -c` listing script for `rail-files`.
+ * Checks directory existence and read/search permissions up front, prints NUL-delimited
+ * `kind\0name\0` pairs for up to 501 entries (skipping `.git`), and ends with `test -d "$1"`
+ * so a short listing whose last glob matched (e.g. `..notes`) exits 0 rather than returning
+ * the false status of `[ "$n" -gt 500 ] && break`.
+ */
+export const DIRECTORY_LIST_SCRIPT = 'd=${1%/}; test -d "$1" && test -r "$1" && test -x "$1" || exit 1; n=0; for p in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
 
 const MAX_SPACES = 100;
 const MAX_FOLDERS = 500;
@@ -90,19 +100,34 @@ export function isStateChange(changed, stateDir, statePath) {
 /**
  * Resolves the tree context:
  * - `"space"` mode when `enabled` and `tree` are on for a local space with a non-null space key:
- *   root is the space folder, or the editor start folder when the space has none.
+ *   root is the chosen custom root from `editor.tree-root` when valid, else the space folder
+ *   (or the editor start folder when the space has none).
  * - `"pane"` mode otherwise (feature off, no active space, or remote space): exact shipped behavior.
  */
-export function resolveContext({ activeSpace = null, fallbackFolder = null, focused = null, panes = [], features = {}, roots = FALLBACK_ROOTS }) {
+export function resolveContext({
+  activeSpace = null,
+  fallbackFolder = null,
+  focused = null,
+  panes = [],
+  features = {},
+  treeRoots = null,
+  roots = FALLBACK_ROOTS,
+}) {
   if (featureOn(features, "tree") && activeSpace && !activeSpace.machine) {
     const paths = editorPaths(roots, activeSpace.id);
     if (paths) {
-      const cwd = normalizeRoot(activeSpace.folder || fallbackFolder);
+      const spaceFolder = normalizeRoot(activeSpace.folder || fallbackFolder);
+      const chosen = treeRootFor(treeRoots, paths.key);
+      const cwd = chosen ?? spaceFolder;
+      const isCustomRoot = Boolean(chosen && chosen !== spaceFolder);
       return {
         mode: "space",
         key: `space:${paths.key}:${cwd ?? ""}`,
         spaceId: activeSpace.id,
         spaceKey: paths.key,
+        spaceFolder,
+        customRoot: isCustomRoot ? chosen : null,
+        isCustomRoot,
         cwd,
         on: null,
         statePath: paths.state,
@@ -121,10 +146,46 @@ export function resolveContext({ activeSpace = null, fallbackFolder = null, focu
     key: `pane:${JSON.stringify({ cwd: cwd ?? undefined, on, space: spaceId ?? undefined })}`,
     spaceId,
     spaceKey: null,
+    spaceFolder: null,
+    customRoot: null,
+    isCustomRoot: false,
     cwd,
     on,
     statePath: null,
     stateDir: null,
+  };
+}
+
+/**
+ * Resolves the editor's current buffer against `treeRoot`.
+ * Only returns `relFile` and `ancestors` when the current file sits strictly below `treeRoot`.
+ */
+export function followEditorFile(state, treeRoot) {
+  const absFile = currentEditorFile(state);
+  if (!absFile || !treeRoot) return { absFile: absFile ?? null, relFile: null, ancestors: [] };
+  const relFile = relativePath(absFile, treeRoot);
+  if (!relFile) return { absFile, relFile: null, ancestors: [] };
+  return { absFile, relFile, ancestors: ancestorFolders(relFile) };
+}
+
+/**
+ * Handles a root listing failure. When viewing a custom root in a local space, clears that
+ * space's `editor.tree-root` entry so the tree falls back cleanly to the space folder without
+ * looping, and returns a user-facing notice.
+ */
+export function fallbackFromRootError({ context = null, treeRoots = null, error = null, homeDir = null }) {
+  if (context?.mode === "space" && context.spaceKey && context.isCustomRoot) {
+    const shown = formatRootDisplay(context.customRoot || context.cwd, homeDir) || context.cwd || "Chosen folder";
+    return {
+      fallback: true,
+      key: TREE_ROOT_KEY,
+      nextRoots: clearTreeRoot(treeRoots, context.spaceKey),
+      notice: `Folder unavailable (${shown}) — showing space folder`,
+    };
+  }
+  return {
+    fallback: false,
+    error: String(error || "Cannot list this folder"),
   };
 }
 

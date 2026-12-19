@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -117,8 +117,14 @@ test("permission-request hook writes a 0600 record in a 0700 spool with bounded 
     const files = readdirSync(spool);
     assert.equal(files.length, 1);
     const file = path.join(spool, files[0]);
-    assert.equal(statSync(file).mode & 0o777, 0o600);
-    const raw = readFileSync(file, "utf8");
+    let raw;
+    const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      assert.equal(fstatSync(fd).mode & 0o777, 0o600);
+      raw = readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
+    }
     assert.equal(raw.includes(secret), false);
     assert.equal(raw.includes("secret_token"), false);
     const rec = JSON.parse(raw);

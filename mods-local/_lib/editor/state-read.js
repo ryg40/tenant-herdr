@@ -32,6 +32,17 @@ function markOf(value) {
   };
 }
 
+function scratchOf(value) {
+  if (!isObject(value)) return null;
+  const id = Number.isInteger(value.id) && value.id >= 1 ? value.id : null;
+  const saved_at = Number.isFinite(value.saved_at) && value.saved_at > 0 ? Math.floor(value.saved_at) : null;
+  const hide = count(value.hide);
+  const conflict = value.conflict === true;
+  return id === null && saved_at === null && hide === 0 && !conflict
+    ? null
+    : { id, saved_at, hide, conflict };
+}
+
 /** The editor state in the text of a state file, or null. */
 export function stateOf(text) {
   let raw;
@@ -49,6 +60,7 @@ export function stateOf(text) {
     branch: textOrNull(raw.branch), lsp: list(raw.lsp).filter(textOrNull), breadcrumbs: list(raw.breadcrumbs).filter(textOrNull),
     cmdline: textOrNull(raw.cmdline), message: textOrNull(raw.message),
     pickr: { on: pickr?.on === true, marks: list(pickr?.marks).map(markOf).filter(Boolean).slice(0, LIMITS.marks) },
+    scratch: scratchOf(raw.scratch),
   };
 }
 

@@ -107,7 +107,7 @@ export async function startServer() {
  * `deadline` makes the timer of one read (`cx.timer.after`); `onChange` is called when a waiting
  * session of a machine came or went since its prior good read.
  */
-export function sessions({ onUpdate = () => {}, onChange = () => {}, prior = new Map(), inFlight = new Map(), current = () => true, deadline = null } = {}) {
+export function sessions({ onUpdate = () => {}, onChange = () => {}, onMachineRead = () => {}, prior = new Map(), inFlight = new Map(), current = () => true, deadline = null } = {}) {
   return readMachines({
     names: [null, ...otherMachines()],
     prior,
@@ -115,6 +115,7 @@ export function sessions({ onUpdate = () => {}, onChange = () => {}, prior = new
     current,
     onUpdate,
     onChange,
+    onMachineRead,
     deadline,
     timeoutMs: READ_TIMEOUT,
     readMachine: async (machine) => {

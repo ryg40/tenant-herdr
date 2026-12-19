@@ -3,7 +3,9 @@
 // Reads only `copy.editor` and theme/settings; performs no file read, watch, or exec.
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { settings, theme } from "herdr";
+import { keys, settings, theme, window } from "herdr";
+import { formatSavedAgo } from "../../_lib/editor/scratch.js";
+import { terminalShortcut } from "../../_lib/editor/shell.js";
 import { isHairline, HAIRLINE_SHAPES as S } from "../../_lib/look.js";
 import { BUSY_NOTICE } from "../store.js";
 
@@ -104,9 +106,31 @@ function isBusyText(text) {
   return clean.toLowerCase() === "busy" || clean === BUSY_NOTICE;
 }
 
+function scratchStatus(state, currentBuf, now) {
+  const scratch = state?.scratch;
+  if (!scratch || !currentBuf || currentBuf.id !== scratch.id) return null;
+  if (scratch.conflict) {
+    return {
+      kind: "conflict",
+      text: "conflict (:e! / :w!)",
+      tip: "Scratch file changed on disk; autosave paused. Use :e! to reload or :w! to overwrite.",
+    };
+  }
+  if (currentBuf.modified) {
+    return {
+      kind: "unsaved",
+      text: "unsaved",
+      tip: "Scratch page saves automatically 1 s after your last edit.",
+    };
+  }
+  const text = formatSavedAgo(scratch.saved_at, now);
+  return text ? { kind: "saved", text, tip: "Scratch page autosave status" } : null;
+}
+
 export function init(copy, cx) {
   copy.own.closed = false;
   copy.own.wakeBusy = null;
+  copy.own.lastScratchText = null;
   if (copy.checking) return;
   cx.spawn(async (cx) => {
     while (!copy.own.closed) {
@@ -114,6 +138,14 @@ export function init(copy, cx) {
       if (!active || copy.own.closed) break;
       cx.notify();
     }
+  });
+  cx.timer.every(1000, (cx) => {
+    if (copy.own.closed || window()?.visible === false) return;
+    const state = copy.editor?.state;
+    const buffers = Array.isArray(state?.buffers) ? state.buffers : [];
+    const currentBuf = buffers.find((b) => b.current) ?? buffers[0] ?? null;
+    const nextText = scratchStatus(state, currentBuf, Date.now())?.text ?? null;
+    if (nextText !== copy.own.lastScratchText) cx.notify();
   });
 }
 
@@ -140,6 +172,68 @@ function busyPill(t, hairline) {
     .tooltip(BUSY_NOTICE)
     .child(div().size(5).flex_none().rounded_full().bg(t.blocked))
     .child(div().min_w(0).truncate().child(BUSY_NOTICE));
+}
+
+function terminalButton(copy, t, hairline, editor) {
+  const shell = editor?.shell;
+  if (!shell?.available) return null;
+  const remoteOnly = Boolean(editor.space && !editor.key);
+  const disabled = remoteOnly || shell.status === "off";
+  const active = !disabled && Boolean(shell.visible);
+  const stop = (_e, cx) => cx.stop_propagation();
+
+  let shortcut = "alt-shift-t";
+  if (!copy.checking) {
+    let keyList = [];
+    let platform = null;
+    try { keyList = keys(); } catch { keyList = []; }
+    try { platform = window()?.platform ?? null; } catch { platform = null; }
+    shortcut = terminalShortcut(keyList, platform);
+  }
+
+  const tip = remoteOnly
+    ? "The editor terminal runs only in a local space."
+    : disabled
+      ? "The editor terminal is off."
+      : active
+        ? `Hide terminal (${shortcut})`
+        : `Show terminal (${shortcut})`;
+
+  const btn = h_flex()
+    .id("editor-status-terminal")
+    .flex_none()
+    .h(hairline ? 17 : 18)
+    .px(hairline ? 6 : 8)
+    .items_center()
+    .justify_center()
+    .rounded(hairline ? S.radius.chip : 999)
+    .border_1()
+    .text_size(hairline ? S.fontSize.label : 10.5)
+    .font_medium()
+    .tooltip(tip)
+    .child("Terminal");
+
+  if (disabled) {
+    return btn
+      .bg(hairline ? t.chrome : t.surface)
+      .border_color(t.border)
+      .text_color(t.dim);
+  }
+
+  return btn
+    .cursor_pointer()
+    .when(active, (el) => el
+      .bg(withAlpha(t.accent, hairline ? 0.14 : 0.18))
+      .border_color(hairline ? withAlpha(t.accent, 0.55) : t.accent)
+      .text_color(t.foreground)
+      .hover((s) => s.bg(withAlpha(t.accent, hairline ? 0.22 : 0.26))))
+    .when(!active, (el) => el
+      .bg(hairline ? t.raised : t.surface)
+      .border_color(t.input)
+      .text_color(t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)))
+    .on_mouse_down("left", stop)
+    .on_click(() => { if (!copy.checking) copy.command("terminal"); });
 }
 
 export function render(copy) {
@@ -174,6 +268,8 @@ export function render(copy) {
     .when(!hairline, (el) => el.text_size(11.5))
     .text_color(t.muted);
 
+  const termBtn = terminalButton(copy, t, hairline, editor);
+
   if (!state) {
     const remoteOnly = Boolean(editor.space && !editor.key);
     const label = status === "starting"
@@ -200,7 +296,8 @@ export function render(copy) {
           .text_color(t.blocked)
           .tooltip(notice)
           .child(notice),
-      ));
+      ))
+      .when(Boolean(termBtn), (el) => el.child(termBtn));
   }
 
   const mode = modeInfo(state.mode);
@@ -344,6 +441,23 @@ export function render(copy) {
   const buffers = Array.isArray(state.buffers) ? state.buffers : [];
   const currentBuf = buffers.find((b) => b.current) ?? buffers[0] ?? null;
   const filetype = typeof currentBuf?.filetype === "string" && currentBuf.filetype ? currentBuf.filetype : null;
+  const scratchInfo = scratchStatus(state, currentBuf, Date.now());
+  copy.own.lastScratchText = scratchInfo?.text ?? null;
+
+  const scratchEl = scratchInfo
+    ? div()
+        .id("editor-status-scratch")
+        .flex_none()
+        .text_color(
+          scratchInfo.kind === "conflict"
+            ? t.blocked
+            : scratchInfo.kind === "saved"
+              ? (t.done ?? t.ansi2 ?? t.muted)
+              : t.dim,
+        )
+        .tooltip(scratchInfo.tip)
+        .child(scratchInfo.text)
+    : null;
 
   const cursor = state.cursor ?? {};
   const line = Number.isFinite(cursor.line) ? cursor.line : 0;
@@ -388,6 +502,8 @@ export function render(copy) {
     .child(modePill)
     .when(!middleAlert && Boolean(branchEl), (el) => el.child(branchEl))
     .child(middle)
+    .when(Boolean(scratchEl), (el) => el.child(scratchEl))
     .when(Boolean(ftEl), (el) => el.child(ftEl))
-    .when(Boolean(posEl), (el) => el.child(posEl));
+    .when(Boolean(posEl), (el) => el.child(posEl))
+    .when(Boolean(termBtn), (el) => el.child(termBtn));
 }

@@ -141,15 +141,37 @@ function scratch(t) {
 function snapshot(root) {
   const out = {};
   const walk = (p) => {
-    const st = fs.lstatSync(p);
     const rel = path.relative(root, p) || ".";
-    if (st.isSymbolicLink()) {
-      out[rel] = `link ${fs.readlinkSync(p)}`;
-    } else if (st.isDirectory()) {
-      out[rel] = `dir ${(st.mode & 0o777).toString(8)}`;
+    let fd;
+    try {
+      fd = fs.openSync(p, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+    } catch (err) {
+      if (err?.code === "ELOOP") {
+        out[rel] = `link ${fs.readlinkSync(p)}`;
+        return;
+      }
+      if (err?.code === "EISDIR") {
+        const st = fs.lstatSync(p);
+        out[rel] = `dir ${(st.mode & 0o777).toString(8)}`;
+        for (const n of fs.readdirSync(p)) walk(path.join(p, n));
+        return;
+      }
+      throw err;
+    }
+    let isDir = false;
+    try {
+      const st = fs.fstatSync(fd);
+      if (st.isDirectory()) {
+        out[rel] = `dir ${(st.mode & 0o777).toString(8)}`;
+        isDir = true;
+      } else {
+        out[rel] = `${(st.mode & 0o777).toString(8)} ${st.mtimeMs} ${fs.readFileSync(fd, "base64")}`;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (isDir) {
       for (const n of fs.readdirSync(p)) walk(path.join(p, n));
-    } else {
-      out[rel] = `${(st.mode & 0o777).toString(8)} ${st.mtimeMs} ${fs.readFileSync(p, "base64")}`;
     }
   };
   walk(root);

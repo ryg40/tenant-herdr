@@ -15,11 +15,33 @@ The tree pauses regular scans while the window lacks focus. The editor state wat
 When `editor.features` has `enabled` and `tree` set to `true` for a local
 space:
 
-- The root stays on the folder of the space and does not follow the focused
-  pane. Without a space folder, it uses the first live space terminal's
-  working folder or the home folder, like the editor.
-- Open folders and the selected file are saved per space key in
-  `localStorage` (`rail-files.spaces`) and come back after a restart.
+- The root uses the chosen folder in shared key `editor.tree-root`
+  (`{ <spaceKey>: "<absolute folder>" }`) when set and valid. Otherwise it uses
+  the folder of the space, regardless of focus. Without a space folder, it uses
+  the first live space terminal's working folder or your home folder, like the
+  editor.
+- **Folder path buttons and Home:** The editor's path bar shows Back, Forward,
+  Up and one clickable button for each ancestor folder of the current file
+  (showing your home folder as `~`, and collapsing middle folders into a `…`
+  popup menu when narrow). Back and Forward step through up to 50 visited files
+  per space in memory. Clicking a folder button sets that folder in
+  `editor.tree-root` (even outside the space); Up sets the parent folder of the
+  current tree root; **Home** in the Files block header clears the custom root
+  and returns to the space folder. Each space keeps its own root.
+- **Revealing the Files block (`editor.tree-reveal`):** Clicking a folder button
+  or Up writes `{ space: <spaceKey>, seq }` to `editor.tree-reveal` and ensures
+  the right rail and Files block are visible and unfolded. `rail-files` closes
+  any open inline preview for that space so the tree shows immediately.
+- **Outside-space files and deleted-root fallback:** Clicking a file under a
+  chosen root outside the space still opens it in the same space's editor via
+  `editor.open-request`. If a chosen custom root folder is deleted or cannot be
+  listed, `rail-files` shows a notice, clears that space's `editor.tree-root`
+  entry and falls back to the space folder.
+- **Git status and ignored files:** Git marks show only when the active tree
+  root sits inside a Git repository. Directory listings still show Git-ignored
+  files and folders (skipping `.git`).
+- Open folders and the selected file for the space folder are saved per space
+  key in `localStorage` (`rail-files.spaces`) and come back after a restart.
 - With `column` on, a plain click writes a request to `editor.open-request`
   (`_lib/editor/open-request.js`) for the editor of the space.
   With `column` off, the same click opens the preview.
@@ -27,8 +49,8 @@ space:
   built-in read-only preview inside the block.
 - The file shown by the editor (`current: true` in the space's state file)
   is marked in the tree, and its folders expand one time when that file
-  changes without moving the scroll position. The `state/` folder is watched
-  with `watchFolder` when it exists.
+  changes and lies strictly below the active tree root, without moving scroll
+  position. The `state/` folder is watched with `watchFolder` when it exists.
 
 When `enabled` or `tree` is off, or for a remote space, the tree follows
 the pane and previews files. In both modes, a folder closes if it fails to load.

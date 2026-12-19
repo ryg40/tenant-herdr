@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","cwd":"/workspace/demo","tools":["Read","Grep","Glob"]}
+{"type":"assistant","message":{"id":"msg_turn1","role":"assistant","content":[{"type":"text","text":"Reading project files."}],"usage":{"input_tokens":120,"cache_creation_input_tokens":1000,"cache_read_input_tokens":9000,"output_tokens":25}}}
+{"type":"assistant","message":{"id":"msg_turn1","role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"README.md"}}],"usage":{"input_tokens":120,"cache_creation_input_tokens":1000,"cache_read_input_tokens":9000,"output_tokens":40}}}
+{"type":"assistant","message":{"id":"msg_turn2","role":"assistant","content":[{"type":"text","text":"Final claude answer."}],"usage":{"input_tokens":30,"cache_creation_input_tokens":200,"cache_read_input_tokens":10100,"output_tokens":60}}}
+{"type":"result","subtype":"success","is_error":false,"result":"Final claude answer.","usage":{"input_tokens":150,"cache_creation_input_tokens":1200,"cache_read_input_tokens":19100,"output_tokens":100}}

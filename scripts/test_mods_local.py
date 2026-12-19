@@ -404,9 +404,10 @@ class ModsLocal(unittest.TestCase):
                            "PermissionRequest": [{"hooks": [{"type": "command", "command": "echo foreign-perm"}]}],
                            "SessionStart": [{"hooks": [{"type": "command", "command": "other"}]}]}}
         self.write(settings, json.dumps(other, indent=2) + "\n")
-        os.chmod(settings, 0o644)
+        os.chmod(settings, 0o700)
         first = settings.read_bytes()
         self.ok("claude-hook", "--config", str(self.config), "--apply")
+        self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o700)
         data = json.loads(settings.read_text(encoding="utf-8"))
         for key in ("model", "env", "permissions"):
             self.assertEqual(data[key], other[key])
@@ -555,11 +556,11 @@ class ModsLocal(unittest.TestCase):
         before = self.home_state()
         if os.geteuid() != 0:
             with self.subTest("the home root is read-only: the record cannot be written at all"):
-                os.chmod(self.home, 0o555)
+                os.chmod(self.home, 0o500)
                 try:
                     result = self.tool("install")
                 finally:
-                    os.chmod(self.home, 0o755)
+                    os.chmod(self.home, 0o700)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.ok("rollback")
                 self.assertEqual(self.home_state(), before)
@@ -614,6 +615,7 @@ class ModsLocal(unittest.TestCase):
         launcher = self.scratch / "user-home/.local/bin/herdr-chat-bridge"
         self.ok("install", "--with-chat-bridge")
         self.assertTrue(os.access(launcher, os.X_OK))
+        self.assertEqual(stat.S_IMODE(launcher.stat().st_mode), 0o700)
         self.ok("rollback")
         self.assertFalse(os.path.lexists(launcher))
         # A file that took the place of the launcher after the install stays.
@@ -715,7 +717,40 @@ class ModsLocal(unittest.TestCase):
         self.assertEqual(self.home_state(), before_home)
         self.assertEqual(self.outside_home(), outside)
 
-    def test_layout_plan_adds_preview_to_an_existing_editor_without_rewriting_the_layout(self):
+    def assert_editor_column_contract(self, editor_col, *, expected_active="editor-empty"):
+        def child(parent, name):
+            return next(node for node in parent["children"] if node["id"] == name)
+
+        def check_role(node, role):
+            self.assertEqual(node["content"], {"mod": "nvim-editor", "props": {"role": role}})
+
+        self.assertEqual(editor_col["type"], "column")
+        self.assertEqual([c["id"] for c in editor_col["children"]], ["editor-tabs", "editor-body", "editor-status"])
+        check_role(child(editor_col, "editor-tabs"), "tabs")
+        check_role(child(editor_col, "editor-status"), "status")
+        body = child(editor_col, "editor-body")
+        self.assertEqual(body["type"], "column")
+        self.assertEqual([c["id"] for c in body["children"]], ["editor-terms", "editor-shell"])
+        terms = child(body, "editor-terms")
+        self.assertEqual(terms["type"], "stack")
+        self.assertEqual(terms["active"], expected_active)
+        self.assertEqual(terms["size"], {"weight": 0.8})
+        check_role(child(terms, "editor-empty"), "empty")
+        previews = [c for c in terms["children"] if c["id"] == "editor-preview"]
+        self.assertEqual(len(previews), 1)
+        self.assertEqual(previews[0]["type"], "block")
+        check_role(previews[0], "preview")
+        shell = child(body, "editor-shell")
+        self.assertEqual(shell["type"], "stack")
+        self.assertEqual(shell["size"], {"weight": 0.2})
+        self.assertEqual(shell["active"], "editor-shells-empty")
+        self.assertEqual(shell["header"]["height"], 24)
+        self.assertEqual(shell["header"]["position"], "top")
+        check_role(shell["header"], "shell")
+        check_role(shell["children"][0], "shell-empty")
+        return body, terms, previews[0], shell
+
+    def test_layout_plan_adds_preview_and_shell_to_an_existing_editor_without_rewriting_the_layout(self):
         self.editor_mod()
         self.ok("install")
         layout = self.home / "layouts/personal.json"
@@ -738,23 +773,17 @@ class ModsLocal(unittest.TestCase):
         layout.write_bytes(original)
         self.ok("layout-plan", "personal", "--apply")
         upgraded = layout.read_bytes()
-        # One insertion preserves all original bytes, wherever the new child goes.
-        self.assertGreater(len(upgraded), len(original))
-        prefix = os.path.commonprefix((original, upgraded))
-        suffix = os.path.commonprefix((original[::-1], upgraded[::-1]))
-        self.assertGreaterEqual(len(prefix) + len(suffix), len(original))
 
         doc = json.loads(upgraded)
-        stack = next(node for node in doc["children"][0]["children"] if node["id"] == "editor-terms")
-        previews = [child for child in stack["children"] if child["id"] == "editor-preview"]
-        self.assertEqual(len(previews), 1)
-        block = previews[0]
-        self.assertEqual(block["type"], "block")
-        self.assertEqual(block["content"]["mod"], "nvim-editor")
-        self.assertEqual(block["content"]["props"]["role"], "preview")
-        stack["children"].remove(block)
+        editor_col = doc["children"][0]
+        _, stack, preview_block, _ = self.assert_editor_column_contract(editor_col, expected_active="editor-term-abc")
+        # Stripping only the newly added preview/size/body/shell yields the exact original JSON.
+        stack["children"].remove(preview_block)
+        del stack["size"]
+        editor_col["children"][1] = stack
         self.assertEqual(doc, json.loads(original))
 
+        # Idempotent: a second apply changes nothing.
         before = tree(self.home, times=True)
         self.ok("layout-plan", "personal", "--apply")
         self.assertEqual(tree(self.home, times=True), before)
@@ -764,6 +793,96 @@ class ModsLocal(unittest.TestCase):
         refusal = self.tool("layout-plan", "personal", "--apply")
         self.assertNotEqual(refusal.returncode, 0, refusal.stdout + refusal.stderr)
         self.assertEqual(tree(self.home, times=True), before)
+
+    def test_layout_plan_refuses_editor_upgrade_exceeding_host_depth_limit(self):
+        self.editor_mod()
+        self.ok("install")
+        # Mirrors the old Hairline layout depth (15 before upgrade) with a custom nested prop on
+        # editor-empty so wrapping editor-terms in editor-body would reach depth 17 (> QuickJS 16).
+        base = {
+            "id": "root",
+            "type": "row",
+            "theme": "obsidian-hairline",
+            "floating": [{"id": "editor-sync", "content": {"mod": "nvim-editor", "props": {"role": "sync"}}}],
+            "children": [
+                {"id": "work", "type": "column", "children": [
+                    {"id": "work-body", "type": "row", "children": [
+                        {"id": "work-main", "type": "column", "children": [
+                            {"id": "main", "type": "block", "content": {"tab": "active"}},
+                        ]},
+                        {"id": "editor", "type": "column", "hidden": True, "size": {"px": 517}, "children": [
+                            {"id": "editor-tabs", "type": "block", "content": {"mod": "nvim-editor", "props": {"role": "tabs"}}},
+                            {"id": "editor-terms", "type": "stack", "active": "editor-empty", "children": [
+                                {"id": "editor-empty", "type": "block", "content": {
+                                    "mod": "nvim-editor", "props": {"role": "empty", "custom": {"value": 1}},
+                                }},
+                            ]},
+                            {"id": "editor-status", "type": "block", "content": {"mod": "nvim-editor", "props": {"role": "status"}}},
+                        ]},
+                        {"id": "right", "type": "stack", "active": "right-panels", "children": [
+                            {"id": "right-panels", "type": "column", "children": [
+                                {"id": "editor-side", "type": "block", "hidden": True,
+                                 "content": {"mod": "nvim-editor", "props": {"role": "side"}}},
+                            ]},
+                        ]},
+                    ]},
+                ]},
+            ],
+        }
+        for label, theme in (("hairline", "obsidian-hairline"), ("pill", "tokyo-pill")):
+            with self.subTest(label):
+                doc = json.loads(json.dumps(base))
+                doc["theme"] = theme
+                layout = self.home / f"layouts/deep-{label}.json"
+                twin = self.home / f"layouts/deep-{label}-hairline.json"
+                original = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+                layout.write_bytes(original)
+                before = tree(self.home, times=True)
+
+                dry = self.tool("layout-plan", f"deep-{label}")
+                self.assertNotEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+                self.assertEqual(layout.read_bytes(), original)
+                self.assertEqual(tree(self.home, times=True), before)
+
+                applied = self.tool("layout-plan", f"deep-{label}", "--apply")
+                self.assertNotEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+                self.assertEqual(layout.read_bytes(), original)
+                self.assertFalse(os.path.lexists(twin))
+                self.assertEqual(tree(self.home, times=True), before)
+
+    def test_layout_plan_leaves_a_layout_without_editor_column_place_unchanged(self):
+        self.editor_mod()
+        self.ok("install")
+        cases = (
+            ("minimal", {
+                "id": "root",
+                "type": "row",
+                "theme": "obsidian-hairline",
+                "children": [
+                    {"id": "main", "type": "block", "content": {"tab": "active"}},
+                ],
+            }),
+            ("right-in-column", {
+                "id": "root",
+                "type": "column",
+                "theme": "obsidian-hairline",
+                "children": [
+                    {"id": "main", "type": "block", "content": {"tab": "active"}},
+                    {"id": "right", "type": "column", "children": [
+                        {"id": "walkr", "type": "block", "content": {"mod": "walkr"}},
+                    ]},
+                ],
+            }),
+        )
+        for label, doc in cases:
+            with self.subTest(label):
+                layout = self.home / f"layouts/{label}.json"
+                original = (json.dumps(doc, indent=2) + "\n").encode("utf-8")
+                layout.write_bytes(original)
+                before = tree(self.home, times=True)
+                self.ok("layout-plan", label, "--apply")
+                self.assertEqual(layout.read_bytes(), original)
+                self.assertEqual(tree(self.home, times=True), before)
 
     def test_layout_plan_adds_only_editor_static_nodes_and_refuses_conflicting_ids(self):
         self.editor_mod()
@@ -817,16 +936,8 @@ class ModsLocal(unittest.TestCase):
         row = work_body(after)
         self.assertEqual([c["id"] for c in row["children"]], ["work-main", "editor", "right"])
         editor_col = child(row, "editor")
-        self.assertEqual(editor_col["type"], "column")
         self.assertTrue(editor_col["hidden"])
-        self.assertEqual([c["id"] for c in editor_col["children"]], ["editor-tabs", "editor-terms", "editor-status"])
-        check_role(child(editor_col, "editor-tabs"), "tabs")
-        terms = child(editor_col, "editor-terms")
-        self.assertEqual(terms["type"], "stack")
-        self.assertEqual(terms["active"], "editor-empty")
-        check_role(child(terms, "editor-empty"), "empty")
-        check_role(child(terms, "editor-preview"), "preview")
-        check_role(child(editor_col, "editor-status"), "status")
+        self.assert_editor_column_contract(editor_col, expected_active="editor-empty")
         side_node = child(panels(after), "editor-side")
         self.assertTrue(side_node["hidden"])
         check_role(side_node, "side")
@@ -857,10 +968,15 @@ class ModsLocal(unittest.TestCase):
             ("editor-sync float wrong mod", lambda d: d["floating"].append({"id": "editor-sync", "content": {"mod": "a"}})),
             ("editor-sync non-float", lambda d: d["children"].append({"id": "editor-sync", "type": "block", "content": {"mod": "nvim-editor", "props": {"role": "sync"}}})),
             ("editor wrong type", lambda d: work_body(d)["children"].append({"id": "editor", "type": "block", "content": {"mod": "a"}})),
+            ("editor-body wrong type", lambda d: work_body(d)["children"].append({"id": "editor-body", "type": "block", "content": {"mod": "a"}})),
             ("editor-tabs wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-tabs", "type": "block", "content": {"mod": "a"}})),
             ("editor-terms wrong type", lambda d: work_body(d)["children"].append({"id": "editor-terms", "type": "block", "content": {"tab": "active"}})),
             ("editor-empty wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-empty", "type": "block", "content": {"mod": "a"}})),
             ("editor-preview wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-preview", "type": "block", "content": {"mod": "a"}})),
+            ("editor-shell wrong type", lambda d: work_body(d)["children"].append({"id": "editor-shell", "type": "block", "content": {"mod": "a"}})),
+            ("editor-shell-bar wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-shell-bar", "type": "block", "content": {"mod": "a"}})),
+            ("editor-shells wrong type", lambda d: work_body(d)["children"].append({"id": "editor-shells", "type": "block", "content": {"mod": "a"}})),
+            ("editor-shells-empty wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-shells-empty", "type": "block", "content": {"mod": "a"}})),
             ("editor-status wrong mod", lambda d: work_body(d)["children"].append({"id": "editor-status", "type": "block", "content": {"mod": "a"}})),
             ("editor-side wrong mod", lambda d: panels(d)["children"].append({"id": "editor-side", "type": "block", "content": {"mod": "a"}})),
         )
@@ -876,6 +992,22 @@ class ModsLocal(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, f"{label}: {result.stdout}{result.stderr}")
                 self.assertEqual(conflict.read_text(encoding="utf-8"), raw, label)
                 self.assertFalse(os.path.lexists(conflict_twin), label)
+
+    def test_defaults_local_shared_sets_changes_only_workspace_panels_without_overwriting_user(self):
+        real_shared = json.loads((TOOL.parent.parent / "defaults-local/shared.json").read_text(encoding="utf-8"))
+        self.assertEqual(real_shared.get("workspace.panels"), ["changes"])
+        self.src("defaults-local/shared.json", json.dumps(real_shared, indent=2) + "\n")
+        self.ok("install")
+        installed = json.loads((self.home / "shared.json").read_text(encoding="utf-8"))
+        self.assertEqual(installed.get("workspace.panels"), ["changes"])
+        self.ok("rollback")
+        self.assertFalse(os.path.lexists(self.home / "shared.json"))
+        # Existing user workspace.panels is preserved untouched.
+        self.write(self.home / "settings.json", '{\n  "zoom": 1.0\n}\n')
+        self.write(self.home / "shared.json", '{"workspace.panels": ["files", "changes"]}\n')
+        self.ok("install")
+        kept = json.loads((self.home / "shared.json").read_text(encoding="utf-8"))
+        self.assertEqual(kept.get("workspace.panels"), ["files", "changes"])
 
 
 if __name__ == "__main__":

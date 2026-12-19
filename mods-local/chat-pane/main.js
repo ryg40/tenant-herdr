@@ -3389,7 +3389,9 @@ export default class ChatPane extends View {
         const sentAt = outcome.sent ? Date.now() : 0;
         const refusedBeforeDispatch = Boolean(
           !outcome.sent && !outcome.stoppedMidSequence && (outcome.sentCount ?? 0) === 0
-          && PRE_DISPATCH_REFUSAL_REASONS.has(outcome.reason),
+          && (PRE_DISPATCH_REFUSAL_REASONS.has(outcome.reason)
+            || outcome.screenCheckFailed === true
+            || outcome.scrollRecoveryFailed === true),
         );
         let keptUnknownLock = false;
         if (lockWritten) {

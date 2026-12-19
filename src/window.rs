@@ -10746,13 +10746,11 @@ export default class Probe extends View { render() { return div().child("probe")
         // rounding is allowed.
         assert!(
             bounds.right() >= gpui::px(780.) && bounds.right() <= gpui::px(793.),
-            "popup is not snapped to the right margin: right = {:?}",
-            bounds.right(),
+            "popup is not snapped to the right margin",
         );
         assert!(
             bounds.left() >= gpui::px(8.),
-            "popup lost its left margin: left = {:?}",
-            bounds.left(),
+            "popup lost its left margin",
         );
     }
 

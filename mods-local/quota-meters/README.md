@@ -124,6 +124,7 @@ reads no settings file. A writer that uses another folder is not read.
   reset (`n/a`) or a refused shape follows the existing rules.
 - A back-off of the Antigravity reading, or an empty reading (an API-key sign-in), gives no row, as in the
   footer.
+- To refresh the Antigravity row, the owner runs `tenant-pi account login antigravity`. Add `--no-browser` on a host without a browser.
 - The mod never runs `agy`. The footer and the status lines run it, and only with a sign-in file or with the footer setting
   `antigravityUsage` `"on"`.
 

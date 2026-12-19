@@ -1,0 +1,49 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.352",
+  "columns": 46,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.352 plan-mode screen (hc read --json --lines 0), full-screen mode, --permission-mode plan, 46 columns, 2026-12-18. Long Planning: path wraps across 2 lines (starting on the Planning: line and continuing indented by 2 spaces); real home path replaced with equal-length neutral /home/example/.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick mode?",
+        "header": "Mode",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "A",
+            "description": "a"
+          },
+          {
+            "label": "B",
+            "description": "b"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0
+  ],
+  "keys": [
+    "1"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": {
+    "name": "claude-2.1.352-plan-one-single-wrap2-c46",
+    "index": 0,
+    "count": 1
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────\n  Planning: /home/example/.claude/plans/call\n  -askuserquestion-with-1-swirling-zephyr.md\n\n  Ask · Mode\n\n  Pick mode?\n  ❯ 1. A\n       a\n    2. B\n       b\n    3. Type something else\n\n  enter to select · esc to cancel"
+  }
+}

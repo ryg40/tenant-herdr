@@ -1,0 +1,53 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.352",
+  "columns": 70,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.352 screen (hc read --json --lines 0), full-screen mode, 70 columns, 2026-12-17. One single-select question wider than 80 cells with three options and long descriptions.",
+  "question": {
+    "questions": [
+      {
+        "question": "After the review and the main merge, port the visual summary page to the second host and push to the remote, so scheduled runs there get it too?",
+        "header": "Port",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Port and push (Recommended)",
+            "description": "Cherry-pick to /srv/apps/sample-kit, run the full check there, push to the remote. The helper and summary links point into the checkout."
+          },
+          {
+            "label": "Main host only",
+            "description": "Keep the change on the main branch. Scheduled runs on the second host keep the text page."
+          },
+          {
+            "label": "Defer",
+            "description": "Decide after you check the sample."
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0
+  ],
+  "keys": [
+    "1"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": {
+    "name": "claude-2.1.352-one-single-c70",
+    "index": 0,
+    "count": 1
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────────────────────────────\n  Ask · Port\n\n  │ After the review and the main merge, port the visual summary\n  │ page to the second host and push to the remote, so scheduled\n  │ runs there get it too?\n  ❯ 1. Port and push (Recommended)\n       Cherry-pick to /srv/apps/sample-kit, run the full check\n       there, push to the remote. The helper and summary links point\n       into the checkout.\n    2. Main host only\n       Keep the change on the main branch. Scheduled runs on the\n       second host keep the text page.\n    3. Defer\n       Decide after you check the sample.\n    4. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel"
+  }
+}

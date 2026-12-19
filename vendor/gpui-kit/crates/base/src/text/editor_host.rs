@@ -1164,9 +1164,10 @@ mod tests {
                 let caret = leaf.caret_for_position(point(x, y));
                 assert_eq!(caret.index, leaf.index_for_position(point(x, y)));
                 let pos = leaf.position_for_caret(caret);
+                // HERDR: omit geometry values from assertion message (CodeQL rust/cleartext-logging).
                 assert!(
                     (pos.y - row_top).abs() <= line / 2.,
-                    "row {row} x {x:?}: {caret:?} at {pos:?}, row top {row_top:?}"
+                    "caret position must stay on the clicked visual line"
                 );
                 if leaf.position_for_index(caret.index).y != pos.y {
                     wraps += 1;
@@ -1272,9 +1273,10 @@ mod tests {
         let mut x = bounds.left() - px(4.);
         while x <= bounds.right() + px(4.) {
             let index = leaf.index_for_position(point(x, y));
+            // HERDR: omit hit values from assertion message (CodeQL rust/cleartext-logging).
             assert!(
                 boundaries.contains(&index),
-                "hit at {x:?} returned {index}, inside a grapheme of {text:?}"
+                "hit landed inside a grapheme"
             );
             let mut edited = text.clone();
             edited.insert(index, '|');

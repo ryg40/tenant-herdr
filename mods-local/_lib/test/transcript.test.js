@@ -5,6 +5,7 @@ import { pendingQuestionsInActiveTurn } from "../../chat-pane/thread-format.js";
 import assert from "node:assert/strict";
 import {
   TranscriptParser,
+  activeOpenTurn,
   buildFooterStats,
   extractToolOutput,
   foldToolOutput,
@@ -571,6 +572,115 @@ test("a Pi image-only user row keeps the next question open without a continuati
   const call = newestUnansweredToolCall(turns);
   assert.equal(call?.id, JSON.parse(ask).message.content.find((block) => block.type === "toolCall").id);
   assert.ok(pendingQuestionsInActiveTurn(turns).some(({ item }) => item === call));
+});
+
+test("a Claude Code AskUserQuestion after a Stop hook block is the open question while a finished reply stays closed", () => {
+  const prompt = JSON.stringify({
+    type: "user",
+    isSidechain: false,
+    timestamp: "2026-12-01T10:00:00.000Z",
+    message: { role: "user", content: "Summarize status." },
+  });
+  const reply = JSON.stringify({
+    type: "assistant",
+    isSidechain: false,
+    timestamp: "2026-12-01T10:00:02.000Z",
+    message: {
+      id: "msg_reply_1",
+      role: "assistant",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "Status report complete." }],
+    },
+  });
+  const hookOk = JSON.stringify({
+    type: "attachment",
+    isSidechain: false,
+    timestamp: "2026-12-01T10:00:02.100Z",
+    attachment: { type: "hook_success", hookEvent: "Stop", hookName: "Stop", exitCode: 0 },
+  });
+  const okSummary = JSON.stringify({
+    type: "system",
+    isSidechain: false,
+    subtype: "stop_hook_summary",
+    timestamp: "2026-12-01T10:00:02.200Z",
+    hookCount: 1,
+    hookErrors: [],
+    preventedContinuation: false,
+  });
+  const feedback = JSON.stringify({
+    type: "user",
+    isSidechain: false,
+    isMeta: true,
+    rowSource: "hook",
+    hookFeedback: { event: "Stop", text_at: 20 },
+    timestamp: "2026-12-01T10:00:02.300Z",
+    message: { role: "user", content: "Stop hook feedback:\nAsk before continuing." },
+  });
+  const hookBlock = JSON.stringify({
+    type: "attachment",
+    isSidechain: false,
+    timestamp: "2026-12-01T10:00:02.310Z",
+    attachment: {
+      type: "hook_blocking_error",
+      hookEvent: "Stop",
+      hookName: "Stop",
+      blockingError: { blockingError: "Ask before continuing." },
+    },
+  });
+  const blockSummary = JSON.stringify({
+    type: "system",
+    isSidechain: false,
+    subtype: "stop_hook_summary",
+    timestamp: "2026-12-01T10:00:02.320Z",
+    hookCount: 2,
+    hookErrors: ["Ask before continuing."],
+    preventedContinuation: false,
+  });
+  const ask = JSON.stringify({
+    type: "assistant",
+    isSidechain: false,
+    timestamp: "2026-12-01T10:00:04.000Z",
+    message: {
+      id: "msg_ask_1",
+      role: "assistant",
+      stop_reason: "tool_use",
+      content: [{
+        type: "tool_use",
+        id: "toolu_stop_q1",
+        name: "AskUserQuestion",
+        input: {
+          questions: [{
+            question: "Proceed with next step?",
+            header: "Next",
+            multiSelect: false,
+            options: [
+              { label: "Yes", description: "Continue now" },
+              { label: "No", description: "Wait" },
+            ],
+          }],
+        },
+      }],
+    },
+  });
+
+  // A turn that ended with its reply and nothing after stays closed.
+  const closed = parseTranscript([prompt, reply, hookOk, okSummary]);
+  assert.equal(activeOpenTurn(closed.turns), null);
+  assert.equal(newestUnansweredToolCall(closed.turns), null);
+
+  // After a Stop hook block and later AskUserQuestion in the same turn, that question is open
+  // while the earlier reply remains on the turn.
+  for (const lines of [
+    [prompt, reply, hookOk, feedback, hookBlock, blockSummary, ask],
+    [prompt, reply, feedback, blockSummary, ask],
+  ]) {
+    const { turns } = parseTranscript(lines);
+    const call = newestUnansweredToolCall(turns);
+    assert.equal(call?.id, "toolu_stop_q1");
+    assert.ok(pendingQuestionsInActiveTurn(turns).some(({ item }) => item === call));
+    const last = turns.at(-1);
+    assert.ok(last.items.some((item) => item.kind === "text" && item.itemKey === last.finalReplyItemKey));
+  }
 });
 
 test("transcript parser keeps questions and answers for recorded Claude Code and Pi question calls", () => {

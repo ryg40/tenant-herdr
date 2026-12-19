@@ -6,14 +6,19 @@ import { readdirSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { parseTranscript } from "../transcript.js";
 import {
+  QUESTION_SCROLL_BOTTOM_KEY,
+  SAFE_QUESTION_KEYS,
   classifyQuestionCard,
   deliverQuestionAnswers,
   deliverQuestionKey,
+  isSafeQuestionKey,
+  isScreenReasonCode,
   probeKeysConditionsSupport,
   questionKeysForSubmission,
   questionScreensBeforeKeys,
   sendQuestionKeySequence,
   sendQuestionKeys,
+  sendQuestionScrollBottomKey,
   verifyQuestionScreenRead,
   verifyQuestionScreenStep,
 } from "../question-keys.js";
@@ -1558,5 +1563,315 @@ test("a narrow Claude Code 2.1.346 screen with the footer of another step, a mix
     const { out, keyCalls } = await deliverOnScreens(three.question.questions, three.picks, () => screen);
     assert.equal(out.sent, false, lastLine(screen));
     assert.deepEqual(keyCalls, [], lastLine(screen));
+  }
+});
+
+// Real Claude Code 2.1.352 screens (full-screen mode, 2026-12-17): 2.1.352 draws the same Ask form
+// and lower-case / cut footers as 2.1.346.
+const ASK352_SINGLE_FORMS = [188, 70, 64, 46].map((c) => recordedForm(`claude-2.1.352-one-single-c${c}`));
+const ASK352_MULTI_FORMS = [70, 46].map((c) => recordedForm(`claude-2.1.352-one-multi-c${c}`));
+const ASK352_THREE_FORMS = [188, 70, 64, 46].map((c) => recordedForm(`claude-2.1.352-three-mixed-c${c}`));
+const ASK352_SINGLE_OTHER = screenOf("claude-2.1.352-one-single-c188-q1-other-open");
+const ASK352_SINGLE_SCROLLED = screenOf("claude-2.1.352-one-single-c188-q1-scrolled");
+const ASK352_SINGLE_TRANSCRIPT = screenOf("claude-2.1.352-one-single-c188-q1-transcript");
+
+test("Claude Code 2.1.352 single-select screens at 188, 70, 64 and 46 columns match, and open custom-answer, transcript, or scrolled-up screens return their exact reason", () => {
+  for (const form of ASK352_SINGLE_FORMS) {
+    const plan = { harness: "claude", question: form.question, picks: form.picks };
+    const [step] = questionScreensBeforeKeys(plan);
+    assert.deepEqual(verifyQuestionScreenRead({ ...plan, screenRead: hcReadJson(form.screens[0]), step }), { ok: true }, form.name);
+  }
+  const wide = ASK352_SINGLE_FORMS[0];
+  const plan = { harness: "claude", question: wide.question, picks: wide.picks };
+  const [step] = questionScreensBeforeKeys(plan);
+  const draft = wide.screens[0].replace("    4. Type something else", "    4. abc");
+  const otherDraft = ASK352_SINGLE_OTHER.replace("  ❯ 4. Type something else", "  ❯ 4. abc");
+  const scrolledMoved = moveCursor(ASK352_SINGLE_SCROLLED, 1, 2);
+  const scrolledDraft = ASK352_SINGLE_SCROLLED.replace("    4. Type something else", "    4. abc");
+  const scrolledOverlay46 = withFooter(wide.screens[0], "  en Waiting for your answer (ctrl+end) ↓");
+  const transcript70 = ASK352_SINGLE_TRANSCRIPT.replace(
+    lastLine(ASK352_SINGLE_TRANSCRIPT),
+    "  dialog waiting · Showing detailed transcript · ctrl+o to toggle · ?…",
+  );
+  const transcript46 = ASK352_SINGLE_TRANSCRIPT.replace(
+    lastLine(ASK352_SINGLE_TRANSCRIPT),
+    "  dialog waiting · Showing detailed transcrip…",
+  );
+  assert.notEqual(draft, wide.screens[0]);
+  assert.notEqual(otherDraft, ASK352_SINGLE_OTHER);
+  for (const [label, screen, wantReason] of [
+    ["open custom-answer field (untouched)", ASK352_SINGLE_OTHER, "screen_cursor_moved"],
+    ["open custom-answer field with draft", otherDraft, "screen_other_modified"],
+    ["scrolled-up fullscreen viewport", ASK352_SINGLE_SCROLLED, "screen_scrolled"],
+    ["scrolled-up with cursor on option 2", scrolledMoved, "screen_cursor_moved"],
+    ["scrolled-up with draft in row 4", scrolledDraft, "screen_other_modified"],
+    ["scrolled-up partial 46-col overlay", scrolledOverlay46, "screen_unrecognized"],
+    ["detailed transcript view (ctrl+o, 188 cols)", ASK352_SINGLE_TRANSCRIPT, "screen_transcript_open"],
+    ["detailed transcript view (ctrl+o, 70 cols)", transcript70, "screen_transcript_open"],
+    ["detailed transcript view (ctrl+o, 46 cols)", transcript46, "screen_transcript_open"],
+    ["draft in custom-answer row", draft, "screen_other_modified"],
+    ["cursor on option 2", moveCursor(wide.screens[0], 1, 2), "screen_cursor_moved"],
+  ]) {
+    const res = verifyQuestionScreenRead({ ...plan, screenRead: hcReadJson(screen), step });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.reason, wantReason, label);
+    assert.equal(isScreenReasonCode(res.reason), true, `${label}: known enum code`);
+  }
+});
+
+test("Claude Code 2.1.352 multi-select and 3-question mixed forms deliver their key plans across widths, recover once from scrolled-up, and send no key on other refusals", async () => {
+  for (const form of [...ASK352_MULTI_FORMS, ...ASK352_THREE_FORMS]) {
+    // deliverQuestionAnswers reads before key 0 and before each verifyBefore step, not before intra-question toggles.
+    const steps = questionScreensBeforeKeys({ harness: "claude", question: form.question, picks: form.picks });
+    assert.deepEqual(steps, form.steps, `${form.name}: steps`);
+    const readScreens = form.screens.filter((_, i) => i === 0 || form.steps[i].kind !== "toggled");
+    const { out, keyCalls } = await deliverOnScreens(
+      form.question.questions,
+      form.picks,
+      (i) => readScreens[Math.min(i, readScreens.length - 1)],
+    );
+    assert.equal(out.sent, true, form.name);
+    assert.deepEqual(keyCalls, form.keys.map(keyCall), form.name);
+  }
+
+  // Scrolled-up 3-question and multi-select forms recover by sending ctrl+end once, then the normal keys.
+  const three188 = ASK352_THREE_FORMS[0];
+  const first = three188.screens[0];
+  const scrolledFirst = withFooter(first, lastLine(ASK352_SINGLE_SCROLLED));
+  const threeReadScreens = three188.screens.filter((_, i) => i === 0 || three188.steps[i].kind !== "toggled");
+  {
+    const recoveredScreens = [scrolledFirst, ...threeReadScreens];
+    const { out, keyCalls } = await deliverOnScreens(
+      three188.question.questions,
+      three188.picks,
+      (i) => recoveredScreens[Math.min(i, recoveredScreens.length - 1)],
+    );
+    assert.equal(out.sent, true, "3Q scrolled recovers after ctrl+end");
+    assert.deepEqual(keyCalls, [keyCall(QUESTION_SCROLL_BOTTOM_KEY), ...three188.keys.map(keyCall)]);
+  }
+  const multi70 = ASK352_MULTI_FORMS[0];
+  const scrolledMulti = withFooter(multi70.screens[0], lastLine(ASK352_SINGLE_SCROLLED));
+  const multiReadScreens = multi70.screens.filter((_, i) => i === 0 || multi70.steps[i].kind !== "toggled");
+  {
+    const recoveredScreens = [scrolledMulti, ...multiReadScreens];
+    const { out, keyCalls } = await deliverOnScreens(
+      multi70.question.questions,
+      multi70.picks,
+      (i) => recoveredScreens[Math.min(i, recoveredScreens.length - 1)],
+    );
+    assert.equal(out.sent, true, "multi-select scrolled recovers after ctrl+end");
+    assert.deepEqual(keyCalls, [keyCall(QUESTION_SCROLL_BOTTOM_KEY), ...multi70.keys.map(keyCall)]);
+  }
+
+  // Second failed read after ctrl+end refuses with screen_scrolled, sending ctrl+end only once and zero answer keys.
+  {
+    const { out, keyCalls } = await deliverOnScreens(three188.question.questions, three188.picks, () => scrolledFirst);
+    assert.equal(out.sent, false);
+    assert.equal(out.reason, "screen_scrolled");
+    assert.equal(out.screenCheckFailed, true);
+    assert.equal(out.sentCount, 0);
+    assert.deepEqual(keyCalls, [keyCall(QUESTION_SCROLL_BOTTOM_KEY)]);
+  }
+
+  // Non-recoverable failures (including scrolled-up with a moved cursor or overlaid footer) send zero keys, no ctrl+end.
+  const wrong = [
+    moveCursor(scrolledFirst, 1, 2),
+    withFooter(first, "  en Waiting for your answer (ctrl+end) ↓"),
+    withFooter(first, "  ↑/↓ to navigate · ←/→ to switch · Enter to select · esc to cancel"),
+    withFooter(first, "  ↑/↓ to navigate · enter to select · esc to cancel"),
+    moveCursor(first, 1, 2),
+    ASK352_SINGLE_TRANSCRIPT,
+  ];
+  for (const screen of wrong) {
+    assert.notEqual(screen, first);
+    const { out, keyCalls } = await deliverOnScreens(three188.question.questions, three188.picks, () => screen);
+    assert.equal(out.sent, false, lastLine(screen));
+    assert.deepEqual(keyCalls, [], lastLine(screen));
+  }
+
+  // Every other recorded refused fixture refuses with zero keys (no recovery key).
+  for (const [name, file] of SCREEN_FILES) {
+    if (file.expect.ok || file.expect.code === "screen_scrolled") continue;
+    if (file.step.kind !== "question" || file.step.questionIndex !== 0) continue;
+    const qs = file.question.questions;
+    if (qs.length === 1 && !qs[0].multiSelect) continue;
+    const snap = parseTranscript(file.harness === "claude" ? claudePendingLines({ questions: qs }) : piPendingLines({ questions: qs }));
+    const card = snap.turns[0].items[0];
+    const target = targetOf(file.harness);
+    const keyCalls = [];
+    const out = await deliverQuestionAnswers({
+      boundAddress: "t8",
+      expectedInstanceKey: target.instanceKey,
+      expectedSession: EXPECT,
+      cardItemKey: card.itemKey,
+      cardCallId: card.id,
+      picks: file.picks,
+      readFresh: async () => ({ target, verifiedSession: SESSION, turns: snap.turns }),
+      hcFn: async (args) => {
+        if (args[0] === "read") return { code: 0, stdout: JSON.stringify(file.read), stderr: "" };
+        keyCalls.push(args);
+        return { code: 0, stdout: JSON.stringify({ status: "blocked", turn: 1 }), stderr: "" };
+      },
+    });
+    assert.equal(out.sent, false, `${name}: refused`);
+    assert.equal(out.reason, file.expect.code, `${name}: exact code`);
+    assert.deepEqual(keyCalls, [], `${name}: zero keys including no recovery key`);
+  }
+});
+
+test("ctrl+end stays outside SAFE_QUESTION_KEYS and sendQuestionScrollBottomKey fails closed on bad inputs or core refusals", async () => {
+  assert.equal(isSafeQuestionKey(QUESTION_SCROLL_BOTTOM_KEY), false);
+  assert.equal(SAFE_QUESTION_KEYS.includes(QUESTION_SCROLL_BOTTOM_KEY), false);
+  const condition = { blocked: "question", app: "claude-code", record: SID };
+  const asAnswerKey = await sendQuestionKeys({
+    address: "t8",
+    keys: [QUESTION_SCROLL_BOTTOM_KEY],
+    condition,
+    hcFn: async () => { throw new Error("must not call hc"); },
+  });
+  assert.equal(asAnswerKey.ok, false);
+  assert.equal(asAnswerKey.reason, "unsafe_keys");
+
+  for (const [label, args, wantReason] of [
+    ["no address", { address: "  ", condition, hcFn: async () => ({ code: 0 }) }, "no_address"],
+    ["no condition", { address: "t8", condition: null, hcFn: async () => ({ code: 0 }) }, "no_condition"],
+    ["no sender", { address: "t8", condition, hcFn: null }, "no_sender"],
+    ["no response", { address: "t8", condition, hcFn: async () => null }, "no_response"],
+    ["status_mismatch", { address: "t8", condition, hcFn: async () => ({ code: 10, stdout: "", stderr: "" }) }, "status_mismatch"],
+    ["draft_held", { address: "t8", condition, hcFn: async () => ({ code: 12, stdout: "", stderr: "" }) }, "draft_held"],
+    ["exec_error", { address: "t8", condition, hcFn: async () => { throw new Error("boom"); } }, "exec_error"],
+  ]) {
+    const res = await sendQuestionScrollBottomKey(args);
+    assert.equal(res.ok, false, label);
+    assert.equal(res.reason, wantReason, label);
+  }
+});
+
+// Real Claude Code 2.1.352 plan-mode screens (`--permission-mode plan`, 2026-12-18).
+const PLAN352_SINGLE_188 = recordedForm("claude-2.1.352-plan-one-single-c188");
+const PLAN352_SINGLE_46 = recordedForm("claude-2.1.352-plan-one-single-c46");
+const PLAN352_SINGLE_46_WRAP2 = recordedForm("claude-2.1.352-plan-one-single-wrap2-c46");
+const PLAN352_THREE_188 = recordedForm("claude-2.1.352-plan-three-mixed-c188");
+const PLAN352_SINGLE_SCROLLED = screenOf("claude-2.1.352-plan-one-single-c188-q1-scrolled");
+const PLAN352_SINGLE_OTHER = screenOf("claude-2.1.352-plan-one-single-c188-q1-other-open");
+const PLAN352_EXIT_188 = screenOf("claude-2.1.352-plan-one-single-c188-q1-exit-plan");
+const PLAN352_EXIT_46 = screenOf("claude-2.1.352-plan-one-single-c46-q1-exit-plan");
+
+test("plan-mode question screens pass across widths and send their keys, including after one scrolled-up recovery", async () => {
+  for (const form of [PLAN352_SINGLE_188, PLAN352_SINGLE_46, PLAN352_SINGLE_46_WRAP2]) {
+    const plan = { harness: "claude", question: form.question, picks: form.picks };
+    const [step] = questionScreensBeforeKeys(plan);
+    assert.deepEqual(verifyQuestionScreenRead({ ...plan, screenRead: hcReadJson(form.screens[0]), step }), { ok: true }, form.name);
+  }
+
+  const three = PLAN352_THREE_188;
+  const readScreens = three.screens.filter((_, i) => i === 0 || three.steps[i].kind !== "toggled");
+  const { out, keyCalls } = await deliverOnScreens(
+    three.question.questions,
+    three.picks,
+    (i) => readScreens[Math.min(i, readScreens.length - 1)],
+  );
+  assert.equal(out.sent, true);
+  assert.deepEqual(keyCalls, three.keys.map(keyCall));
+
+  // Scrolled-up plan-mode screen recovers via ctrl+end once, then sends the normal key plan.
+  const scrolledThree = withFooter(three.screens[0], lastLine(PLAN352_SINGLE_SCROLLED));
+  const recovered = [scrolledThree, ...readScreens];
+  const rec = await deliverOnScreens(
+    three.question.questions,
+    three.picks,
+    (i) => recovered[Math.min(i, recovered.length - 1)],
+  );
+  assert.equal(rec.out.sent, true);
+  assert.deepEqual(rec.keyCalls, [keyCall(QUESTION_SCROLL_BOTTOM_KEY), ...three.keys.map(keyCall)]);
+});
+
+test("plan-mode screens with a moved cursor or a draft refuse with zero keys", async () => {
+  const single = PLAN352_SINGLE_188;
+  const singlePlan = { harness: "claude", question: single.question, picks: single.picks };
+  const [singleStep] = questionScreensBeforeKeys(singlePlan);
+  const singleMoved = moveCursor(single.screens[0], 1, 2);
+  const singleDraft = single.screens[0].replace("    4. Type something else", "    4. custom draft");
+  const otherDraft = PLAN352_SINGLE_OTHER.replace("  ❯ 4. Type something else", "  ❯ 4. custom draft");
+  assert.notEqual(singleMoved, single.screens[0]);
+  assert.notEqual(singleDraft, single.screens[0]);
+  assert.notEqual(otherDraft, PLAN352_SINGLE_OTHER);
+  for (const [label, screen, wantCode] of [
+    ["single-select cursor moved", singleMoved, "screen_cursor_moved"],
+    ["single-select open custom-answer row", PLAN352_SINGLE_OTHER, "screen_cursor_moved"],
+    ["single-select draft in row 4", singleDraft, "screen_other_modified"],
+    ["single-select draft in open custom-answer row", otherDraft, "screen_other_modified"],
+    ["single-select scrolled with moved cursor", moveCursor(PLAN352_SINGLE_SCROLLED, 1, 2), "screen_cursor_moved"],
+    ["single-select scrolled with draft", PLAN352_SINGLE_SCROLLED.replace("    4. Type something else", "    4. custom draft"), "screen_other_modified"],
+  ]) {
+    const res = verifyQuestionScreenRead({ ...singlePlan, screenRead: hcReadJson(screen), step: singleStep });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.reason, wantCode, label);
+  }
+
+  const three = PLAN352_THREE_188;
+  const q1 = three.screens[0];
+  const q1Moved = moveCursor(q1, 1, 2);
+  const q1Draft = q1.replace("    3. Type something else", "    3. custom draft");
+  const q1Scrolled = withFooter(q1, lastLine(PLAN352_SINGLE_SCROLLED));
+  const q1ScrolledMoved = moveCursor(q1Scrolled, 1, 2);
+  const q1ScrolledDraft = q1Scrolled.replace("    3. Type something else", "    3. custom draft");
+  for (const [label, screen, wantCode] of [
+    ["3Q cursor moved", q1Moved, "screen_cursor_moved"],
+    ["3Q draft", q1Draft, "screen_other_modified"],
+    ["3Q scrolled with moved cursor", q1ScrolledMoved, "screen_cursor_moved"],
+    ["3Q scrolled with draft", q1ScrolledDraft, "screen_other_modified"],
+  ]) {
+    const { out, keyCalls } = await deliverOnScreens(three.question.questions, three.picks, () => screen);
+    assert.equal(out.sent, false, label);
+    assert.equal(out.reason, wantCode, label);
+    assert.deepEqual(keyCalls, [], label);
+  }
+});
+
+test("plan approval screen (ExitPlanMode) is never treated as a question and sends zero keys", async () => {
+  // 1. Transcript with ExitPlanMode produces no question item and deliverQuestionKey sends zero keys.
+  const exitPlanSnap = parseTranscript([
+    JSON.stringify({ type: "user", timestamp: "2026-12-18T04:00:00Z", message: { role: "user", content: "Write a plan" } }),
+    JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-12-18T04:00:01Z",
+      message: {
+        id: "m_exit_plan",
+        role: "assistant",
+        stop_reason: "tool_use",
+        content: [{
+          type: "tool_use",
+          id: "tu_exit_plan",
+          name: "ExitPlanMode",
+          input: { plan: "# Demo plan\n1. Step one\n2. Step two\n", planFilePath: "/home/example/.claude/plans/demo-plan-meadow-pebble.md" },
+        }],
+      },
+    }),
+  ]);
+  assert.equal(buildTurnBoxItems(exitPlanSnap.turns[0]).some((item) => item.kind === "question"), false);
+  const directCalls = [];
+  const directOut = await deliverQuestionKey({
+    boundAddress: "t8",
+    expectedInstanceKey: "ready:t8|claude",
+    expectedSession: EXPECT,
+    cardItemKey: "tool:tu_exit_plan",
+    cardCallId: "tu_exit_plan",
+    optionIndex: 0,
+    readFresh: async () => ({ target: targetOf("claude"), verifiedSession: SESSION, turns: exitPlanSnap.turns }),
+    hcFn: async (args) => { directCalls.push(args); return { code: 0, stdout: "{}", stderr: "" }; },
+  });
+  assert.equal(directOut.sent, false);
+  assert.deepEqual(directCalls, []);
+
+  // 2. Recorded ExitPlanMode screens (188 and 46 cols) fail screen verification and send zero keys even if a question call is open.
+  const three = PLAN352_THREE_188;
+  for (const [label, screen] of [
+    ["ExitPlanMode 188 cols", PLAN352_EXIT_188],
+    ["ExitPlanMode 46 cols", PLAN352_EXIT_46],
+  ]) {
+    const { out, keyCalls } = await deliverOnScreens(three.question.questions, three.picks, () => screen);
+    assert.equal(out.sent, false, label);
+    assert.deepEqual(keyCalls, [], label);
   }
 });

@@ -1,0 +1,53 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.352",
+  "columns": 46,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.352 plan-mode screen (hc read --json --lines 0), full-screen mode, --permission-mode plan, 46 columns, 2026-12-18. Long Planning: path wraps across 3 lines (breaking immediately after Planning: and splitting the path across two 2-space-indented continuation lines); real home path replaced with equal-length neutral /home/example/.",
+  "question": {
+    "questions": [
+      {
+        "question": "Which build profile should the plan use?",
+        "header": "Mode",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Debug",
+            "description": "Fast incremental compile with symbols"
+          },
+          {
+            "label": "Release",
+            "description": "Optimized binary with full checks"
+          },
+          {
+            "label": "Minimal",
+            "description": "Strip optional features for size"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0
+  ],
+  "keys": [
+    "1"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": {
+    "name": "claude-2.1.352-plan-one-single-c46",
+    "index": 0,
+    "count": 1
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────\n  Planning:\n  /home/example/.claude/plans/call-askuserqu\n  estion-right-now-lovely-candle.md\n\n  Ask · Mode\n\n  Which build profile should the plan use?\n  ❯ 1. Debug\n       Fast incremental compile with symbols\n    2. Release\n       Optimized binary with full checks\n    3. Minimal\n       Strip optional features for size\n    4. Type something else\n\n  enter to select · esc to cancel"
+  }
+}

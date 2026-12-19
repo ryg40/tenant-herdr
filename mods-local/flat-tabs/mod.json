@@ -1,6 +1,18 @@
 {
   "place": "none",
   "title": "Tabs",
+  "palette": [
+    {
+      "title": "Toggle Walkr & Artifactr toasts",
+      "command": "flat-tabs.toggle-signal-toast",
+      "words": "walkr artifactr artifacts toast notification alert signal"
+    },
+    {
+      "title": "Toggle Walkr & Artifactr rail peek",
+      "command": "flat-tabs.toggle-signal-peek",
+      "words": "walkr artifactr artifacts sidebar rail peek expand signal"
+    }
+  ],
   "cloned_from": {
     "name": "tabs",
     "version": "0.1.17",

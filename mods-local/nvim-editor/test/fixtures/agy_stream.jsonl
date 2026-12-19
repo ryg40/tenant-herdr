@@ -1,0 +1,10 @@
+{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-4-hydrogen-low","cwd":"/workspace/demo","tools":["view_file"]}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":1,"state":"DONE","step_type":"system_message","duration_seconds":0.001}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":2,"state":"ACTIVE","step_type":"agent_response","usage":{"input_tokens":3000,"output_tokens":100,"thinking_tokens":60,"cache_read_tokens":0,"total_tokens":3100}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":2,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":3000,"output_tokens":110,"thinking_tokens":65,"cache_read_tokens":0,"total_tokens":3110}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"Path":"README.md"}}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":3,"state":"DONE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","output":"tool output ignored in answer"}}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"Final "}}
+{"event":"step_update","step_update":{"conversation_id":"conv-1","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"agy answer.","usage":{"input_tokens":500,"output_tokens":40,"thinking_tokens":20,"cache_read_tokens":3000,"total_tokens":540}}}
+{"event":"result","result":{"conversation_id":"conv-1","status":"SUCCESS","response":"Final agy answer.","duration_seconds":2.1,"num_turns":1,"usage":{"input_tokens":3500,"output_tokens":150,"thinking_tokens":85,"cache_read_tokens":3000,"total_tokens":3650}}}

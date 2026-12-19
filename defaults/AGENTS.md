@@ -1250,9 +1250,30 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   `alt-shift-f` (`cmd-shift-j` on macOS) to `nvim-editor.focus`,
   `alt-shift-p` (`cmd-shift-k` on macOS) to `nvim-editor.pickr`,
   `alt-shift-s` (`cmd-shift-s` on macOS) to `nvim-editor.send-now`,
-  `alt-shift-q` (`cmd-shift-u` on macOS) to `nvim-editor.queue` and
-  `alt-shift-v` (`cmd-shift-v` on macOS) to `nvim-editor.preview`. The app keeps these shortcuts when the editor is off.
-  Preview toggles between Neovim and rendered Markdown or HTML in the editor column.
+  `alt-shift-q` (`cmd-shift-u` on macOS) to `nvim-editor.queue`,
+  `alt-shift-v` (`cmd-shift-v` on macOS) to `nvim-editor.preview` and
+  `alt-shift-t` (`cmd-shift-t` on macOS) to `nvim-editor.terminal` (toggles the per-space shell below Neovim).
+  The app keeps these shortcuts when the editor is off.
+  Each local space opens a pinned autosaving scratch page (`scratch-<space>.md`)
+  and stores `snippets.json` and `packets/` in the folder named by `editor.scratch`
+  (default `<appHome>/data/nvim-editor/scratch`). The right-rail Editor panel holds
+  Marks, Mini chat, Snippets and Enhance. The refresh icon clears this space's
+  panel errors and checks the editor without discarding drafts. If the editor
+  runs older code, save changed files, send or remove marks, press Esc to end
+  typed input, and click **Restart editor**. It refuses to quit an editor with
+  changed files, unsent marks or input that has not run. The next use starts
+  the updated editor. Mini chat rewrites the scratch page in
+  one undo step. Snippets persist in `snippets.json` and insert into the scratch
+  page in one undo step. Enhance runs without stealing focus. `Small` runs hidden.
+  `Medium` runs 1 terminal in tab `Editor`. `Large` runs 4 roles (1 lead and
+  3 gatherers) across up to 5 separate terminals in tab `Editor`. It starts
+  `lead-plan`, 3 parallel gatherers, and `lead-join`. Each Large part gets up
+  to 40 minutes. Large writes `<runDir>/plan.json` in the parent run directory
+  and `<partDir>/state.json` in each part directory. Model choices and token
+  caps live in `editor.model` and `editor.caps` (`50000`/`150000`/`200000` per
+  role, lead turns shared/`75000`). Folder breadcrumbs and tree reveals use
+  `editor.tree-root` and `editor.tree-reveal`, and file opens use `editor.open-request`.
+  Preview (`editor.preview`) toggles between Neovim and rendered Markdown or HTML in the editor column.
   Preview shows unsaved buffers up to 1 MiB. A larger buffer gets a size warning.
   If Neovim is busy or the request fails, Preview shows a notice with the saved file
   (if readable within 1 MiB) or an error line.
@@ -1267,12 +1288,20 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   or the file's folder for a file outside the space. If that folder is outside the home
   folder, supported Markdown images stay links. On macOS, local Markdown images stay links
   because the app's local image loader exists only on Linux. Preview starts no network request.
-  For setup and layout requirements, see `mods/nvim-editor/README.md`.
-<!-- HERDR-FORK: the local mod artifacts (mods-local/artifacts/README.md). -->
-- When the mod `artifacts` is installed (from the source tree's
-  `mods-local/artifacts/`; it is not shipped), `mods/artifacts/README.md`
-  describes its row-count control, the shared key `artifacts.rows`, and its
-  archive rule: an archived page gets no row and is in no count.
+  For setup, quit rules, caps, runner details and layout requirements, see
+  `mods/nvim-editor/README.md` and `mods/rail-files/README.md`.
+<!-- HERDR-FORK: the local mods artifacts, walkr and toast-local (mods-local/artifacts/README.md, mods-local/walkr/README.md, mods-local/toast-local/README.md). -->
+- When the local mods `artifacts` or `walkr` are installed (from `mods-local/`;
+  not shipped), `mods/artifacts/README.md` describes the row-count control
+  (`artifacts.rows`), archive rule, and arrival signals; `mods/walkr/README.md`
+  describes waiting-session arrival signals; and both read `rail.signals` in
+  `shared.json`. The palette commands are `Toggle Walkr & Artifactr toasts`
+  (`flat-tabs.toggle-signal-toast`) and `Toggle Walkr & Artifactr rail peek`
+  (`flat-tabs.toggle-signal-peek`). Layouts using `"toast": "toast-local"` render
+  high-visibility signal toasts (`mods/toast-local/README.md`).
+  A failed item check shows an ordinary toast without opening the rail.
+  Rail actions cancel pending peeks for both panels. Peeks wait for detected
+  drags to end before restoring an unchanged layout.
 
 ### Terminal link handlers
 

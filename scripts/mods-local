@@ -34,7 +34,7 @@ The fork defaults (defaults-local/): a value that the home has is never replaced
 is written at most one time: the record marks it, so a default that a person removes later does
 not come back.
   settings.json, shared.json  each key of the file of defaults-local/ that the file of the home
-                      does not have (shared.json: layout and editor.features). Written only while no app
+                      does not have (shared.json: layout, workspace.panels and editor.features). Written only while no app
                       runs on the home: the app and the tool can still overwrite each other's changes.
                       The tool never makes settings.json: in a home without one, the settings
                       defaults come with the next install after the first start of the app.
@@ -189,19 +189,29 @@ PANEL_SIZE = (("size", {"weight": 1}), ("min", 42))
 EDITOR_MOD = "nvim-editor"
 EDITOR_SYNC_ID = "editor-sync"
 EDITOR_COLUMN_ID = "editor"
+EDITOR_BODY_ID = "editor-body"
 EDITOR_TABS_ID = "editor-tabs"
 EDITOR_TERMS_ID = "editor-terms"
 EDITOR_EMPTY_ID = "editor-empty"
 EDITOR_PREVIEW_ID = "editor-preview"
+EDITOR_SHELL_ID = "editor-shell"
+EDITOR_SHELL_BAR_ID = "editor-shell-bar"
+EDITOR_SHELLS_ID = "editor-shells"
+EDITOR_SHELL_EMPTY_ID = "editor-shells-empty"
 EDITOR_STATUS_ID = "editor-status"
 EDITOR_SIDE_ID = "editor-side"
 EDITOR_IDS = (
     EDITOR_SYNC_ID,
     EDITOR_COLUMN_ID,
+    EDITOR_BODY_ID,
     EDITOR_TABS_ID,
     EDITOR_TERMS_ID,
     EDITOR_EMPTY_ID,
     EDITOR_PREVIEW_ID,
+    EDITOR_SHELL_ID,
+    EDITOR_SHELL_BAR_ID,
+    EDITOR_SHELLS_ID,
+    EDITOR_SHELL_EMPTY_ID,
     EDITOR_STATUS_ID,
     EDITOR_SIDE_ID,
 )
@@ -746,7 +756,7 @@ def write_temp(path, data, mode, exact):
     return temp
 
 
-def write_atomic(path, data, mode=0o644, exact=False):
+def write_atomic(path, data, mode=0o600, exact=False):
     """Writes `data` (bytes) to `path` through a new temporary file beside it and a rename: a link at
     `path` is replaced, never written through."""
     temp = write_temp(path, data, mode, exact)
@@ -758,7 +768,7 @@ def write_atomic(path, data, mode=0o644, exact=False):
     MADE.pop(temp, None)
 
 
-def write_new(path, data, mode=0o644, exact=False):
+def write_new(path, data, mode=0o600, exact=False):
     """Writes a new file at `path`; fails (FileExistsError), and leaves what is there, when `path` exists."""
     temp = write_temp(path, data, mode, exact)
     try:
@@ -1816,7 +1826,7 @@ def plan_fork_keys(home, want, manifest, defaults):
             marks = each("there")
         elif not any(done.values()) and (text is None or text in unchosen_keys()):
             data = fork_text.encode("utf-8")
-            mode = stat.S_IMODE(os.lstat(path).st_mode) if text is not None else 0o644
+            mode = stat.S_IMODE(os.lstat(path).st_mode) if text is not None else 0o600
             state = {"state": "file", "sha256": hashlib.sha256(data).hexdigest(), "exec": is_exec(mode)}
             what = "no keys.json" if text is None else "the app's keys, no keys of its own"
             item = {"rel": KEYS_FILE, "action": "add" if text is None else "edit", "cur": cur, "app_made": False,
@@ -1965,7 +1975,7 @@ def apply_fork(home, manifest, fork, commit, dirty):
         name, path = plan["name"], home / plan["name"]
         try:
             expect(path, plan["cur"], name)
-            mode = stat.S_IMODE(os.lstat(path).st_mode) if plan["text"] is not None else 0o644
+            mode = stat.S_IMODE(os.lstat(path).st_mode) if plan["text"] is not None else 0o600
             checked_write(path, plan["cur"], plan["new"].encode("utf-8"), mode, name)
             done = True
             say(f"written: {name} (" + ", ".join(key for key, _ in plan["add"]) + ")")
@@ -2288,11 +2298,11 @@ def launcher_act(path, cur, data, entry):
         same_folder(path)
         if cur["state"] == "absent":
             try:
-                write_new(path, data, 0o755, exact=True)
+                write_new(path, data, 0o700, exact=True)
             except FileExistsError:
                 raise Changed(str(path))
         elif owned(path, entry):
-            write_atomic(path, data, 0o755, exact=True)
+            write_atomic(path, data, 0o700, exact=True)
         else:
             raise Changed(str(path))
         entry["placed"] = identity(path)
@@ -2579,6 +2589,16 @@ class Raw(str):
     """JSON text to put in as it is (a value copied from the file)."""
 
 
+def _has_raw(value):
+    if isinstance(value, Raw):
+        return True
+    if isinstance(value, dict):
+        return any(_has_raw(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_raw(v) for v in value)
+    return False
+
+
 def render(value, multiline, indent, unit, pad, nl):
     """JSON text of `value` for a place whose lines start with `indent`."""
     if isinstance(value, Raw):
@@ -2586,9 +2606,14 @@ def render(value, multiline, indent, unit, pad, nl):
     if isinstance(value, dict) and not multiline:
         inner = ", ".join(f"{json.dumps(k)}: {render(v, False, indent, unit, pad, nl)}" for k, v in value.items())
         return f"{{ {inner} }}" if pad else f"{{{inner}}}"
-    if isinstance(value, dict) and any(isinstance(v, Raw) for v in value.values()):
+    if isinstance(value, list) and not multiline and _has_raw(value):
+        return "[" + ", ".join(render(v, False, indent, unit, pad, nl) for v in value) + "]"
+    if isinstance(value, dict) and _has_raw(value):
         lines = [f"{indent}{unit}{json.dumps(k)}: {render(v, True, indent + unit, unit, pad, nl)}" for k, v in value.items()]
         return "{" + nl + ("," + nl).join(lines) + nl + indent + "}"
+    if isinstance(value, list) and _has_raw(value):
+        items = [render(v, True, indent + unit, unit, pad, nl) for v in value]
+        return "[" + nl + indent + unit + ("," + nl + indent + unit).join(items) + nl + indent + "]"
     if not multiline:
         return json.dumps(value, ensure_ascii=False, separators=(", ", ": "))
     text = json.dumps(value, ensure_ascii=False, indent=unit)
@@ -2917,6 +2942,57 @@ def editor_preview_block():
     return {"id": EDITOR_PREVIEW_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "preview"}}}
 
 
+HOST_ARG_MAX_DEPTH = 16
+
+
+def _host_arg_depth(value, depth=0):
+    """Maximum nesting depth matching QuickJS's `from_js(ctx, value, 0)` check (`MAX_DEPTH = 16`)."""
+    if isinstance(value, dict):
+        if not value:
+            return depth
+        return max(_host_arg_depth(v, depth + 1) for v in value.values())
+    if isinstance(value, list):
+        if not value:
+            return depth
+        return max(_host_arg_depth(item, depth + 1) for item in value)
+    return depth
+
+
+def _editor_layout_depth(doc):
+    """Nesting depth of `{"layout": doc}` in `layout.set`, including representative placed
+    `editor-term-<key>` and `editor-shell-<key>` blocks when those stacks exist."""
+    sample = json.loads(json.dumps(doc))
+    for node in list(py_nodes(sample)):
+        nid = node.get("id")
+        if nid == EDITOR_TERMS_ID and node.get("type") == "stack" and isinstance(node.get("children"), list):
+            node["children"].append({"id": "editor-term-sample", "type": "block", "content": {"terminal": "t1"}})
+        elif (nid in (EDITOR_SHELL_ID, EDITOR_SHELLS_ID)
+              and node.get("type") == "stack" and isinstance(node.get("children"), list)):
+            node["children"].append({"id": "editor-shell-sample", "type": "block", "content": {"terminal": "t1"}})
+    return _host_arg_depth({"layout": sample})
+
+
+def editor_shell_empty_block():
+    return {"id": EDITOR_SHELL_EMPTY_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "shell-empty"}}}
+
+
+def editor_shell_node():
+    return {
+        "id": EDITOR_SHELL_ID,
+        "type": "stack",
+        "hidden": True,
+        "size": {"weight": 0.2},
+        "min": 60,
+        "active": EDITOR_SHELL_EMPTY_ID,
+        "header": {
+            "content": {"mod": EDITOR_MOD, "props": {"role": "shell"}},
+            "height": 24,
+            "position": "top",
+        },
+        "children": [editor_shell_empty_block()],
+    }
+
+
 def editor_column_node(is_hairline):
     node = {
         "id": EDITOR_COLUMN_ID,
@@ -2932,17 +3008,26 @@ def editor_column_node(is_hairline):
     else:
         node["border"] = {"width": 1, "color": "border"}
         node["radius"] = 12
-    node["children"] = [
-        {"id": EDITOR_TABS_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "tabs"}}, "size": {"px": 56 if is_hairline else 60}},
+    body = {"id": EDITOR_BODY_ID, "type": "column", "size": {"weight": 1}}
+    if is_hairline:
+        body["gap"] = 0
+    body["children"] = [
         {
             "id": EDITOR_TERMS_ID,
             "type": "stack",
             "active": EDITOR_EMPTY_ID,
+            "size": {"weight": 0.8},
+            "min": 60,
             "children": [
                 {"id": EDITOR_EMPTY_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "empty"}}},
                 editor_preview_block(),
             ],
         },
+        editor_shell_node(),
+    ]
+    node["children"] = [
+        {"id": EDITOR_TABS_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "tabs"}}, "size": {"px": 56 if is_hairline else 60}},
+        body,
         {"id": EDITOR_STATUS_ID, "type": "block", "content": {"mod": EDITOR_MOD, "props": {"role": "status"}}, "size": {"px": 26 if is_hairline else 28}},
     ]
     return node
@@ -3020,9 +3105,11 @@ def _find_editor_row(root):
 
 def add_editor(text, enable=False):
     """Adds the static nvim-editor nodes that a layout lacks: root floating
-    `editor-sync`, hidden column `editor` (with `editor-tabs`, stack `editor-terms` with `editor-empty` and `editor-preview`,
-    `editor-status`) between `work-main` and `right`, and hidden block `editor-side` in the right
-    rail. Refuses when any of those node ids already exists with other content."""
+    `editor-sync`, hidden column `editor` (with `editor-tabs`, resizable `editor-body` holding
+    stack `editor-terms` with `editor-empty`/`editor-preview` and column `editor-shell` with
+    `editor-shell-bar` and stack `editor-shells`, plus `editor-status`) between `work-main` and
+    `right`, and hidden block `editor-side` in the right rail. Refuses when any of those node ids
+    already exists with other content."""
     if not enable:
         return text, []
     root = parse_json(text)
@@ -3052,16 +3139,32 @@ def add_editor(text, enable=False):
         if node.get("type") != "block" or not _is_editor_role(node, "side"):
             raise Refuse(f'a node with the id "{EDITOR_SIDE_ID}" already exists with other content: edit the layout by hand')
 
-    inner_ids = (EDITOR_TABS_ID, EDITOR_TERMS_ID, EDITOR_EMPTY_ID, EDITOR_PREVIEW_ID, EDITOR_STATUS_ID)
+    inner_ids = (
+        EDITOR_BODY_ID, EDITOR_TABS_ID, EDITOR_TERMS_ID, EDITOR_EMPTY_ID, EDITOR_PREVIEW_ID,
+        EDITOR_SHELL_ID, EDITOR_SHELL_BAR_ID, EDITOR_SHELLS_ID, EDITOR_SHELL_EMPTY_ID, EDITOR_STATUS_ID,
+    )
     need_col = EDITOR_COLUMN_ID not in by_id
-    need_preview = not need_col and EDITOR_PREVIEW_ID not in by_id
+    need_preview = False
+    need_shell = False
+    need_shell_empty = False
+    wrap_in_body = False
     if not need_col:
         col = by_id[EDITOR_COLUMN_ID][0]
         kids = col.get("children") if isinstance(col.get("children"), list) else []
         by_kid = {c.get("id"): c for c in kids if isinstance(c, dict) and isinstance(c.get("id"), str)}
         tabs = by_kid.get(EDITOR_TABS_ID)
-        terms = by_kid.get(EDITOR_TERMS_ID)
         status = by_kid.get(EDITOR_STATUS_ID)
+        body = by_kid.get(EDITOR_BODY_ID)
+        if EDITOR_BODY_ID in by_id:
+            if body is None or by_id[EDITOR_BODY_ID][0] is not body or body.get("type") != "column":
+                raise Refuse(f'a node with the id "{EDITOR_BODY_ID}" already exists with other content: edit the layout by hand')
+            body_kids = body.get("children") if isinstance(body.get("children"), list) else []
+            by_body = {c.get("id"): c for c in body_kids if isinstance(c, dict) and isinstance(c.get("id"), str)}
+            terms = by_body.get(EDITOR_TERMS_ID)
+            shell = by_body.get(EDITOR_SHELL_ID)
+        else:
+            terms = by_kid.get(EDITOR_TERMS_ID)
+            shell = by_kid.get(EDITOR_SHELL_ID)
         terms_kids = terms.get("children") if isinstance(terms, dict) and isinstance(terms.get("children"), list) else []
         empty = next((c for c in terms_kids if isinstance(c, dict) and c.get("id") == EDITOR_EMPTY_ID), None)
         col_ok = (
@@ -3073,6 +3176,7 @@ def add_editor(text, enable=False):
         )
         if not col_ok:
             raise Refuse(f'a node with the id "{EDITOR_COLUMN_ID}" already exists with other content: edit the layout by hand')
+        need_preview = EDITOR_PREVIEW_ID not in by_id
         if not need_preview:
             preview = by_id[EDITOR_PREVIEW_ID][0]
             if preview not in terms_kids or preview.get("type") != "block" or not _is_editor_role(preview, "preview"):
@@ -3081,16 +3185,60 @@ def add_editor(text, enable=False):
                                    (EDITOR_EMPTY_ID, empty), (EDITOR_STATUS_ID, status)):
             if by_id.get(nid, [None])[0] is not expected_node:
                 raise Refuse(f'a node with the id "{nid}" already exists with other content: edit the layout by hand')
+        need_shell = EDITOR_SHELL_ID not in by_id
+        shells_target_id = EDITOR_SHELL_ID
+        if not need_shell:
+            if shell is None or by_id[EDITOR_SHELL_ID][0] is not shell:
+                raise Refuse(f'a node with the id "{EDITOR_SHELL_ID}" already exists with other content: edit the layout by hand')
+            if shell.get("type") == "stack":
+                header = shell.get("header")
+                if not (isinstance(header, dict) and _is_editor_role(header, "shell")):
+                    raise Refuse(f'a node with the id "{EDITOR_SHELL_ID}" already exists with other content: edit the layout by hand')
+                for nid in (EDITOR_SHELL_BAR_ID, EDITOR_SHELLS_ID):
+                    if nid in by_id:
+                        raise Refuse(f'a node with the id "{nid}" already exists with other content: edit the layout by hand')
+                shells = shell
+                shells_target_id = EDITOR_SHELL_ID
+            elif shell.get("type") == "column":
+                shell_kids = shell.get("children") if isinstance(shell.get("children"), list) else []
+                by_shell = {c.get("id"): c for c in shell_kids if isinstance(c, dict) and isinstance(c.get("id"), str)}
+                shell_bar = by_shell.get(EDITOR_SHELL_BAR_ID)
+                shells = by_shell.get(EDITOR_SHELLS_ID)
+                if not (isinstance(shell_bar, dict) and shell_bar.get("type") == "block" and _is_editor_role(shell_bar, "shell")
+                        and by_id.get(EDITOR_SHELL_BAR_ID, [None])[0] is shell_bar):
+                    raise Refuse(f'a node with the id "{EDITOR_SHELL_BAR_ID}" already exists with other content: edit the layout by hand')
+                if not (isinstance(shells, dict) and shells.get("type") == "stack"
+                        and by_id.get(EDITOR_SHELLS_ID, [None])[0] is shells):
+                    raise Refuse(f'a node with the id "{EDITOR_SHELLS_ID}" already exists with other content: edit the layout by hand')
+                shells_target_id = EDITOR_SHELLS_ID
+            else:
+                raise Refuse(f'a node with the id "{EDITOR_SHELL_ID}" already exists with other content: edit the layout by hand')
+            shells_kids = shells.get("children") if isinstance(shells.get("children"), list) else []
+            need_shell_empty = EDITOR_SHELL_EMPTY_ID not in by_id
+            if not need_shell_empty:
+                shell_empty = by_id[EDITOR_SHELL_EMPTY_ID][0]
+                if shell_empty not in shells_kids or shell_empty.get("type") != "block" or not _is_editor_role(shell_empty, "shell-empty"):
+                    raise Refuse(f'a node with the id "{EDITOR_SHELL_EMPTY_ID}" already exists with other content: edit the layout by hand')
+        else:
+            for nid in (EDITOR_SHELL_BAR_ID, EDITOR_SHELLS_ID, EDITOR_SHELL_EMPTY_ID):
+                if nid in by_id:
+                    raise Refuse(f'a node with the id "{nid}" already exists with other content: edit the layout by hand')
+            wrap_in_body = body is None
     else:
         for nid in inner_ids:
             if nid in by_id:
                 raise Refuse(f'a node with the id "{nid}" already exists with other content: edit the layout by hand')
 
-    if not (need_sync or need_col or need_side or need_preview):
+    if not (need_sync or need_col or need_side or need_preview or need_shell or need_shell_empty):
         return text, []
+
+    row_place = _find_editor_row(root) if need_col else None
+    if need_col and row_place is None:
+        return text, [f'no "work-body" or right-rail row: the layout stays without the column "{EDITOR_COLUMN_ID}"; add it by hand']
 
     edits, notes = [], []
     expected = json.loads(text)
+    is_hl = _is_hairline(parsed)
 
     if need_sync:
         if root.member_count("floating") > 1:
@@ -3107,35 +3255,108 @@ def add_editor(text, enable=False):
             expected["floating"] = [sync_val]
         notes.append(f'adds the floating controller block "{EDITOR_SYNC_ID}" of {EDITOR_MOD} to the root node')
 
-    if need_preview:
-        # An earlier install already has a column. Keep its active child, terminal blocks and sizing.
+    if wrap_in_body:
+        # Upgrade an existing editor column: keep editor-terms (active child, live terminals, sizing)
+        # and wrap it with editor-shell in the resizable editor-body column.
         stack = next(((n, path) for n, path in child_paths(root) if node_name(n) == json.dumps(EDITOR_TERMS_ID)), None)
         if stack is None:
             raise Refuse(f'cannot locate "{EDITOR_TERMS_ID}" in the layout: edit it by hand')
-        node, path = stack
-        block = editor_preview_block()
-        edits.append(insert_items_last(text, node.member("children"), [block]))
+        terms_node, terms_path = stack
+        base = terms_node.start
+        terms_slice = text[terms_node.start:terms_node.end]
+        local_edits = []
         holder = expected
-        for i in path:
+        for i in terms_path[:-1]:
             holder = holder["children"][i]
-        holder["children"].append(block)
-        notes.append(f'adds the block "{EDITOR_PREVIEW_ID}" to the stack "{EDITOR_TERMS_ID}"')
+        terms_obj = holder["children"][terms_path[-1]]
+        if need_preview:
+            block = editor_preview_block()
+            e = insert_items_last(text, terms_node.member("children"), [block])
+            local_edits.append((e[0] - base, e[1] - base, e[2]))
+            terms_obj["children"].append(block)
+            notes.append(f'adds the block "{EDITOR_PREVIEW_ID}" to the stack "{EDITOR_TERMS_ID}"')
+        if terms_node.member("size") is None:
+            e = insert_members(text, terms_node, [("size", {"weight": 0.8})])
+            local_edits.append((e[0] - base, e[1] - base, e[2]))
+            terms_obj["size"] = {"weight": 0.8}
+        updated_terms = apply_edits(terms_slice, local_edits) if local_edits else terms_slice
+        col_node = next((n for n, p in child_paths(root) if p == terms_path[:-1]), None)
+        col_arr = col_node.member("children") if col_node is not None else None
+        nl = newline_of(text)
+        multiline, inner, unit, pad = style_of(text, col_arr)
+        if multiline:
+            updated_terms = updated_terms.replace(nl, nl + unit + unit)
+        shell_val = editor_shell_node()
+        body_val = {"id": EDITOR_BODY_ID, "type": "column", "size": {"weight": 1}}
+        if is_hl:
+            body_val["gap"] = 0
+        body_val["children"] = [Raw(updated_terms), shell_val]
+        edits.append((terms_node.start, terms_node.end, render(body_val, multiline, inner, unit, pad, nl)))
+        expected_body = {"id": EDITOR_BODY_ID, "type": "column", "size": {"weight": 1}}
+        if is_hl:
+            expected_body["gap"] = 0
+        expected_body["children"] = [terms_obj, shell_val]
+        holder["children"][terms_path[-1]] = expected_body
+        notes.append(f'wraps "{EDITOR_TERMS_ID}" with "{EDITOR_SHELL_ID}" in "{EDITOR_BODY_ID}"')
+    else:
+        if need_preview:
+            # An earlier install already has a column. Keep its active child, terminal blocks and sizing.
+            stack = next(((n, path) for n, path in child_paths(root) if node_name(n) == json.dumps(EDITOR_TERMS_ID)), None)
+            if stack is None:
+                raise Refuse(f'cannot locate "{EDITOR_TERMS_ID}" in the layout: edit it by hand')
+            node, path = stack
+            block = editor_preview_block()
+            edits.append(insert_items_last(text, node.member("children"), [block]))
+            holder = expected
+            for i in path:
+                holder = holder["children"][i]
+            holder["children"].append(block)
+            notes.append(f'adds the block "{EDITOR_PREVIEW_ID}" to the stack "{EDITOR_TERMS_ID}"')
+
+        if need_shell:
+            body_match = next(((n, path) for n, path in child_paths(root) if node_name(n) == json.dumps(EDITOR_BODY_ID)), None)
+            terms_match = next(((n, path) for n, path in child_paths(root) if node_name(n) == json.dumps(EDITOR_TERMS_ID)), None)
+            if body_match is None or terms_match is None:
+                raise Refuse(f'cannot locate "{EDITOR_BODY_ID}" in the layout: edit it by hand')
+            body_node, body_path = body_match
+            terms_node, terms_path = terms_match
+            body_arr = body_node.member("children")
+            shell_val = editor_shell_node()
+            insert_idx = terms_path[-1] + 1
+            edits.append(insert_item_before(text, body_arr, insert_idx, shell_val))
+            holder = expected
+            for i in body_path:
+                holder = holder["children"][i]
+            if terms_node.member("size") is None:
+                edits.append(insert_members(text, terms_node, [("size", {"weight": 0.8})]))
+                holder["children"][terms_path[-1]]["size"] = {"weight": 0.8}
+            holder["children"].insert(insert_idx, shell_val)
+            notes.append(f'adds the stack "{EDITOR_SHELL_ID}" to "{EDITOR_BODY_ID}"')
+
+        if need_shell_empty:
+            shells_match = next(((n, path) for n, path in child_paths(root) if node_name(n) == json.dumps(shells_target_id)), None)
+            if shells_match is None:
+                raise Refuse(f'cannot locate "{shells_target_id}" in the layout: edit it by hand')
+            shells_node, shells_path = shells_match
+            empty_val = editor_shell_empty_block()
+            edits.append(insert_item_first(text, shells_node.member("children"), empty_val))
+            holder = expected
+            for i in shells_path:
+                holder = holder["children"][i]
+            holder["children"].insert(0, empty_val)
+            notes.append(f'adds the block "{EDITOR_SHELL_EMPTY_ID}" to the stack "{shells_target_id}"')
 
     row_target = None
     if need_col:
-        row_place = _find_editor_row(root)
-        if row_place is None:
-            notes.append(f'no "work-body" or right-rail row: the layout stays without the column "{EDITOR_COLUMN_ID}"; add it by hand')
-        else:
-            row_node, row_arr, row_path, idx = row_place
-            col_val = editor_column_node(_is_hairline(parsed))
-            edits.append(insert_item_before(text, row_arr, idx, col_val))
-            holder = expected
-            for i in row_path:
-                holder = holder["children"][i]
-            row_target = (holder, idx, col_val)
-            notes.append(f'adds the hidden column "{EDITOR_COLUMN_ID}" ({EDITOR_TABS_ID}, {EDITOR_TERMS_ID}/{EDITOR_EMPTY_ID}/{EDITOR_PREVIEW_ID}, '
-                         f'{EDITOR_STATUS_ID}) of {EDITOR_MOD} in {node_name(row_node)}')
+        row_node, row_arr, row_path, idx = row_place
+        col_val = editor_column_node(is_hl)
+        edits.append(insert_item_before(text, row_arr, idx, col_val))
+        holder = expected
+        for i in row_path:
+            holder = holder["children"][i]
+        row_target = (holder, idx, col_val)
+        notes.append(f'adds the hidden column "{EDITOR_COLUMN_ID}" ({EDITOR_TABS_ID}, {EDITOR_BODY_ID}/{EDITOR_TERMS_ID}/{EDITOR_SHELL_ID}, '
+                     f'{EDITOR_STATUS_ID}) of {EDITOR_MOD} in {node_name(row_node)}')
 
     side_target = None
     if need_side:
@@ -3159,6 +3380,12 @@ def add_editor(text, enable=False):
 
     if not edits:
         return text, notes
+    depth = _editor_layout_depth(expected)
+    if depth > HOST_ARG_MAX_DEPTH:
+        raise Refuse(
+            f"the layout would nest {depth} levels deep in layout.set "
+            f"(limit {HOST_ARG_MAX_DEPTH}): edit the layout by hand"
+        )
     new = apply_edits(text, edits)
     if json.loads(new) != expected:
         raise Refuse("the edit of the layout does not give the planned JSON (a bug of the tool): nothing written")
@@ -4171,7 +4398,7 @@ def main():
             "   layout gets no second one. A layout with no such place, or with another node of that id,\n"
             "   stays without the block, and the plan says so. With mods/nvim-editor/ installed, --apply\n"
             "   adds missing editor nodes: the floating editor-sync, the hidden editor column (editor-tabs,\n"
-            "   editor-terms with editor-empty and editor-preview, and editor-status) and the hidden editor-side block.\n"
+            "   editor-body with editor-terms and editor-shell, and editor-status) and the hidden editor-side block.\n"
             "   It reports a missing place for the column or side block. It refuses a conflicting editor id.\n"
             "   Every other byte stays.\n"
             "2. layouts/NAME-hairline.json. When it is absent, a new file: the new NAME.json with the look\n"
@@ -4247,7 +4474,7 @@ def main():
             "A layout that the tool added and that was edited since stays. The backups stay.\n"
             "Close the app first: while an app may run on the home (its herdr-app.sock is there and does not\n"
             "refuse a connect), rollback changes nothing and exits 1.\n"
-            "The fork defaults: rollback removes the keys \"layout\" and \"editor.features\" of shared.json (and \"ui_font\" and \"theme\"\n"
+            "The fork defaults: rollback removes the keys \"layout\", \"workspace.panels\" and \"editor.features\" of shared.json (and \"ui_font\" and \"theme\"\n"
             "of settings.json) only while it holds the value that install wrote and the record shows that\n"
             "write; a key that a person changed since stays. It removes the whole file only when install made\n"
             "it and nothing else is left in it after that; else it writes the file without the key, and the rest\n"

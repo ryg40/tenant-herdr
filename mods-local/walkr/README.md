@@ -47,6 +47,35 @@ Feedback sessions: the native part of the earlier app's Walkr section, with no w
   `flat-tabs` while it shows the count opens this panel and opens the oldest
   waiting session of this computer, as a click on its row does (see "The
   rail button" below).
+- **Arrival signals (toast and temporary rail peek):** when a new waiting
+  session arrives on a non-limited read while the Walkr panel is hidden, folded,
+  or collapsed in the right rail (never for sessions already present at startup,
+  never on unchanged polls, and never while the owner is already looking at the
+  panel), the right-rail copy uses two signals. A poll shows at most three toasts
+  across all machines. A failed read, an incomplete list, or a machine leaving
+  the poll resets its baseline. The next complete list gives no signal.
+  1. A non-focus-stealing toast (`notify()`, 12 s default) with a Walkr icon,
+     title, repository, and click action (`flat-tabs.signal-open/walkr/...`)
+     that asks the reader to check that machine again. Only a matching waiting
+     session opens the panel and starts the usual page lookup.
+     A failed check shows an ordinary toast without opening the panel. With `"toast": "toast-local"` on the layout root,
+     the toast renders with an accent left bar, tinted icon tile, uppercase
+     eyebrow, and **Open** / `×` controls.
+  2. A temporary right-rail peek (`rail.signal-peek`, 8 s default) that expands
+     a collapsed rail, unhides a hidden rail or block, unfolds or grows a short
+     Walkr block to 240 px so the highlighted new row shows, and then restores
+     the prior state for that layout. Clicking inside a panel or changing the
+     rail or a panel size keeps the owner's layout. A rail action cancels
+     pending peeks for both panels. Each panel checks its settings again
+     before a retry. After left-button motion, the mod waits for the drag to
+     end and one second of quiet. It cannot detect a divider press before
+     the first move. After more than five seconds past expiry, the mod discards
+     the saved state without moving the rail.
+  Configure or disable signals in `shared.json` under `rail.signals`
+  (`{ "toast": true, "peek": true, "toastMs": 12000, "peekMs": 8000, "walkr": true }`,
+  or `false` to disable all) or via the command palette commands
+  `Toggle Walkr & Artifactr toasts` (`flat-tabs.toggle-signal-toast`) and
+  `Toggle Walkr & Artifactr rail peek` (`flat-tabs.toggle-signal-peek`).
 - **A saved session (`props.full: true`):** a click on a History row shows it
   here as a Markdown document (brief, questions, options, pick, outcome). `←` goes back.
 - **Look:** with a `-hairline` theme (such as `obsidian-hairline`), the panel

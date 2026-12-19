@@ -65,6 +65,10 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
   estimates (`sys`, `prompt`, `assistant`, `think`, `tools`), thinking blocks (shown in chat mode
   only), and per-turn changed files, commands, and output tokens. `piRawQuestions(item.question)`
   gives the raw `questions` input of a Pi question call, which the parser keeps off the item.
+  When a Claude Code Stop hook blocks the end of a turn (`Stop hook feedback:` or a `Stop`
+  `hook_blocking_error`), later assistant work of that turn keeps the earlier reply visible and
+  reopens `activeOpenTurn` for items after the block so a subsequent `AskUserQuestion` stays
+  answerable until a later final reply or interruption.
 - `quota_read.py`, `quota-sources.js`, and `quota-read.js`: the shared quota file reader and
   validation rules (shared with `quota-meters` with no copy), runnable locally or on another
   machine (`{ on: machine }`).
@@ -86,14 +90,19 @@ The chat readers and the send rules are shared modules in `mods-local/_lib/` (in
   read and the key is not caught.
 - `question-keys.js` and `question-screen.js`: the pure guard, terminal-screen verifiers,
   condition builder, and guarded `hc keys` sequence sender for answering live question cards in
-  proven harnesses (`pi` and `claude`) with a hard key allowlist (`1`–`9`, `tab`, `up`, `enter`;
-  never `Esc`). Every `hc keys` call carries `--if-blocked question --if-app <app>` (plus
+  proven harnesses (`pi` and `claude`) with a hard answer-key allowlist (`1`–`9`, `tab`, `up`,
+  `enter`; never `Esc`). Every `hc keys` call carries `--if-blocked question --if-app <app>` (plus
   `--if-record desktop-chat=<id>` where the session has one), sent one key per call behind the
   mod's fresh terminal and transcript check. Before the first key of a multi-question or
   multi-select card (and at question and Review/Submit transitions), `question-screen.js` reads
   the live terminal screen with `hc read --json --lines 0 -- <terminal>` and checks with a
   harness-specific pure verifier that this call's dialog is at its expected step, failing closed
-  with zero keys sent when it cannot prove the screen. `questionScreensBeforeKeys` gives the screen
+  with zero keys sent when it cannot prove the screen. When a Claude Code full-screen viewport fails
+  only because it is scrolled up (exact `Waiting for your answer (ctrl+end) ↓` footer with all
+  required dialog rows in place, `screen_scrolled`), `sendQuestionScrollBottomKey` sends `ctrl+end`
+  once (kept outside the answer-key allowlist, with the same core conditions), re-reads the screen,
+  and continues only if the full check now passes; no other failed check ever sends a recovery key.
+  `questionScreensBeforeKeys` gives the screen
   of every key (the step kind `toggled` between multi-select digits, Claude Code only); the chat
   bridge checks it before each key, the card does not. On a local `hc` or core without
   `--if-blocked` (probed via `hc keys --help` or on `exit 2` / `needs_update`), cards stay
@@ -338,7 +347,12 @@ made-up texts.
   the proven keys (digits, Tab, Enter; never Esc), one guarded `hc keys` each. Directly before each
   key the bridge reads the terminal again (`hc get`), checks the screen of that step
   (`questionScreensBeforeKeys` of `_lib/question-keys.js`, single-select too), and checks the session
-  file size on disk and the item again. A key counts only with the JSON receipt of the core
+  file size on disk and the item again. Before key 0 on Claude Code, if the screen check fails only
+  with `screen_scrolled` (exact `Waiting for your answer (ctrl+end) ↓` footer with all dialog rows
+  in place), the bridge sends `ctrl+end` once with the same guards and re-reads the screen, refusing
+  and releasing its claim if the check still fails. Every failed screen check maps its fixed enum
+  code to a plain reason sentence, includes `reason_code` (never screen text) on `command.result`,
+  and writes one diagnostic line on stderr. A key counts only with the JSON receipt of the core
   (`{status, turn}`). `accepted` only when the same session (same `session.ready`, same file) shows
   `question.answered` (state `answered`) for the item in its turn, written within 15 s; else `unconfirmed`.
   Custom text, agy and unproven forms are refused. See `docs/chat-stream.md` for what remains.
@@ -774,16 +788,35 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
     full list is in "Screen checks" of `docs/chat-stream.md`. Proven through the bridge on 2.1.339:
     one single-select question, one multi-select question, and 3 questions with a multi-select
     question in the middle.
-  - Claude Code 2.1.346 draws the same Ask form and writes the key names of each footer in lower
-    case (`↑/↓ to navigate · enter to select · esc to cancel`). In a terminal narrower than the
-    footer, it cuts the footer from the front: first `↑/↓ to navigate · `, then `←/→ to switch · `
+  - Claude Code 2.1.346 and 2.1.352 draw the same Ask form and write the key names of each footer in
+    lower case (`↑/↓ to navigate · enter to select · esc to cancel`). In a terminal narrower than the
+    footer, they cut the footer from the front: first `↑/↓ to navigate · `, then `←/→ to switch · `
     (at 64 columns, `←/→ to switch · enter to select · esc to cancel`). Each step accepts only its
-    exact footer: the whole footer of 2.1.339, or the footer of 2.1.346 whole or cut in this way;
-    never a mix of the two spellings. Only 2.1.346 has accepted cut footers: no narrow 2.1.339
-    screen is recorded. Real 2.1.346 screens of each step at 70, 64 and 46 columns match their checks.
-    Proven through the bridge on 2.1.346 (2026-12-13): a call of 3 questions at 182 and at 64
-    columns. Before the cut footers were known, the card of several questions failed in a terminal
-    narrower than about 67 columns with "the terminal does not show the question as expected".
+    exact footer: the whole footer of 2.1.339, or the footer of 2.1.346/2.1.352 whole or cut in this
+    way; never a mix of the two spellings. Only 2.1.346 and 2.1.352 have accepted cut footers: no
+    narrow 2.1.339 screen is recorded. Real 2.1.346 screens of each step at 70, 64 and 46 columns
+    match their checks, and real 2.1.352 screens of each step at 188, 70, 64 and 46 columns match the
+    same checks with no layout difference from 2.1.346. Proven through the bridge on 2.1.346
+    (2026-12-13): a call of 3 questions at 182 and at 64 columns. Proven through the bridge on
+    2.1.352 (2026-12-17, isolated core, full-screen mode, 188 columns): one single-select question
+    with long descriptions and a call of 3 mixed questions (single, multi, single) each got its
+    answer; a viewport scrolled up one wheel notch (`Waiting for your answer (ctrl+end) ↓`, where
+    pressing `1` only scrolls back down) recovered once with guarded `ctrl+end`, verified the
+    restored dialog, and accepted option 1; moving the cursor to `4. Type something else` was
+    refused with `"The cursor in the terminal is not on option 1. Move it back, then send again."`
+    (`reason_code: "screen_cursor_moved"`), logged one safe line on stderr, and sent zero keys.
+    Detailed transcript view (`ctrl+o`) refuses with `"The transcript view (ctrl+o) is open in the
+    terminal."` (`screen_transcript_open`), and a typed draft in the custom-answer row refuses with
+    `"A typed answer is open in the terminal."` (`screen_other_modified`). In plan mode
+    (`--permission-mode plan`, recorded and proven through the bridge on 2.1.352, 2026-12-18), the
+    screen check also accepts the single `  Planning: <path>` block (1 line at 188 columns, or
+    wrapped across up to 4 contiguous 2-space-indented lines at 70 and 46 columns, ending in `.md`)
+    plus one blank line immediately below the top rule and above `Ask · <header>` or the tab bar
+    (with the same moved-cursor, draft, and scrolled-up `ctrl+end` checks), while Claude Code's plan
+    approval dialog (`ExitPlanMode`, `"Would you like to proceed?"`) is never treated as a question
+    and receives no keys. Before the cut footers
+    were known, the card of several questions failed in a terminal narrower than about 67 columns
+    with "the terminal does not show the question as expected".
   - Limit: the screen check fails closed whenever the dialog screen cannot be confirmed (a terminal
     so narrow that an option label wraps, a clipped or scrolled terminal, a preview box, another
     version of the program, or an incomplete read) and sends nothing; **Submit** also cannot see a

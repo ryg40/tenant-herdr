@@ -78,6 +78,37 @@ Details of both forms:
 - A click on the Artifacts button of `flat-tabs` while it shows the mark
   opens this panel and opens the oldest new page, as a click on its row does
   (see "The rail button").
+- **Arrival signals (toast and temporary rail peek):** when a new unarchived
+  artifact arrives on a complete list read while the panel is hidden, folded, or
+  collapsed (never for pages already present at startup, never for restored
+  archived pages from startup, never on repeat polls, and never while the owner
+  is already looking at the panel), the right-rail copy uses two signals.
+  A poll shows at most three toasts and counts each slug once:
+  1. A non-focus-stealing toast (`notify()`, 12 s default) with an Artifactr
+     icon, title, repository, and click action
+     (`flat-tabs.signal-open/artifacts/<slug>`) that checks a fresh list.
+     Only a matching page opens the panel and that page through `openTarget`.
+     A failed check shows an ordinary toast without opening the panel. With `"toast": "toast-local"` on the
+     layout root, the toast renders with an accent left bar, tinted icon tile,
+     uppercase eyebrow, and **Open** / `×` controls.
+  2. A temporary right-rail peek (`rail.signal-peek`, 8 s default) that expands
+     a collapsed rail, unhides a hidden rail or block, or unfolds a folded block
+     so the highlighted new row shows, then restores the exact prior layout
+     state. While open only due to the temporary peek, `artifacts.seen` is NOT
+     advanced so `artifacts.new` still marks the button if the rail collapses
+     again. This protection lasts until the layout shows the panel closed.
+     Using the filter, row selector or other panel controls keeps the owner's
+     layout, as does resizing a panel. A rail action cancels pending peeks
+     for both panels. Each panel checks its settings again before a retry.
+     After left-button motion, the mod waits for the drag to end and one
+     second of quiet. It cannot detect a divider press before the first move.
+     Each layout has its own snapshot. The mod discards it without a restore
+     after more than five seconds past expiry.
+  Configure or disable signals in `shared.json` under `rail.signals`
+  (`{ "toast": true, "peek": true, "toastMs": 12000, "peekMs": 8000, "artifacts": true }`,
+  or `false` to disable all) or via the command palette commands
+  `Toggle Walkr & Artifactr toasts` (`flat-tabs.toggle-signal-toast`) and
+  `Toggle Walkr & Artifactr rail peek` (`flat-tabs.toggle-signal-peek`).
 
 ## What it runs
 

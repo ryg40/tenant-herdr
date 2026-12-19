@@ -1,0 +1,96 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.352",
+  "columns": 188,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.352 plan-mode screen (hc read --json --lines 0), full-screen mode, --permission-mode plan, 188 columns, 2026-12-18. Three questions with a multi-select question in the middle, question 2 with box 1 checked (with Planning: line); real home path replaced with equal-length neutral /home/example/.",
+  "question": {
+    "questions": [
+      {
+        "question": "Pick a color?",
+        "header": "Color",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Red",
+            "description": "Warm primary"
+          },
+          {
+            "label": "Blue",
+            "description": "Cool primary"
+          }
+        ]
+      },
+      {
+        "question": "Pick sizes?",
+        "header": "Sizes",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Small",
+            "description": "Compact"
+          },
+          {
+            "label": "Medium",
+            "description": "Standard"
+          },
+          {
+            "label": "Large",
+            "description": "Spacious"
+          }
+        ]
+      },
+      {
+        "question": "Pick a shape?",
+        "header": "Shape",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Square",
+            "description": "Four equal sides"
+          },
+          {
+            "label": "Round",
+            "description": "Smooth circle"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    1,
+    [
+      0,
+      2
+    ],
+    1
+  ],
+  "keys": [
+    "2",
+    "1",
+    "3",
+    "tab",
+    "2",
+    "enter"
+  ],
+  "step": {
+    "kind": "toggled",
+    "questionIndex": 1,
+    "checked": [
+      0
+    ]
+  },
+  "form": {
+    "name": "claude-2.1.352-plan-three-mixed-c188",
+    "index": 2,
+    "count": 6
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  Planning: /home/example/.claude/plans/pasted-content-id-d711-call-askuserques-vivid-sundae.md\n\n  Ask  Color ✔   Sizes ✔   Shape   Submit\n\n  Pick sizes?\n  ❯ 1. [✔] Small\n           Compact\n    2. [ ] Medium\n           Standard\n    3. [ ] Large\n           Spacious\n    4. [ ] Type something else\n       Next\n\n  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"
+  }
+}

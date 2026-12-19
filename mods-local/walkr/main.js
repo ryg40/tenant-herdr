@@ -5,15 +5,32 @@
 // document. See README.md.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list, TextView } from "gpui-base";
-import { checking, layout, props, run, settings, setShared, shared, theme } from "herdr";
+import { checking, layout, notify, props, run, settings, setShared, shared, theme } from "herdr";
 import * as host from "./host.js";
 import { Lookup, forwardOf } from "./page.js";
 import { age, sessionDocument } from "./document.js";
-import { openPlan, rowKey, visibleSessions, waitingCountToPublish } from "./sessions.js";
+import { openPlan, rowKey, visibleSessions, waitingCountToPublish, waitingSignalKey } from "./sessions.js";
 import { lanOf } from "./site.js";
 import { FOLD_KEY, foldCommands, isFolded, railBlock } from "../_lib/fold.js";
 import { isHairline, HAIRLINE_SHAPES as S } from "../_lib/look.js";
 import { OPEN_KEYS, blockOwners, mountRequests, ownBlock, takeRequest } from "../_lib/rail-open.js";
+import { RAIL_RESIZE_KEY } from "../_lib/rail-resize.js";
+import {
+  MAX_TOASTS_PER_POLL,
+  OWNER_RAIL_SIBLINGS_KEY,
+  RAIL_DRAG_KEY,
+  SIGNAL_SETTINGS_KEY,
+  buildSignalNotifications,
+  createArrivalTracker,
+  isPanelLookingAt,
+  planStartPeek,
+  signalSettings,
+  stepRailPeek,
+} from "../_lib/rail-signal.js";
+import {
+  checkKey, claimPeek, currentPeek, deferPeek, finishAutomaticPeek, retryPeek, revealCheckedSignal,
+  savePeek, signalOpenFailed, takeSignalCheck, watchPeekDrag,
+} from "../_lib/rail-signal-host.js";
 
 /** The name of this mod in a layout block, and the height of its header: the height of the folded block. */
 const FOLD_MOD = "walkr", FOLD_HEAD = 42;
@@ -191,6 +208,9 @@ export default class Walkr extends View {
     this.starting = false;
     this.siteNote = null;
     this.lanNote = null;
+    this.signalTracker = createArrivalTracker();
+    this.freshUntil = new Map();
+    this.pendingPeek = null;
     this.isCheck = checking();
     // A request of the rail button for this copy's block that is in the store now, or from before
     // this copy started, is never served (rail-open.js): a reload or a new start of the app opens no
@@ -200,9 +220,22 @@ export default class Walkr extends View {
     live.add(this);
     this.requests = mountRequests(shared(OPEN_KEY), this.startedAt, taken, (block) => ownBlock(layout(), block, FOLD_MOD, this.ownProps));
     if (this.requests.clear) setShared(OPEN_KEY, null);
+    const key = checkKey(FOLD_MOD);
+    this.checks = mountRequests(shared(key), this.startedAt, taken, block => ownBlock(layout(), block, FOLD_MOD, this.ownProps));
+    if (this.checks.clear) setShared(key, null);
     if (this.isCheck) return;
     this.refresh(cx);
-    cx.timer.every(OPEN_POLL, (cx) => this.serveOpen(cx));
+    cx.timer.every(OPEN_POLL, (cx) => {
+      this.serveOpen(cx);
+      this.stepPeek(cx);
+      if (shared(checkKey(FOLD_MOD)) && this.isWriter()) {
+        const check = takeSignalCheck(FOLD_MOD, this.checks, this.otherCopies());
+        if (check) {
+          this.pendingCheck = check;
+          this.lists.ask(cx);
+        }
+      }
+    });
     cx.timer.every(REFRESH, (cx) => this.refresh(cx));
     // The time until which the list is read every SOON ms (0: never asked).
     this.soonUntil = 0;
@@ -233,6 +266,30 @@ export default class Walkr extends View {
 
   /** One list read: the rows of this computer show as soon as its read ends (host.sessions). */
   async readList(cx, current) {
+    const pendingArrivals = [];
+    const budget = { left: MAX_TOASTS_PER_POLL };
+    const check = this.pendingCheck;
+    this.pendingCheck = null;
+    // An in-flight read joined after a timeout predates the click. It cannot validate it.
+    const canCheck = check && !this.inFlight.has(check.item.machine);
+    let checked = false, answered = false;
+    const onMachineRead = (machine, read) => {
+      if (!current() || !this.isWriter()) return;
+      const tracker = (this.signalTracker ??= createArrivalTracker());
+      const rows = read.state === "ok" ? read.waiting : [];
+      const keys = rows.map(waitingSignalKey);
+      if (canCheck && machine === check.item.machine && read.state === "ok") checked = true;
+      const arrivedKeys = tracker.observeMachine(machine, keys, {
+        ok: read.state === "ok" || read.state === "absent",
+        limited: read.state === "ok" && (read.limited || read.count > rows.length),
+      });
+      if (arrivedKeys.length === 0) return;
+      const wanted = new Set(arrivedKeys);
+      for (const row of rows) {
+        const key = waitingSignalKey(row);
+        if (wanted.delete(key)) pendingArrivals.push({ ...row, machine });
+      }
+    };
     const shown = (read) => {
       if (!current()) return;
       this.apply(read);
@@ -240,15 +297,126 @@ export default class Walkr extends View {
       if (waitingCount !== null) this.publishWaiting(waitingCount);
       // A request that waited for the first good read is served now.
       this.serveOpen(cx);
+      if (checked && live.has(this) && this.isWriter()) {
+        checked = false;
+        answered = true;
+        const matched = openPlan({ ...read, opening: this.opening, requestedItem: check.item }).target;
+        if (revealCheckedSignal(FOLD_MOD, check, this.startedAt, this.otherCopies(), matched)) this.serveOpen(cx);
+      }
+      if (pendingArrivals.length > 0) this.signalNewRows(pendingArrivals.splice(0), cx, Date.now(), budget);
       cx.notify();
     };
     try {
       // The rows kept for the next read change only by the newest run, as the rows shown.
       // A waiting session of a machine came or went: the next round of a Feedback session shows soon.
       const changed = () => { this.soonUntil = Date.now() + SOON_FOR; };
-      await host.sessions({ prior: this.prior, inFlight: this.inFlight, current, deadline: deadlineOf(cx), onUpdate: shown, onChange: changed });
+      await host.sessions({ prior: this.prior, inFlight: this.inFlight, current, deadline: deadlineOf(cx), onUpdate: shown, onChange: changed, onMachineRead });
     } catch {
       shown({ state: "failed" });
+    }
+    if (check && !answered && current() && live.has(this)) signalOpenFailed(FOLD_MOD);
+  }
+
+  otherCopies() {
+    return [...live].filter(copy => copy !== this).map(copy => copy.ownProps);
+  }
+
+  claimPeekForOwner() {
+    if (this.isCheck) return;
+    this.pendingPeek = null;
+    claimPeek();
+  }
+
+  signalNewRows(rows, _cx, now = Date.now(), budget = { left: MAX_TOASTS_PER_POLL }) {
+    if (this.isCheck || !this.isWriter() || !Array.isArray(rows) || rows.length === 0) return;
+    const cfg = signalSettings(shared(SIGNAL_SETTINGS_KEY), FOLD_MOD);
+    if (!cfg.enabled) return;
+    const root = layout();
+    const layoutName = shared("layout");
+    if (isPanelLookingAt(root, FOLD_MOD, FOLD_HEAD, currentPeek(), layoutName, now)) return;
+    const markUntil = now + Math.max(cfg.peekMs, cfg.toastMs) + 4_000;
+    const fresh = (this.freshUntil ??= new Map());
+    for (const row of rows) {
+      fresh.set(rowKey(row.machine ?? null, row.id), markUntil);
+    }
+    if (cfg.toast) {
+      for (const payload of buildSignalNotifications(FOLD_MOD, rows, { toastMs: cfg.toastMs })) {
+        if (!budget.left) break;
+        budget.left--;
+        notify(payload);
+      }
+    }
+    if (cfg.peek) {
+      this.triggerRailPeek(cfg.peekMs, now);
+    }
+  }
+
+  triggerRailPeek(peekMs, now = Date.now()) {
+    const plan = planStartPeek({
+      root: layout(),
+      mod: FOLD_MOD,
+      head: FOLD_HEAD,
+      layoutName: shared("layout"),
+      existingPeek: currentPeek(),
+      rawRailResize: shared(RAIL_RESIZE_KEY),
+      rawFolds: shared(FOLD_KEY),
+      dragActivity: shared(RAIL_DRAG_KEY),
+      ownerSiblingSizes: shared(OWNER_RAIL_SIBLINGS_KEY),
+      now,
+      peekMs,
+    });
+    if (plan.action === "defer-drag") {
+      this.pendingPeek = deferPeek(now);
+      return;
+    }
+    this.pendingPeek = null;
+    if (plan.action === "clear") {
+      finishAutomaticPeek();
+      return;
+    }
+    if (plan.action === "clear-skip") {
+      claimPeek();
+      return;
+    }
+    if (plan.action === "start" || plan.action === "extend") {
+      savePeek(plan.peek);
+      if (plan.folds) setShared(FOLD_KEY, plan.folds);
+      for (const [name, args] of plan.commands) run(name, args);
+    }
+  }
+
+  stepPeek(cx, now = Date.now()) {
+    if (this.isCheck || !this.isWriter()) return;
+    retryPeek(this, FOLD_MOD, now);
+    const activePeek = currentPeek();
+    if (activePeek !== null && activePeek !== undefined) {
+      const step = stepRailPeek({
+        peek: activePeek,
+        root: layout(),
+        layoutName: shared("layout"),
+        rawFolds: shared(FOLD_KEY),
+        dragActivity: shared(RAIL_DRAG_KEY),
+        now,
+      });
+      if (step.action === "confirm") {
+        savePeek(step.peek);
+      } else if (step.action === "owner-kept") {
+        claimPeek();
+      } else if (step.action === "clear" || step.action === "restore") {
+        finishAutomaticPeek();
+        if (step.folds) setShared(FOLD_KEY, step.folds);
+        for (const [name, args] of step.commands) run(name, args);
+      }
+    }
+    if (this.freshUntil?.size > 0) {
+      let pruned = false;
+      for (const [key, until] of this.freshUntil.entries()) {
+        if (until <= now) {
+          this.freshUntil.delete(key);
+          pruned = true;
+        }
+      }
+      if (pruned) cx?.notify?.();
     }
   }
 
@@ -303,16 +471,20 @@ export default class Walkr extends View {
     const value = shared(OPEN_KEY);
     if (value === null || value === undefined || this.isCheck) return;
     // This copy, and the props that each other live copy read when it started.
-    const others = [...live].filter((copy) => copy !== this).map((copy) => copy.ownProps);
+    const others = this.otherCopies();
     const owners = (block) => blockOwners(layout(), block, FOLD_MOD, props(), others);
-    const step = takeRequest(value, now, this.requests, owners, () => openPlan({
-      state: this.state, waiting: this.waiting, oldest: this.oldest, opening: this.opening, failed: this.failed, faults: this.faults,
+    const step = takeRequest(value, now, this.requests, owners, (requestedItem) => openPlan({
+      state: this.state, waiting: this.waiting, oldest: this.oldest, opening: this.opening, failed: this.failed, faults: this.faults, requestedItem,
     }));
     if (step.clear) setShared(OPEN_KEY, null);
-    if (step.target) this.pick(step.target, true, cx);
+    if (step.target) {
+      this.pick(step.target, true, cx);
+      if (value.item && this.opening) this.opening.signal = true;
+    }
   }
 
-  pick(row, waiting, cx) {
+  pick(row, waiting, cx, fromUser = true) {
+    if (fromUser) this.claimPeekForOwner();
     this.refresh(cx);
     const machine = row.machine ?? null;
     if (waiting) return this.openPage(row.id, cx, row.feedback === true, machine);
@@ -387,7 +559,7 @@ export default class Walkr extends View {
    *  sends the token: the lookup is cancelled first. */
   endPage(lookup, found, cx) {
     if (this.opening?.lookup !== lookup) return;
-    const { id, machine } = this.opening;
+    const { id, machine, signal } = this.opening;
     const url = found.url && lookup.live() ? found.url : null;
     lookup.cancel();
     this.opening = null;
@@ -398,9 +570,11 @@ export default class Walkr extends View {
         this.note = { id, machine, text: "Opened in the browser." };
       } catch {
         this.note = { id, machine, text: "The browser could not be opened." };
+        if (signal) signalOpenFailed(FOLD_MOD);
       }
     } else {
       this.note = { id, machine, text: pageErrorText(found.url ? "timed-out" : found.error, machine) };
+      if (signal) signalOpenFailed(FOLD_MOD);
     }
     cx.notify();
   }
@@ -408,6 +582,7 @@ export default class Walkr extends View {
   /** A click on the site row: the link opens the Walkr page in the system browser; the Start
    *  button starts the local server, then the status is read again. */
   site_click(cx) {
+    this.claimPeekForOwner();
     const site = this.site;
     if (!site || this.starting) return;
     if (site.state === "running") {
@@ -441,6 +616,7 @@ export default class Walkr extends View {
 
   /** A click on the row of the network address, or on its copy line. */
   lan_click(copy, cx) {
+    this.claimPeekForOwner();
     const lan = lanOf(props());
     if (!lan) return;
     try {
@@ -559,20 +735,24 @@ export default class Walkr extends View {
       return div().id(`walkr-${item.key}`).h(HEAD).flex_none().px(10).flex().items_end().pb(4).text_size(11).font_semibold().text_color(t.muted).child(item.head);
     }
     const { row, waiting } = item;
+    const key = rowKey(row.machine, row.id);
+    const fresh = waiting && (this.freshUntil?.get(key) ?? 0) > now;
     const note = this.note?.id === row.id && (this.note.machine ?? null) === (row.machine ?? null) ? this.note.text : null;
     const where = row.machine ? `${row.repo ?? "No repository"} · ${row.machine}` : row.repo ?? "No repository";
     const finding = waiting && (row.machine ?? null) === (this.opening?.machine ?? null) && this.opening?.id === row.id;
     const sub = finding ? "Finding the page…" : note ?? `${where} · ${age(waiting ? row.created : row.updated ?? row.created, now)}`;
     if (hairline) {
-      return v_flex().id(`walkr-row-${rowKey(row.machine, row.id)}`).h(HAIRLINE_ROW).flex_none().w_full().px(S.padX).justify_center().gap(1)
+      return v_flex().id(`walkr-row-${key}`).h(HAIRLINE_ROW).flex_none().w_full().px(S.padX).justify_center().gap(1)
         .rounded(S.radius.panel).cursor_pointer().hover((s) => s.bg(t.hover))
+        .when(fresh, (e) => e.bg(alpha(t.blocked, "18")).border_l(2).border_color(t.blocked))
         .child(h_flex().gap(S.gap).items_center().min_w(0)
           .when(waiting, (e) => e.child(div().flex_none().size(S.dot).rounded(S.radius.dot).bg(t.blocked)))
           .child(div().flex_1().min_w(0).text_size(S.fontSize.body).text_color(t.foreground).truncate().child(row.title?.trim() || "Untitled session")))
         .child(div().font_family(mono).text_size(S.fontSize.small).text_color(note && !note.startsWith("Opened") ? t.blocked : t.muted).truncate().child(sub));
     }
-    return v_flex().id(`walkr-row-${rowKey(row.machine, row.id)}`).h(ROW).flex_none().mx(6).px(8).justify_center().gap(2).rounded(7).cursor_pointer()
+    return v_flex().id(`walkr-row-${key}`).h(ROW).flex_none().mx(6).px(8).justify_center().gap(2).rounded(7).cursor_pointer()
       .hover((s) => s.bg(t.hover))
+      .when(fresh, (e) => e.bg(alpha(t.blocked, "20")).border_1().border_color(alpha(t.blocked, "80")))
       .child(h_flex().gap(6).items_center().min_w(0)
         .when(waiting, (e) => e.child(div().flex_none().w(6).h(6).rounded_full().bg(t.blocked)))
         .child(div().flex_1().min_w(0).truncate().child(row.title?.trim() || "Untitled session")))
@@ -581,6 +761,7 @@ export default class Walkr extends View {
 
   // A click on the header folds this panel in the right rail to its header, or opens it again (fold.js).
   foldClick() {
+    this.claimPeekForOwner();
     const next = foldCommands(layout(), FOLD_MOD, FOLD_HEAD, shared(FOLD_KEY));
     if (!next) return;
     setShared(FOLD_KEY, next.saved);
@@ -602,7 +783,7 @@ export default class Walkr extends View {
           div().id("walkr-back").h(S.controlHeight).px(7).flex().flex_none().items_center().justify_center()
             .rounded(S.radius.control).bg(t.raised).border_1().border_color(t.input)
             .text_size(S.fontSize.small).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => { cx.stop_propagation(); this.shown = null; this.wanted = null; cx.notify(); this.refresh(cx); }).child("←"),
+            .on_click((_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); this.shown = null; this.wanted = null; cx.notify(); this.refresh(cx); }).child("←"),
         ))
         .when(this.foldMark() !== null, (el) => el.child(div().w(10).flex_none().text_size(S.fontSize.label).text_color(t.dim).child(this.foldMark())))
         .child(div().flex_none().text_size(S.fontSize.body).font_semibold().text_color(t.foreground).child("Walkr"))
@@ -617,7 +798,7 @@ export default class Walkr extends View {
     return h_flex().id("walkr-head").h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
       .cursor_pointer().on_click(() => this.foldClick())
       .when(Boolean(this.shown), (el) => el.child(div().id("walkr-back").w(20).cursor_pointer().text_color(t.muted)
-        .on_click((_e, cx) => { cx.stop_propagation(); this.shown = null; this.wanted = null; cx.notify(); this.refresh(cx); }).child("←")))
+        .on_click((_e, cx) => { this.claimPeekForOwner(); cx.stop_propagation(); this.shown = null; this.wanted = null; cx.notify(); this.refresh(cx); }).child("←")))
       .when(this.foldMark() !== null, (el) => el.child(div().w(10).flex_none().text_size(10).text_color(t.dim).child(this.foldMark())))
       .child(div().font_semibold().child("Walkr"))
       .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim)
@@ -655,7 +836,7 @@ export default class Walkr extends View {
       // Links in the record go nowhere: the record is untrusted text.
       return div().flex_1().min_h(0).px(S.padX).py(8)
         .child(TextView.markdown(`walkr-doc-${rowKey(shown.machine, shown.id)}`, shown.markdown, docStyle).selectable(true).scrollable(true).size_full()
-          .on_link_click(() => {}));
+          .on_link_click(() => this.claimPeekForOwner()));
     }
     if (!shown.markdown) {
       return div().p(14).text_size(12).text_color(shown.error ? t.blocked : t.dim).child(shown.error ?? "Reading the session…");
@@ -663,7 +844,7 @@ export default class Walkr extends View {
     // Links in the record go nowhere: the record is untrusted text.
     return div().flex_1().min_h(0).px(14).py(10)
       .child(TextView.markdown(`walkr-doc-${rowKey(shown.machine, shown.id)}`, shown.markdown).selectable(true).scrollable(true).size_full()
-        .on_link_click(() => {}));
+        .on_link_click(() => this.claimPeekForOwner()));
   }
 
   render(cx) {
@@ -672,6 +853,8 @@ export default class Walkr extends View {
     const mono = monoFont();
     const framed = !props()?.overlay;
     const root = v_flex().id("walkr").size_full().min_h(0).overflow_hidden().text_color(t.foreground)
+      .when(!this.isCheck, el => watchPeekDrag(el, this))
+      .on_mouse_down("left", () => this.claimPeekForOwner())
       .text_size(hairline ? S.fontSize.body : 13)
       .when(framed && hairline, (el) => el.rounded(S.radius.panel).bg(t.chrome).border_1().border_color(t.border))
       .when(framed && !hairline, (el) => el.rounded(10).bg(t.background).border_1().border_color(t.border))
@@ -685,6 +868,7 @@ export default class Walkr extends View {
         // A handler inside the renderer of a virtual list throws, and then the list draws nothing:
         // the list takes the click and names the row by its key, the session ID.
         .on_item_click((key, cx) => {
+          this.claimPeekForOwner();
           if (key === "site") return this.site_click(cx);
           if (key === "lan" || key === "lan-copy") return this.lan_click(key === "lan-copy", cx);
           const item = items.find((entry) => entry.key === key && entry.row);

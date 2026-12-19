@@ -43,6 +43,12 @@ import { FEATURES_KEY } from "../_lib/editor/features.js";
 import { OPEN_KEYS } from "../_lib/rail-open.js";
 import { FOLD_KEY } from "../_lib/fold.js";
 import { RAIL_RESIZE_KEY, planRailRestore } from "../_lib/rail-resize.js";
+import {
+  SIGNAL_SETTINGS_KEY,
+  decodeSignalOpen,
+  toggleSignalSetting,
+} from "../_lib/rail-signal.js";
+import { cancelDeferredPeeks, claimPeek, checkSignal } from "../_lib/rail-signal-host.js";
 import { coordinatorOf, coordinatorTabId, coordinatorTooltip } from "../_lib/coordinator.js";
 import { coordinatorBadge } from "../_lib/coordinator-chip.js";
 import {
@@ -121,6 +127,19 @@ export default class Tabs extends View {
           const cmd = await nextCommand();
           if (cmd === "toggle-chat") {
             Promise.resolve(this.toggleChatMode()).catch(() => {});
+            continue;
+          }
+          if (cmd === "toggle-signal-toast") {
+            this.toggleSignal("toast");
+            continue;
+          }
+          if (cmd === "toggle-signal-peek") {
+            this.toggleSignal("peek");
+            continue;
+          }
+          const signalTarget = decodeSignalOpen(cmd);
+          if (signalTarget) {
+            this.openSignal(signalTarget);
             continue;
           }
           const req = coordinatorClicks.take(cmd);
@@ -256,13 +275,28 @@ export default class Tabs extends View {
   // the open panel changes its marks (the seen list of Artifacts).
   clickRail(entry) {
     const root = layout();
+    const layoutName = shared("layout");
+    claimPeek();
     const spec = RAIL_MARKS[entry.mod];
     const click = railClick(root, entry, spec ? shared(spec.key) : null, Date.now(), this.startedAt, shared(FOLD_KEY));
-    const plan = planRailRestore(root, click, shared(RAIL_RESIZE_KEY), shared("layout"));
+    const plan = planRailRestore(root, click, shared(RAIL_RESIZE_KEY), layoutName);
     if (click.request) setShared(click.request.key, click.request.value);
     if (click.folds) setShared(FOLD_KEY, click.folds);
     if (plan.saved) setShared(RAIL_RESIZE_KEY, plan.saved);
     for (const [name, args] of plan.commands) run(name, args);
+  }
+
+  openSignal(target) {
+    checkSignal(target);
+  }
+
+  toggleSignal(field) {
+    const toggled = toggleSignalSetting(shared(SIGNAL_SETTINGS_KEY), field);
+    if (!toggled) return;
+    if (field === "peek") cancelDeferredPeeks();
+    setShared(SIGNAL_SETTINGS_KEY, toggled.next);
+    const label = field === "toast" ? "Walkr & Artifactr toasts" : "Walkr & Artifactr rail peek";
+    notify({ title: `${label}: ${toggled.value ? "on" : "off"}`, level: "info" });
   }
 
   chooseMenuItem(i) {

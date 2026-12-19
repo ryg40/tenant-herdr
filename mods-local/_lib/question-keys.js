@@ -15,10 +15,15 @@ import { newestUnansweredToolCall } from "./transcript.js";
 import {
   SCREEN_CHECKED_BOX_LINE,
   SCREEN_CURSOR_MOVED_LINE,
+  SCREEN_OTHER_MODIFIED_LINE,
   SCREEN_PAST_START_LINE,
+  SCREEN_REASON_CODES,
   SCREEN_REVIEW_ACTIVE_LINE,
+  SCREEN_SCROLLED_LINE,
+  SCREEN_TRANSCRIPT_OPEN_LINE,
   SCREEN_UNREADABLE_LINE,
   SCREEN_UNRECOGNIZED_LINE,
+  isScreenReasonCode,
   parseQuestionScreenRead,
   questionScreenReadArgs,
   readQuestionScreen,
@@ -32,10 +37,15 @@ import {
 export {
   SCREEN_CHECKED_BOX_LINE,
   SCREEN_CURSOR_MOVED_LINE,
+  SCREEN_OTHER_MODIFIED_LINE,
   SCREEN_PAST_START_LINE,
+  SCREEN_REASON_CODES,
   SCREEN_REVIEW_ACTIVE_LINE,
+  SCREEN_SCROLLED_LINE,
+  SCREEN_TRANSCRIPT_OPEN_LINE,
   SCREEN_UNREADABLE_LINE,
   SCREEN_UNRECOGNIZED_LINE,
+  isScreenReasonCode,
   parseQuestionScreenRead,
   questionScreenReadArgs,
   readQuestionScreen,
@@ -66,6 +76,11 @@ export const SAFE_QUESTION_KEYS = Object.freeze([
   "tab", "up", "enter",
 ]);
 const SAFE_QUESTION_KEY_SET = new Set(SAFE_QUESTION_KEYS);
+
+// Proven live in Claude Code 2.1.352 full-screen mode: `ctrl+end` only scrolls the viewport back
+// to the bottom (picks no option, types nothing, leaves the dialog open). Kept outside
+// SAFE_QUESTION_KEYS so no answer key plan can emit it; only sendQuestionScrollBottomKey sends it.
+export const QUESTION_SCROLL_BOTTOM_KEY = "ctrl+end";
 
 const MAX_INTERACTIVE_QUESTIONS = 12;
 const MAX_INTERACTIVE_OPTIONS = 9;
@@ -711,6 +726,51 @@ export async function sendQuestionKeys({ address, keys, condition = null, hcFn }
 }
 
 /**
+ * Send the proven scroll-to-bottom recovery key (`ctrl+end`) once to a Claude Code terminal with
+ * full core-side conditions (`--if-blocked question --if-app <app> [--if-record desktop-chat=<id>]`).
+ * Only for recovering from `screen_scrolled`; never accepts any other key.
+ */
+export async function sendQuestionScrollBottomKey({ address, condition = null, hcFn }) {
+  const addr = typeof address === "string" ? address.trim() : "";
+  if (!addr) {
+    return { ok: false, reason: "no_address", unsupportedCore: false, unsupportedScope: null, error: "No target terminal." };
+  }
+  const condArgs = questionKeyConditionArgs(condition);
+  if (!condArgs) {
+    return { ok: false, reason: "no_condition", unsupportedCore: false, unsupportedScope: null, error: "No key send condition. Answer not sent." };
+  }
+  if (typeof hcFn !== "function") {
+    return { ok: false, reason: "no_sender", unsupportedCore: false, unsupportedScope: null, error: "Key sender is unavailable." };
+  }
+  try {
+    const res = await hcFn(["keys", "--json", ...condArgs, "--", addr, QUESTION_SCROLL_BOTTOM_KEY]);
+    if (!res || typeof res !== "object") {
+      return { ok: false, reason: "no_response", unsupportedCore: false, unsupportedScope: null, error: "No response from hc keys." };
+    }
+    if (res.code === 0) {
+      return { ok: true, reason: null, unsupportedCore: false, unsupportedScope: null, error: null };
+    }
+    const failure = classifyHcKeysFailure(res);
+    return {
+      ok: false,
+      reason: failure.kind,
+      unsupportedCore: failure.unsupportedCore,
+      unsupportedScope: failure.unsupportedScope,
+      error: failure.error,
+      detail: failure.detail ?? null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "exec_error",
+      unsupportedCore: false,
+      unsupportedScope: null,
+      error: firstLine(err?.message ?? err) || "Could not send keys.",
+    };
+  }
+}
+
+/**
  * Send `keys` (or structured `steps`) one key per `hc keys` call so herdr-core re-checks
  * `--if-blocked question`, `--if-app`, and `--if-record` atomically before every single keystroke.
  * When `verifyStepScreen` is supplied and a step carries `verifyBefore`, verifies the terminal
@@ -891,6 +951,8 @@ export async function deliverQuestionKey({
   sleepFn = null,
   stepDelayMs = 0,
   midCheckRetryDelayMs = null,
+  scrollRetryDelayMs = null,
+  scrollHcFn = null,
   hcFn,
 }) {
   if (inFlight) {
@@ -951,19 +1013,89 @@ export async function deliverQuestionKey({
     }
     : (addr) => readQuestionScreen({ address: addr, hcFn });
 
+  const resolvedRetryDelay = midCheckRetryDelayMs === null || midCheckRetryDelayMs === undefined
+    ? (stepDelayMs > 0 ? 70 : 0)
+    : midCheckRetryDelayMs;
+  const resolvedScrollDelay = scrollRetryDelayMs === null || scrollRetryDelayMs === undefined
+    ? resolvedRetryDelay
+    : scrollRetryDelayMs;
+
   if (verdict.needsScreenCheck) {
-    const screenRead = await readScreen(verdict.address);
-    const startCheck = verifyQuestionScreenAtStart({
+    let screenRead = await readScreen(verdict.address);
+    let startCheck = verifyQuestionScreenAtStart({
       harness: verdict.harness,
       question: verdict.question,
       screenRead,
     });
+    let scrollAttempted = false;
+    if (!startCheck.ok && startCheck.reason === "screen_scrolled" && verdict.harness === "claude") {
+      if (typeof checkBetween === "function") {
+        let preCheck;
+        try {
+          preCheck = await checkBetween({
+            stepIndex: 0,
+            key: QUESTION_SCROLL_BOTTOM_KEY,
+            address: verdict.address,
+            condition: verdict.condition,
+          });
+        } catch (err) {
+          preCheck = { ok: false, reason: "check_error", error: firstLine(err?.message ?? err) };
+        }
+        if (preCheck && preCheck.ok === false) {
+          return {
+            sent: false,
+            skipped: false,
+            reason: preCheck.reason ?? "mid_sequence_state_changed",
+            scrollRecoveryFailed: true,
+            sentCount: 0,
+            stoppedMidSequence: false,
+            unsupportedCore: false,
+            unsupportedScope: null,
+            error: preCheck.error ?? QUESTION_STATE_CHANGED_LINE,
+          };
+        }
+      }
+      scrollAttempted = true;
+      const scrollRes = await sendQuestionScrollBottomKey({
+        address: verdict.address,
+        condition: verdict.condition,
+        hcFn: typeof scrollHcFn === "function" ? scrollHcFn : hcFn,
+      });
+      if (!scrollRes.ok) {
+        return {
+          sent: false,
+          skipped: false,
+          reason: scrollRes.reason || "send_failed",
+          scrollRecoveryFailed: true,
+          scrollAttempted: true,
+          keys: verdict.keys,
+          condition: verdict.condition,
+          sentCount: 0,
+          stoppedMidSequence: false,
+          unsupportedCore: Boolean(scrollRes.unsupportedCore),
+          unsupportedScope: scrollRes.unsupportedScope ?? null,
+          error: scrollRes.error,
+        };
+      }
+      const maxTries = typeof sleepFn === "function" && resolvedScrollDelay > 0 ? 3 : 1;
+      for (let attempt = 0; attempt < maxTries; attempt += 1) {
+        if (attempt > 0) await sleepFn(resolvedScrollDelay);
+        screenRead = await readScreen(verdict.address);
+        startCheck = verifyQuestionScreenAtStart({
+          harness: verdict.harness,
+          question: verdict.question,
+          screenRead,
+        });
+        if (startCheck.ok) break;
+      }
+    }
     if (!startCheck.ok) {
       return {
         sent: false,
         skipped: false,
         reason: startCheck.reason,
         screenCheckFailed: true,
+        scrollAttempted,
         sentCount: 0,
         stoppedMidSequence: false,
         unsupportedCore: false,
@@ -971,11 +1103,34 @@ export async function deliverQuestionKey({
         error: startCheck.error,
       };
     }
+    if (scrollAttempted && typeof checkBetween === "function") {
+      let postCheck;
+      try {
+        postCheck = await checkBetween({
+          stepIndex: 0,
+          key: verdict.keys[0],
+          address: verdict.address,
+          condition: verdict.condition,
+        });
+      } catch (err) {
+        postCheck = { ok: false, reason: "check_error", error: firstLine(err?.message ?? err) };
+      }
+      if (postCheck && postCheck.ok === false) {
+        return {
+          sent: false,
+          skipped: false,
+          reason: postCheck.reason ?? "mid_sequence_state_changed",
+          scrollRecoveryFailed: true,
+          scrollAttempted: true,
+          sentCount: 0,
+          stoppedMidSequence: false,
+          unsupportedCore: false,
+          unsupportedScope: null,
+          error: postCheck.error ?? QUESTION_STATE_CHANGED_LINE,
+        };
+      }
+    }
   }
-
-  const resolvedRetryDelay = midCheckRetryDelayMs === null || midCheckRetryDelayMs === undefined
-    ? (stepDelayMs > 0 ? 70 : 0)
-    : midCheckRetryDelayMs;
 
   const result = await sendQuestionKeySequence({
     address: verdict.address,

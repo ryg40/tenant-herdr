@@ -1,0 +1,59 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.352",
+  "columns": 46,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.352 screen (hc read --json --lines 0), full-screen mode, 46 columns, 2026-12-17. One multi-select question at its start.",
+  "question": {
+    "questions": [
+      {
+        "question": "Which toppings should go on the pie?",
+        "header": "Toppings",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Cheese",
+            "description": "Classic base"
+          },
+          {
+            "label": "Mushrooms",
+            "description": "Sliced fresh"
+          },
+          {
+            "label": "Basil",
+            "description": "Added at the end"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    [
+      0,
+      2
+    ]
+  ],
+  "keys": [
+    "1",
+    "3",
+    "tab",
+    "enter"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": {
+    "name": "claude-2.1.352-one-multi-c46",
+    "index": 0,
+    "count": 4
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "──────────────────────────────────────────────\n  Ask · Toppings\n\n  Which toppings should go on the pie?\n  ❯ 1. [ ] Cheese\n           Classic base\n    2. [ ] Mushrooms\n           Sliced fresh\n    3. [ ] Basil\n           Added at the end\n    4. [ ] Type something else\n       Submit\n\n  space to toggle · esc to cancel"
+  }
+}

@@ -7,9 +7,9 @@ the install tool does.
 | File | Written into the app home | Default |
 | --- | --- | --- |
 | `settings.json` | `settings.json` | `"ui_font": "JetBrains Mono"`, `"theme": "claude-dark"` (`themes-local/claude-dark.json`) |
-| `shared.json` | `shared.json` | `"layout": "tenant-hairline"`: the start layout. `editor.features`: the editor is off. Its other switches default to on. |
-| `keys.json` | `keys.json` | Linux and Windows shortcuts |
-| `keys.macos.json` | `keys.json` | Mac shortcuts, including all the shortcuts from `defaults/keys.macos.json` |
+| `shared.json` | `shared.json` | `"layout": "tenant-hairline"`: the start layout. `"workspace.panels": ["changes"]`: keeps Changes in the top bar while the right-rail Files tree serves as the single file tree. `editor.features`: the editor is off; its other switches default to on. |
+| `keys.json` | `keys.json` | Linux and Windows shortcuts, including `alt-shift-t` for `nvim-editor.terminal` |
+| `keys.macos.json` | `keys.json` | Mac shortcuts, including all shortcuts from `defaults/keys.macos.json` and `cmd-shift-t` for `nvim-editor.terminal` |
 
 `zoom` and `font_size` are no fork defaults: they depend on the display. The role models of
 `shared.json` are no fork default.
@@ -97,6 +97,7 @@ A space separates two keystrokes.
 | `cmd-shift-s` | Send the marks now |
 | `cmd-shift-u` | Add the marks to the queue |
 | `cmd-shift-v` | Switch between Preview and Source |
+| `cmd-shift-t` | Toggle the terminal below the editor (`nvim-editor.terminal`; `alt-shift-t` on Linux) |
 | `ctrl-b x` | Close the pane |
 | `ctrl-b v` | Split the pane to the right |
 | `ctrl-b -` | Split the pane down |

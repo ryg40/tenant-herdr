@@ -2,7 +2,7 @@
 // _lib/chat-read.js imports, with the behavior of the app (src/mods.rs, src/mod_files.rs). An
 // import of any other name of the app fails when the file loads.
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import module from "node:module";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -201,9 +201,32 @@ export function stopPrograms() {
 /** The UTF-8 text of a file on this machine (up to 1 MiB), or null when it is absent. */
 export async function readTextFile(file, { on = null } = {}) {
   if (on) throw new Error("The chat bridge reads no file on another machine.");
-  const info = statSync(file, { throwIfNoEntry: false });
-  if (!info) return null;
-  if (!info.isFile()) throw new Error("Not a regular file");
-  if (info.size > TEXT_LIMIT) throw new Error("Text file exceeds 1 MiB");
-  return readFileSync(file, "utf8");
+  let fd;
+  try {
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
+    if (err?.code === "EISDIR" || err?.code === "ENXIO" || err?.code === "EOPNOTSUPP") {
+      throw new Error("Not a regular file");
+    }
+    throw err;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error("Not a regular file");
+    if (info.size > TEXT_LIMIT) throw new Error("Text file exceeds 1 MiB");
+    const chunks = [];
+    let total = 0;
+    const buf = Buffer.allocUnsafe(Math.min(info.size > 0 ? info.size + 1 : 4096, 65_536));
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > TEXT_LIMIT) throw new Error("Text file exceeds 1 MiB");
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
 }

@@ -26,9 +26,10 @@ function* nodes(node) {
   for (const float of node.floating ?? []) yield* nodes(float);
 }
 
-// The mods that a node names: its content, the header of the panes of its tab block, its header.
+// The mods that a node names: its content, the header of the panes of its tab block, its header,
+// and a root `toast` mod.
 const modsOf = (node) =>
-  [node.content?.mod, node.content?.pane?.header?.content?.mod, node.header?.content?.mod].filter((mod) => mod !== undefined);
+  [node.content?.mod, node.content?.pane?.header?.content?.mod, node.header?.content?.mod, node.toast].filter((mod) => mod !== undefined);
 
 // The app reads an absent gap, padding, pane gap or pane radius as zero
 // (src/window/pane_size.rs `gap` and `padding`, src/window.rs `frame_pane`).

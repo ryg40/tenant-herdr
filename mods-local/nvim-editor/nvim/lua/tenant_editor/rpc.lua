@@ -8,8 +8,32 @@ local api, fn, uv = vim.api, vim.fn, vim.uv
 local state = require("tenant_editor.state")
 local editor, key -- tenant_editor, and the key of the space
 
+-- Bump this and PROTOCOL in sync.js when an op or a reply field changes.
+local PROTOCOL = 1
 local MAX_HEX = 2 * 1024 * 1024
 local MAX_TEXT = 1024 * 1024
+
+local function make_instance_token()
+  local hex = nil
+  if uv.random then
+    local ok, bytes = pcall(uv.random, 8)
+    if ok and type(bytes) == "string" and #bytes == 8 then
+      hex = bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    end
+  end
+  if not hex then
+    math.randomseed((uv.hrtime() % 2147483647) + fn.getpid())
+    hex = string.format("%08x%08x", math.random(0, 0x7fffffff), math.random(0, 0x7fffffff))
+  end
+  return string.format("%d-%s-%s", fn.getpid(), tostring(uv.hrtime()), hex)
+end
+
+local INSTANCE = make_instance_token()
+
+--- Unique token identifying this Neovim process instance across restarts.
+function M.instance()
+  return INSTANCE
+end
 
 local ops = {}
 
@@ -82,7 +106,13 @@ function ops.text(args)
   local text = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
   -- The offset counts buffer bytes, including any final newline, not the bytes of a later save.
   if #text < size then text = text .. "\n" end
-  return { path = api.nvim_buf_get_name(buf), tick = api.nvim_buf_get_changedtick(buf), text = text }
+  return {
+    path = api.nvim_buf_get_name(buf),
+    tick = api.nvim_buf_get_changedtick(buf),
+    text = text,
+    instance = INSTANCE,
+    buf = buf,
+  }
 end
 
 --- Shows the buffer `id`.
@@ -97,6 +127,10 @@ end
 function ops.close(args)
   local buf = buffer_of(args.id)
   if not buf then return nil, "no such buffer" end
+  local ok_scratch, scratch = pcall(require, "tenant_editor.scratch")
+  if ok_scratch and type(scratch) == "table" and scratch.is_scratch and scratch.is_scratch(buf) then
+    return nil, "scratch"
+  end
   if vim.bo[buf].modified then return nil, "modified" end
   if require("tenant_editor.marks").has(buf) then return nil, "marks" end
   local other
@@ -119,7 +153,13 @@ end
 --- Tells the app which space this Neovim belongs to: it must not trust the socket alone.
 function ops.ping()
   local version = vim.version()
-  return { key = key, pid = fn.getpid(), version = ("%d.%d.%d"):format(version.major, version.minor, version.patch) }
+  return {
+    key = key,
+    protocol = PROTOCOL,
+    pid = fn.getpid(),
+    instance = INSTANCE,
+    version = ("%d.%d.%d"):format(version.major, version.minor, version.patch),
+  }
 end
 
 local function run(hex)

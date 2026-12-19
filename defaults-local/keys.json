@@ -105,7 +105,8 @@
     "alt-shift-s": "nvim-editor.send-now",
     "alt-shift-q": "nvim-editor.queue",
     "alt-shift-p": "nvim-editor.pickr",
-    "alt-shift-v": "nvim-editor.preview"
+    "alt-shift-v": "nvim-editor.preview",
+    "alt-shift-t": "nvim-editor.terminal"
   },
   "terminal": {
     "ctrl-backspace": "send:\u0017",

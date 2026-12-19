@@ -1,0 +1,60 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.352",
+  "columns": 188,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.352 plan-mode screen (hc read --json --lines 0), full-screen mode, --permission-mode plan, 188 columns, 2026-12-18. One multi-select question on its Submit row after Tab (keeps the Planning: line); real home path and plan slug replaced with equal-length neutral text.",
+  "question": {
+    "questions": [
+      {
+        "question": "Choose toppings?",
+        "header": "Toppings",
+        "multiSelect": true,
+        "options": [
+          {
+            "label": "Olives",
+            "description": "Salty"
+          },
+          {
+            "label": "Peppers",
+            "description": "Crisp"
+          },
+          {
+            "label": "Basil",
+            "description": "Fresh"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    [
+      0,
+      2
+    ]
+  ],
+  "keys": [
+    "1",
+    "3",
+    "tab",
+    "enter"
+  ],
+  "step": {
+    "kind": "review",
+    "picks": [
+      [
+        0,
+        2
+      ]
+    ]
+  },
+  "form": null,
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  Planning: /home/example/.claude/plans/print-the-numbers-1-abundant-meadow01.md\n\n  Ask · Toppings\n\n  Choose toppings?\n    1. [✔] Olives\n           Salty\n    2. [ ] Peppers\n           Crisp\n    3. [✔] Basil\n           Fresh\n    4. [ ] Type something else\n  ❯    Submit\n\n  ↑/↓ to navigate · enter to confirm · esc to cancel"
+  }
+}

@@ -129,11 +129,16 @@ export function oldestNewPage(entries, seen, incomplete = false) {
  * `{ target }`: the address of `oldestNewPage` for the list and the saved `seen`, or null. The
  * caller opens it through the address guard of a row click (openTarget of logic.js).
  */
-export function openPlan({ status, listed, listError = null, busy, entries, seen, more, dropped }) {
+export function openPlan({ status, listed, listError = null, busy, entries, seen, more, dropped, requestedItem = null }) {
   const kind = status?.kind;
   if (!kind || kind === "unknown" || busy) return { wait: true };
   if (kind !== "running" || listError) return { target: null };
   if (listed === null || listed === undefined) return { wait: true };
+  if (requestedItem !== null) {
+    if (typeof requestedItem?.slug !== "string" || !requestedItem.slug) return { target: null };
+    const match = (Array.isArray(entries) ? entries : []).find((entry) => entry?.slug === requestedItem.slug);
+    return { target: match ? match.url : null };
+  }
   const page = oldestNewPage(entries, seen, { more, dropped });
   return { target: page ? page.url : null };
 }

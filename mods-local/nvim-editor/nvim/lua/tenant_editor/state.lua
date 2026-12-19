@@ -18,7 +18,7 @@ local path -- the state file; nil while the plugin is off
 local fields = {
   v = 1, key = "", pid = fn.getpid(), cwd = "", mode = "n", tick = 0, buffers = {}, cursor = { line = 0, col = 0, lines = 0 },
   diagnostics = { error = 0, warn = 0, info = 0, hint = 0 }, branch = vim.NIL, lsp = {}, breadcrumbs = {},
-  cmdline = vim.NIL, message = vim.NIL, pickr = { on = false, marks = {} },
+  cmdline = vim.NIL, message = vim.NIL, pickr = { on = false, marks = {} }, scratch = vim.NIL,
 }
 local collectors = {} -- field -> function that gives its value now
 local dirty = {} -- fields whose collector must run
@@ -48,20 +48,30 @@ local function clip(text, characters)
   return #text <= characters and text or fn.strcharpart(text, 0, characters)
 end
 
+local function scratch_id()
+  local ok, scratch = pcall(require, "tenant_editor.scratch")
+  return ok and type(scratch) == "table" and scratch.id and scratch.id() or nil
+end
+
 -- The fields as JSON below MAX_BYTES: first the comments get shorter, then the list of files.
 local function body()
   local text = M.json(fields)
   if #text < MAX_BYTES then return text end
   local small = vim.deepcopy(fields)
+  local sid = scratch_id()
   for _, mark in ipairs(small.pickr.marks) do mark.comment = clip(mark.comment, LIMITS.text) end
   text = M.json(small)
   while #text >= MAX_BYTES and #small.buffers > 1 do
     local half, place = math.floor(#small.buffers / 2), 0
     small.buffers = vim.tbl_filter(function(entry)
       place = place + 1
-      return entry.current or place <= half
+      return entry.current or entry.id == sid or place <= half
     end, small.buffers)
-    if #small.buffers > half then table.remove(small.buffers, 1) end
+    if #small.buffers > half then
+      local drop = #small.buffers
+      while drop > 1 and (small.buffers[drop].current or small.buffers[drop].id == sid) do drop = drop - 1 end
+      table.remove(small.buffers, drop)
+    end
     text = M.json(small)
   end
   return text
@@ -182,7 +192,7 @@ function collectors.cwd() return fn.getcwd() end
 function collectors.mode() return api.nvim_get_mode().mode end
 
 function collectors.buffers()
-  local current, list = file_buf(), {}
+  local current, sid, list = file_buf(), scratch_id(), {}
   fields.tick = current and api.nvim_buf_get_changedtick(current) or 0
   for _, buf in ipairs(api.nvim_list_bufs()) do
     local file = api.nvim_buf_get_name(buf)
@@ -192,7 +202,10 @@ function collectors.buffers()
         id = buf, path = file, name = file == "" and "[No Name]" or fn.fnamemodify(file, ":t"),
         modified = vim.bo[buf].modified, current = buf == current, filetype = vim.bo[buf].filetype,
       }
-      if #list < LIMITS.buffers then
+      if buf == sid then
+        table.insert(list, 1, entry)
+        if #list > LIMITS.buffers then table.remove(list) end
+      elseif #list < LIMITS.buffers then
         list[#list + 1] = entry
       elseif entry.current then
         list[#list] = entry

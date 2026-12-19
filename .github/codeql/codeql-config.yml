@@ -1,0 +1,7 @@
+# CodeQL config of the local scan (scripts/portable/codeql_scan.py) and of a GitHub setup that reads it.
+# Fix code first. An entry is only for a result that cannot be fixed, or whose fix needs significant
+# upstream work in a repository that the owner does not own. Each entry has a comment line with its
+# date and reason. An entry hides more than one result: a paths-ignore line hides each rule in its file.
+paths-ignore:
+  # 2026-12-18 rust/access-invalid-pointer at line 1108, false positive in vendored upstream code: the deref runs after CredReadW returned Ok and after the credentials.is_null() return.
+  - vendor/gpui-pre-windows/src/platform.rs

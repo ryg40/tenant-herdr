@@ -220,23 +220,27 @@ function parseItemLine(line) {
   let due = null;
   let doneOn = null;
   const extraComments = [];
-  const text = body
-    .replace(COMMENT_RE, (comment) => {
-      const dueMatch = DUE_COMMENT_RE.exec(comment);
-      if (dueMatch && parseIsoDate(dueMatch[1]) && due === null) {
-        due = dueMatch[1];
-        return "";
-      }
-      const doneMatch = DONE_COMMENT_RE.exec(comment);
-      if (doneMatch && parseIsoDate(doneMatch[1]) && done && doneOn === null) {
-        doneOn = doneMatch[1];
-        return "";
-      }
-      extraComments.push(comment);
-      return "";
-    })
-    .replace(/\s+/g, " ")
-    .trim();
+  // Parse comments from the original line only. Joined text is not new metadata.
+  const parts = [];
+  let start = 0;
+  for (const match of body.matchAll(COMMENT_RE)) {
+    const comment = match[0];
+    parts.push(body.slice(start, match.index));
+    start = match.index + comment.length;
+    const dueMatch = DUE_COMMENT_RE.exec(comment);
+    if (dueMatch && parseIsoDate(dueMatch[1]) && due === null) {
+      due = dueMatch[1];
+      continue;
+    }
+    const doneMatch = DONE_COMMENT_RE.exec(comment);
+    if (doneMatch && parseIsoDate(doneMatch[1]) && done && doneOn === null) {
+      doneOn = doneMatch[1];
+      continue;
+    }
+    extraComments.push(comment);
+  }
+  parts.push(body.slice(start));
+  const text = parts.join("").replace(/\s+/g, " ").trim();
   if (!text) return null;
   return { done, text, due, doneOn, extraComments };
 }

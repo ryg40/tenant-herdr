@@ -47,28 +47,29 @@ export function findAll(node, prefix, out = []) {
  * the shared modules (look.js) keep the stub of the first call of the process.
  */
 export async function withPanel(tag, run) {
-  const key = `__roleSetPanelStub_${tag}`;
-  globalThis[key] = { makeElement, theme: "obsidian-hairline" };
+  const stub = { makeElement, theme: "obsidian-hairline" };
+  const sources = {
+    [`stub-panel-${tag}:gpui-kit`]: `export const div = () => globalThis[import.meta.url].makeElement("div"); export const svg = () => globalThis[import.meta.url].makeElement("svg");`,
+    [`stub-panel-${tag}:gpui-base`]: `export const v_flex = () => globalThis[import.meta.url].makeElement("v_flex"); export const h_flex = () => globalThis[import.meta.url].makeElement("h_flex");`,
+    [`stub-panel-${tag}:herdr`]: `export const settings = () => ({ theme: globalThis[import.meta.url].theme, zoom: 1 });`,
+  };
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
       if (["gpui-kit", "gpui-base", "herdr"].includes(specifier)) return { url: `stub-panel-${tag}:${specifier}`, shortCircuit: true };
       return nextResolve(specifier, context);
     },
     load(url, context, nextLoad) {
-      const sources = {
-        [`stub-panel-${tag}:gpui-kit`]: `export const div = () => globalThis[${JSON.stringify(key)}].makeElement("div"); export const svg = () => globalThis[${JSON.stringify(key)}].makeElement("svg");`,
-        [`stub-panel-${tag}:gpui-base`]: `export const v_flex = () => globalThis[${JSON.stringify(key)}].makeElement("v_flex"); export const h_flex = () => globalThis[${JSON.stringify(key)}].makeElement("h_flex");`,
-        [`stub-panel-${tag}:herdr`]: `export const settings = () => ({ theme: globalThis[${JSON.stringify(key)}].theme, zoom: 1 });`,
-      };
       if (sources[url]) return { format: "module", shortCircuit: true, source: sources[url] };
       return nextLoad(url, context);
     },
   });
   try {
+    // Cached modules look up the current stub by their own URL on every call.
+    for (const url of Object.keys(sources)) globalThis[url] = stub;
     const panel = await import(`../role-set-panel.js?${tag}`);
-    await run(panel, (theme) => { globalThis[key].theme = theme; });
+    await run(panel, (theme) => { stub.theme = theme; });
   } finally {
     hooks.deregister();
-    delete globalThis[key];
+    for (const url of Object.keys(sources)) delete globalThis[url];
   }
 }

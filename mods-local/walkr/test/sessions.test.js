@@ -256,8 +256,10 @@ async function serve(t, { record = {}, health = {}, rootId = null, feedbackRootI
     res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
     res.end(JSON.stringify(body));
   };
+  const overrides = new Map(Object.entries(change));
   const server = await standIn(t, (req, res) => {
-    if (change[req.url]) return change[req.url](res);
+    const answer = overrides.get(req.url);
+    if (typeof answer === "function") return answer(res);
     if (req.url === "/health") return json(res, 200, { ok: true, pid: process.pid, protocol: PROTOCOL, ...health });
     if (req.headers["x-human-review-token"] !== TOKEN) return json(res, 401, { error: { code: "UNAUTHORIZED" } });
     if (req.url === CAPABILITIES) return json(res, 200, { compare: 1, rootId: root, schema: "walkr-compare-session", version: 1 });
@@ -443,7 +445,8 @@ registerHooks({
         export const layout = () => globalThis.__walkrLayout ?? null, props = () => globalThis.__walkrProps ?? null, settings = () => ({}), theme = () => ({});
         export const shared = (key) => globalThis.__walkrShared?.[key] ?? null;
         export const setShared = (key, value) => { (globalThis.__walkrShared ??= {})[key] = value; };
-        export const run = () => {};
+        export const run = (name, args) => { globalThis.__walkrRuns?.push([name, args]); };
+        export const notify = (note) => { globalThis.__walkrToasts?.push(note); return "t1"; };
         export const appHome = () => "/nonexistent-app-home", home = () => "/nonexistent-home";
         export const machines = () => [];
         export const readTextFile = async (p) => (globalThis.__walkrReadTextFile ? globalThis.__walkrReadTextFile(p) : "");
@@ -1130,4 +1133,132 @@ test("publicOrigin wins over walkrPublicOrigin; an invalid publicOrigin opens no
   const linked = await pickRemote({ remoteHome: remote.home, localHome, xdg, props });
   assert.deepEqual(linked.opened, []);
   assert.equal(remote.seen.some((req) => req.url === PAGE_API), false);
+});
+
+test("new waiting Walkr session fires toast and rail peek once, skips startup and repeat polls, and skips when panel is already open", async () => {
+  const { default: Walkr } = await import("../main.js");
+  const { MIN_PEEK_BLOCK_PX, PEEK_KEY } = await import("../../_lib/rail-signal.js");
+  const apply = (tree, commands) => {
+    const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean) ?? null);
+    for (const [name, args] of commands) {
+      if (name === "layout.show" || name === "layout.hide") find(tree, args.id).hidden = name === "layout.hide";
+      else if (name === "layout.select") find(tree, args.stack).active = args.child;
+      else if (name === "layout.resize") find(tree, args.id).size = args.weight ? { weight: args.weight } : { px: args.px };
+    }
+  };
+  const tree = {
+    id: "root",
+    type: "row",
+    children: [
+      { id: "work-main", type: "column", children: [{ id: "main", type: "block", content: { tab: "active" } }] },
+      {
+        id: "right",
+        type: "stack",
+        active: "right-strip",
+        size: { px: 44 },
+        children: [
+          { id: "right-panels", type: "column", children: [{ id: "walkr", type: "block", content: { mod: "walkr" }, size: { px: 112 } }] },
+          { id: "right-strip", type: "column", children: [{ id: "rail-strip", type: "block", content: { mod: "rail-resize", props: { view: "strip" } } }] },
+        ],
+      },
+    ],
+  };
+  const before = JSON.parse(JSON.stringify(tree));
+  const S1 = "20261218T150000Z-111111111111";
+  const S2 = "20261218T150100Z-222222222222";
+  const S3 = "20261218T150200Z-333333333333";
+  let currentWaiting = [{ id: S1, created: 1000, updated: null, status: "open", title: "Startup session", repo: "demo" }];
+  const runs = (globalThis.__walkrRuns = []);
+  const toasts = (globalThis.__walkrToasts = []);
+  globalThis.__walkrExec = [];
+  globalThis.__walkrLayout = tree;
+  globalThis.__walkrShared = { layout: "tenant-hairline" };
+  globalThis.__walkrReader = () => ({
+    code: 0,
+    stdout: JSON.stringify({
+      state: "ok",
+      count: currentWaiting.length,
+      waiting: currentWaiting,
+      history: [],
+      limited: false,
+      oldest: currentWaiting[currentWaiting.length - 1] ?? null,
+    }),
+  });
+  const cx = {
+    notify() {},
+    spawn() {},
+    timer: { after: () => ({ cancel() {} }), every: () => ({ cancel() {} }) },
+    open_url() {},
+  };
+  const view = new Walkr();
+  view.init({}, cx);
+  view.isCheck = false;
+  try {
+    const t0 = Date.now();
+    // 1. Startup list with S1 fires nothing.
+    await view.readList(cx, () => true);
+    assert.equal(toasts.length, 0);
+    assert.equal(runs.length, 0);
+
+    // 2. Second poll with S1 fires nothing.
+    await view.readList(cx, () => true);
+    assert.equal(toasts.length, 0);
+    assert.equal(runs.length, 0);
+
+    // 3. New waiting session S2 arrives -> fires 1 toast + starts rail peek.
+    currentWaiting = [
+      { id: S2, created: 2000, updated: null, status: "open", title: "Review auth fix", repo: "demo" },
+      ...currentWaiting,
+    ];
+    await view.readList(cx, () => true);
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].action.name, `flat-tabs.signal-open/walkr/compare/_/${S2}`);
+    assert.ok(globalThis.__walkrShared[PEEK_KEY]);
+    apply(tree, runs.splice(0));
+    assert.equal(tree.children[1].active, "right-panels");
+    assert.equal(tree.children[1].children[0].children[0].size.px, MIN_PEEK_BLOCK_PX);
+
+    // 4. Repeat poll with [S2, S1] fires nothing.
+    await view.readList(cx, () => true);
+    assert.equal(toasts.length, 1);
+
+    // 5. After timeout with no owner change, rail restores to exact prior state.
+    view.stepPeek(cx, t0 + 100);
+    assert.equal(globalThis.__walkrShared[PEEK_KEY].confirmed, true);
+    view.stepPeek(cx, t0 + 10_000);
+    assert.equal(globalThis.__walkrShared[PEEK_KEY], null);
+    apply(tree, runs.splice(0));
+    assert.deepEqual(tree, before);
+
+    // 6. When owner already has Walkr open, new waiting session S3 fires nothing.
+    tree.children[1].active = "right-panels";
+    tree.children[1].size = { px: 340 };
+    currentWaiting = [
+      { id: S3, created: 3000, updated: null, status: "open", title: "Already looking", repo: "demo" },
+      ...currentWaiting,
+    ];
+    await view.readList(cx, () => true);
+    assert.equal(toasts.length, 1, "no toast while owner already looks at panel");
+    assert.equal(runs.length, 0, "no rail peek while owner already looks at panel");
+
+    // 7. openPlan honors requestedItem from a toast click (local and remote).
+    const plan = openPlan({
+      state: "ok",
+      waiting: [
+        { id: S2, created: 2000, updated: null, status: "open", title: "Review auth fix", repo: "demo", machine: null },
+        { id: S1, created: 1000, updated: null, status: "open", title: "Startup", repo: "demo", machine: null },
+      ],
+      oldest: { id: S1, created: 1000, updated: null, status: "open", title: "Startup", repo: "demo", machine: null },
+      opening: null,
+      requestedItem: { id: S2, feedback: false, machine: null },
+    });
+    assert.equal(plan.target?.id, S2);
+  } finally {
+    view.close();
+    globalThis.__walkrToasts = undefined;
+    globalThis.__walkrRuns = undefined;
+    globalThis.__walkrReader = undefined;
+    globalThis.__walkrShared = undefined;
+    globalThis.__walkrLayout = undefined;
+  }
 });

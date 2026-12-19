@@ -1,5 +1,6 @@
 {
   "layout": "tenant-hairline",
+  "workspace.panels": ["changes"],
   "editor.features": {
     "enabled": false,
     "column": true,

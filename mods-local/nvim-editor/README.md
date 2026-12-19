@@ -46,22 +46,66 @@ The app keeps these shortcuts even when the editor is off.
 | `alt-shift-s` | `cmd-shift-s` | `nvim-editor.send-now` | Send the marks now |
 | `alt-shift-q` | `cmd-shift-u` | `nvim-editor.queue` | Add the marks to the queue |
 | `alt-shift-v` | `cmd-shift-v` | `nvim-editor.preview` | Switch between Preview and Source |
+| `alt-shift-t` | `cmd-shift-t` | `nvim-editor.terminal` | Show or hide the terminal below the editor |
 | None | None | `nvim-editor.enable` | Turn the master on |
 | None | None | `nvim-editor.disable` | Turn the master off |
 
-- **Files:** The tree uses the space folder, regardless of focus. Without one, it uses a live terminal's folder in that space or your home folder.
+- **Files:** The tree uses the chosen folder in `editor.tree-root`, or the space folder when unset, regardless of focus. Without a space folder, it uses a live terminal's folder in that space or your home folder.
   Open folders and selection persist per space in `rail-files.spaces`.
-  The tree marks the current file and expands its parent folders only for files under the tree root.
+  The tree marks the current file and expands its parent folders only for files under the active tree root.
   Shift, Alt, Ctrl or Cmd with a click opens the read-only preview.
   With the column off, a plain click opens the preview and the tab bar hides the Editor button.
   With the editor or tree off, or in remote spaces, the tree follows the pane and previews files.
-- **Tabs:** Click a tab to switch buffers. A dot marks unsaved changes. Duplicate names show a parent folder when the displayed path includes one.
+- **Tabs and path bar:** Click a tab to switch buffers. The scratch page stays pinned as the first tab and cannot close with ×. A dot marks unsaved changes. Duplicate names show a parent folder when the displayed path includes one.
   A file directly in the working folder has no parent hint. Paths inside the working folder are relative to it.
   Outside that folder, paths use `~` for your home folder or show the absolute path.
-  Middle-click or click × to close. A buffer with unsaved changes or marks stays open.
-- **Status:** The bar shows the mode, branch, diagnostics, language servers, file type and cursor position.
+  Middle-click or click × to close other buffers. A buffer with unsaved changes or marks stays open.
+  Below the tabs, the path bar shows Back, Forward, Up and one button for each folder of the current file.
+  Clicking a folder button sets that folder as the root of the right-rail Files tree and reveals the Files block.
+  When the path bar is narrow, middle folders collapse into a `…` popup menu. Back and Forward keep up to 50 files per space in memory.
+- **Status:** The bar shows the mode, branch, diagnostics, language servers, file type, scratch save age (`saved 1 s ago`), the **Terminal** button and cursor position.
   If a prompt blocks a request, check the Neovim command line for a key to press.
   With native bars on, `:set laststatus=2` takes effect only after you turn them off.
+
+## Refresh or restart the editor
+
+Click the refresh icon beside **Editor** in the right rail to clear this space's panel and Mini chat errors.
+It checks the running editor again without starting one. It keeps the chat input, snippet edits, marks and pending or running sends.
+
+After a mod update, Neovim can still run the old code. The panel shows a notice and blocks incompatible requests.
+Click **Restart editor** to ask that space's Neovim to quit with `:qa`.
+Neovim quits only when it is idle in Normal mode, has no changed files and holds no unsent marks.
+If it stays open, the notice names the cause. Save or close the changed files, send or remove the marks,
+or finish or cancel the typed input (for example with Esc). Then click **Restart editor** again.
+The next use starts Neovim with the updated code. Retry the blocked action then.
+
+## Scratch page
+
+Each local space opens its own Markdown scratch page (`<dir>/scratch-<space>.md`) when Neovim starts.
+The shared key `editor.scratch` holds `{ "dir": "<absolute folder>" }` and defaults to `<appHome>/data/nvim-editor/scratch`.
+`<space>` uses the space name in lower case (non-`a-z0-9._` runs become `-`), with a short suffix from the space key on a name clash.
+The chosen filename is kept in `<dir>/snippets.json`, so renaming a space keeps its file.
+
+- **Start and autosave:** Previous session buffers still load, but the scratch page shows first unless an open request targets another file.
+  The scratch page saves 1 second after the last change, when you leave its buffer and when Neovim exits. Other files save only with `:w`.
+- **Outside changes:** If another program changes the scratch file while the buffer has no unsaved edits, Neovim reloads it.
+  If both changed, autosave pauses for that buffer and Neovim warns you to choose `:e!` or `:w!`.
+- **Quit rules in the last window:**
+  - On another file: `:q` refuses unsaved changes (`E37`), `:wq`, `:x` and `ZZ` save and switch to the scratch page, and `:q!` drops edits and switches to the scratch page.
+  - On the scratch page: `:q`, `:wq`, `:x`, `ZZ` and `:q!` save the scratch page and hide the editor column while Neovim stays running. Press `alt-shift-e` (`cmd-shift-e` on macOS) to show it again.
+  - In a split window, `:q` closes only that split. `:qa` exits Neovim completely.
+
+## Terminal below the editor
+
+Each local space can run one shell terminal in the lower 20% of the editor column (`editor-shell`).
+It starts in the space folder the first time it shows.
+
+- Press `alt-shift-t` (`cmd-shift-t` on macOS) or click **Terminal** in the status bar or **Hide** in the 24 px terminal bar to toggle it.
+- Hiding the terminal keeps its shell running. If the shell exits, the block hides and the next toggle starts a fresh shell.
+- Drag the border between Neovim and the terminal to resize it.
+- Each space remembers its hidden state in mod `localStorage` under `shell-hidden` (beside `hidden`).
+- The shell uses labels `tenant.editor.shell` and `tenant.editor.key` without `herdr.space`, so it stays out of the tab bar and pane list.
+- Layouts without `editor-shell` and `editor-shells` stay valid with the terminal off; run `scripts/mods-local layout-plan <name> --apply` to add them.
 
 ## File preview
 
@@ -112,7 +156,9 @@ Neovim shows other files without taking keyboard focus; click the editor or pres
 
 ## Pickr and the side panel
 
-Click the Editor panel header to fold it. Pickr starts off. Point inside the active file window or move the cursor to select a block.
+Click the Editor panel header to fold it. The panel shows four sections from top to bottom: **Marks**, **Chat**, **Snippets** and **Queue** (folded by default).
+The Marks bar provides **Add to Snippets** and the model button. The shortcuts `alt-shift-s` / `alt-shift-q` (`cmd-shift-s` / `cmd-shift-u` on macOS) and `<leader>as` / `<leader>aq` still send marks directly to the coordinator queue.
+Pickr starts off. Point inside the active file window or move the cursor to select a block.
 
 | Neovim key or command | Action |
 | --- | --- |
@@ -135,6 +181,60 @@ The editor does not add this header to older requests. Paths outside the working
 With no marks, the send keys use the current block or the lines of a visual selection.
 Repeating a send on the same unchanged selection does nothing.
 Saving a request to the outbox consumes the marks. A failure to write it keeps them. Delivery is a separate step.
+
+## Snippets
+
+Each local space keeps a persistent list of snippets in `<dir>/snippets.json` (shared with the scratch folder in `editor.scratch`).
+All writes use compare-and-swap (`writeTextFile` with read-reapply-write retries) so outside edits merge safely. A file that is not valid JSON is never overwritten; the panel shows an error notice instead.
+
+- **Add to Snippets:** Each Neovim mark becomes one checked snippet at the top of the list. A snippet holds `path:from-to`, the comment and up to 20,000 characters of marked text in a code fence. Neovim clears marks only after the save succeeds. Without marks, it uses the visual selection or Pickr block.
+- **Row controls:** Each row has a checkbox, `+`, `−`, an editable text box, **COPY** and **Enhance**. Click `+` to add an empty box below. Click `−` to open a **Keep** or **Delete** popup, even on an empty box. After Enhance replaces the text, **Original** also appears.
+- **Resize and save:** Drag the bottom handle of a snippet box to resize it between 44 and 600 px. Edits save 500 ms after typing stops. They also save when the box loses focus, the space changes or you send to the editor.
+- **Snippets to Editor:** Click this button to insert all checked snippets below the cursor line of the scratch page. The editor inserts them in list order with one blank line between snippets. One `u` undoes the whole insert. If another file is open, the scratch page shows first. The boxes uncheck after insertion, and no model runs.
+- **Limits:** Up to 100 snippets per space, 20,000 characters per snippet, and 1 MiB total for `snippets.json` across all spaces.
+
+## Model button and runner (`editor-run`)
+
+One button in the Editor panel shows `<model> · <thinking>` for both Mini chat and Enhance.
+Each local space stores its choice in the shared key `editor.model` (default: `claude`, `sonnet5.5`, `medium`).
+Clicking the button loads the local model table from `herdr-role-set --models`; unavailable rows appear dim with their reason. When `agy` is listed or active, the UI shows the note `"agy can run commands"`.
+
+Chat and Enhance execute through `mods-local/nvim-editor/run/editor-run`, a Python runner that starts one harness (`claude`, `pi` or `agy`) in print mode with its configured launcher, streams events, enforces token and time caps, and stops the entire child process group on cap or **Stop**.
+
+- **Token count:** Counts new input tokens (including cache creation writes) plus output tokens. Cached input reads do not count.
+- **Caps (`editor.caps`):** Shared key holding `{ "small": 50000, "medium": 150000, "large": 200000, "chat": 75000 }`. `large` applies per role, with both turns of the lead counted together.
+- **Time limits:** Mini chat and Enhance Small allow 5 minutes. Enhance Medium allows 40 minutes. Enhance Large allows 40 minutes for each part.
+- **Startup-cost warning:** Starting `pi` uses about 28,000 tokens and `agy` uses about 40,000 tokens. The Enhance popup warns whenever a harness's startup cost exceeds half of a level's cap.
+- **Safety:** Prompts go through stdin or private `0600` files under `<dir>/packets/.runs/<run id>/`, never through a shell command. Workspace text, snippets, marks, file trees and tickets are framed as untrusted data. No model or network request starts without a user click or Enter.
+
+## Mini chat
+
+Mini chat provides one per-space conversation in the Editor panel for reorganizing or cleaning the space's scratch page.
+
+- **Send and Stop:** Press `Enter` to send (`Shift+Enter` inserts a new line). One request runs at a time per space; **Send** becomes **Stop**.
+- **Context:** Each request sends the open scratch page buffer (including unsaved text), checked snippets (kept checked), marks, queue items, the active rail file tree and the last 10 messages (without earlier page copies). The model gets read-only codebase tools (`agy` receives text only and cannot run tools).
+- **Applying edits:** When the model returns a replacement scratch page, the app applies it in one undo step (`u` in Neovim or **Undo** in chat). **Show change** opens a line diff.
+- **Conflict protection:** If you edited the scratch page while the request ran, nothing is overwritten; chat shows **Apply** and **Drop** buttons instead. Replacements that are empty, above 1 MiB or cut by the token cap are refused.
+- **History:** Persisted in `snippets.json` (up to 50 messages per space) and folded to the last exchange with an `"n earlier messages"` toggle. **New** clears the space's chat history.
+
+## Enhance
+
+Clicking **Enhance** on a snippet opens a popup with **Small**, **Medium** and **Large**. Clicking a level starts immediately with the space's chosen model without moving keyboard focus or switching the active tab.
+
+| Level | Behavior | Terminals | Default cap | Time limit |
+| --- | --- | --- | --- | --- |
+| Small | Cleans text and adds verified project paths, URLs and ticket details | Hidden | 50,000 | 5 min |
+| Medium | One `scout` (code) or `researcher` (code + web) produces snippet bullets and a Markdown packet | 1 terminal in tab `Editor` | 150,000 | 40 min |
+| Large | 4 roles (1 lead and 3 gatherers): `lead-plan` splits work into 3 briefs, 3 gatherers run in parallel, and `lead-join` writes the snippet and packet | Up to 5 terminals in tab `Editor` (`lead-plan`, 3 gatherers, `lead-join`) | 200,000 / role (lead turns share cap) | 40 min / part |
+
+- **Roles and tools:** In Medium, the model picks `scout` or `researcher` on its first line (`ROLE: scout` or `ROLE: researcher`). In Large, `lead-plan` assigns each gatherer `scout` (code read tools only) or `researcher` (code read plus web search and fetch where supported).
+- **Large roles, terminals and cap:** Large runs 4 roles (1 lead and 3 gatherers) across up to 5 separate terminals in tab `Editor`. It starts `lead-plan`, then 3 gatherers in parallel, then `lead-join`. Each part gets up to 40 minutes. Both lead turns share one 200,000-token cap, so `lead-join` gets `cap - leadPlanTokens`.
+- **Large partial failure:** If 1 gatherer fails or hits its cap, its pane stays open. `lead-join` still joins the other 2 gatherers and notes the gap in the snippet and packet. If 2 or 3 gatherers fail or hit their cap, Large stops without starting `lead-join`. The snippet stays unchanged.
+- **Panes, Show and Stop:** Medium and Large terminals open in the space's `Editor` tab (`herdr.tab.name=Editor`, `tenant.editor.run=<runId>`, and `tenant.editor.part=<part>` for Large). Succeeded panes close automatically. Failed, capped or stopped panes stay open for inspection. While running, the snippet shows the level, role or stage (`lead · planning`, `gatherers N/3`, `lead · joining`), seconds and tokens. Click **Show** to focus the active phase's verified `Editor` pane or tab, or to toggle the Small output tail. Click **Stop** to persist cancellation, write private `stop` markers and end all run process groups. If stopping fails, **Retry Stop** stays active.
+- **Packets and Original toggle:** Medium and Large write private `0600` Markdown files under `<dir>/packets/<date>-<time>-<words>.md`. Both keep `Packet: <path>` as the last line of the enhanced snippet. Click **Original** to switch between the enhanced text and the earlier text.
+- **Edit during run:** If you edit a snippet while Enhance runs, your saved or unsaved edit stays untouched. Enhance inserts the new result into a box directly below.
+- **Limits and restart recovery:** Local spaces allow at most 1 active run per snippet and 3 per space. On app restart, Medium resumes from its pane labels and `<runDir>/state.json`. Large resumes from its pane labels, `<runDir>/plan.json` and each part's `<partDir>/state.json`. Recovered runs deliver at most once. Interrupted Small runs become stopped.
+- **Tickets:** Explicit numeric issue/PR references (`#123`, `issue 123`, `PR #45` or matching repository URLs, up to 5) are pre-fetched via `gh` for GitHub remotes. If `gh` is missing, logged out or the remote uses another forge, Enhance continues and notes the limitation.
 
 ## Coordinator queue
 
@@ -214,23 +314,39 @@ It keeps the config and refuses paths outside HOME, config aliases and symlink r
 
 ## Programs and data
 
-The mod runs `hc` to start a terminal and send messages. It runs `nvim` with `NVIM_APPNAME=tenant-herdr-nvim` and a private socket.
-It uses `nvim --server` for requests. The terminal labels are `tenant.editor.space` and `tenant.editor.key`.
+The mod runs `hc` to start terminals (Neovim, the editor shell and Enhance panes) and send messages. It runs `nvim` with `NVIM_APPNAME=tenant-herdr-nvim` and a private socket, and runs `mods-local/nvim-editor/run/editor-run` for Mini chat and Enhance.
+It uses `nvim --server` for requests. Terminal labels are `tenant.editor.space` and `tenant.editor.key` for Neovim, `tenant.editor.shell` and `tenant.editor.key` for the editor shell, and `tenant.editor.run` (plus `tenant.editor.part` for Large) for Enhance panes.
 The editor stores state and send requests under `<appHome>/data/nvim-editor/`.
 The mod also updates the layout file through `layout.set` when it adds or removes editor terminal blocks.
-It uses local tools including `sh`, `mkdir` and `find` for environment and folder checks.
-The mod makes no network requests. It does not use the owner's Neovim config.
+It uses local tools including `sh`, `python3`, `git`, `gh` (for optional GitHub ticket lookup during Enhance), `mkdir` and `find` for environment, private run-file and folder checks.
+The mod makes no background network requests; model runs and optional Enhance web/ticket lookups start only after a user click or Enter. It does not use the owner's Neovim config.
 
 The space key keeps up to 40 characters from `[A-Za-z0-9_-]` in the ID.
 A hyphen and eight hexadecimal digits follow. They encode the FNV-1a hash of the app home, a newline and the full ID.
+
+### Shared keys
+
+| Shared key | Form | Purpose |
+| --- | --- | --- |
+| `editor.features` | `{ enabled, column, chrome, tree, side, pickr, queue, lazyvim, preview }` | Global feature switches for local spaces (`enabled` starts off; others start on) |
+| `editor.scratch` | `{ "dir": "<absolute folder>" }` | Scratch folder holding `scratch-<space>.md`, `snippets.json` and `packets/` (default `<appHome>/data/nvim-editor/scratch`) |
+| `editor.model` | `{ <spaceKey>: { harness, model, thinking } }` | Per-space model choice for Mini chat and Enhance (default `claude`, `sonnet5.5`, `medium`) |
+| `editor.caps` | `{ small, medium, large, chat }` | Token caps (defaults `50000`, `150000`, `200000` per pane, `75000`) |
+| `editor.tree-root` | `{ <spaceKey>: "<absolute folder>" }` | Custom right-rail Files tree root per local space |
+| `editor.tree-reveal` | `{ space: <spaceKey>, seq: <integer> }` | Signals `rail-files` to close Preview and reveal the Files tree on folder-button clicks |
+| `editor.open-request` | `{ id, space, path, line?, col?, at }` | Opens a file in a local space's Neovim editor |
+| `editor.preview` | `{ <spaceKey>: true }` | Per-space Preview/Source mode toggle |
 
 | Data | Location |
 | --- | --- |
 | Socket | `<XDG_RUNTIME_DIR>/tenant-herdr-nvim/<key>.sock`; fallback folder `/tmp/tenant-herdr-nvim-<uid>/`, always on macOS |
 | State | `<appHome>/data/nvim-editor/state/<key>.json` |
+| Scratch pages | `<scratchDir>/scratch-<space>.md` |
+| Snippets and chat | `<scratchDir>/snippets.json` |
+| Enhance packets | `<scratchDir>/packets/<date>-<time>-<words>.md` (mode `0600`) |
+| Run work files | `<scratchDir>/packets/.runs/<runId>/` (`0700` dirs, `0600` `request.json`, `prompt.txt`, `events.jsonl`, `result.txt`, `state.json`, `plan.json`, `stop`) |
 | Outbox | `<appHome>/data/nvim-editor/outbox/<key>--<ms>-<n>.json`. The importer moves malformed requests, messages over 100,000 UTF-8 bytes and requests for a full queue to `bad/`. A storage failure leaves the request in the outbox. |
-| Queue | Controller local storage keys `queue` (requests and receipts) and `queue.owner` (current controller) |
-| File requests | Shared key `editor.open-request` |
+| Queue and visibility | Mod `localStorage`: `queue`, `queue.owner`, `hidden` (editor column), `shell-hidden` (editor terminal), `side` |
 | Session | `<XDG_STATE_HOME or ~/.local/state>/tenant-herdr-nvim/sessions/<key>.vim` |
 | Read-only mod config | `<appHome>/mods/nvim-editor/nvim/` |
 | Private config | `<XDG_CONFIG_HOME or ~/.config>/tenant-herdr-nvim/` contains `lazy-lock.json` and `startup.json` |

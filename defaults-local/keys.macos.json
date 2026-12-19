@@ -68,6 +68,7 @@
     "cmd-shift-s": "nvim-editor.send-now",
     "cmd-shift-u": "nvim-editor.queue",
     "cmd-shift-v": "nvim-editor.preview",
+    "cmd-shift-t": "nvim-editor.terminal",
     "ctrl-b x": "pane.close",
     "ctrl-b v": "pane.split:right",
     "ctrl-b -": "pane.split:down"

@@ -15,6 +15,12 @@ Because open states size `work-main` and `right` by layout `weight`, resizing th
 
 ## Collapsed strip and shared panel definitions
 
+Walkr and Artifactr track panel height separately from window size during a peek.
+After left-button motion, both wait for release or a move without the left button.
+They wait one second after drag activity before a temporary peek or restore.
+A window resize alone does not cancel a restore. A divider press alone gives no signal.
+Older apps without button reports rely on recent size changes, so a pause can go unnoticed.
+
 When collapsed, `rail-strip` renders one vertical icon button per panel present in the layout (`RAIL`, icons and count marks shared with `flat-tabs` via `mods-local/_lib/rail-panels.js`). Clicking any panel icon opens the right rail at its last open split (`lastOpen`), selects `right-panels`, shows the panel if hidden, and unfolds it if folded to its header. Clicking a right-rail button in `flat-tabs` while collapsed also restores the last open split.
 
 Dragging the divider on the left edge of `right` by hand continues to work in open and collapsed states: the next click on the resize button still advances to the next state in the cycle, dragging an open rail narrower than `140 px` (`DRAG_COLLAPSE_PX`) snaps it to the `44 px` collapsed strip while keeping `lastOpen`, and dragging a collapsed strip to at least `160 px` (`DRAG_EXPAND_PX`) switches `right` back to `right-panels` (smaller nudges snap back to `44 px`).

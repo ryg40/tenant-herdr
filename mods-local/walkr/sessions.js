@@ -148,17 +148,21 @@ export function rowKey(machine, id) {
   return `${machine ?? ""}|${id}`;
 }
 
+/** Stable key of a waiting session for change and signal tracking (mode + ID). */
+export function waitingSignalKey(row) {
+  return `${row?.feedback === true ? "feedback" : "compare"}|${row?.id ?? ""}`;
+}
+
 /**
  * Whether the waiting sessions of two good reads of one machine differ: a session came or went.
  * A Compare and a Feedback session with one ID are two. An "absent" read has none. The count is
  * compared too: a session past the KEPT listed ones still changes it.
  */
 export function waitingChanged(before, after) {
-  const key = (row) => `${row.feedback === true ? "feedback" : "compare"}|${row.id}`;
   const rows = (read) => (read.state === "ok" ? read.waiting : []);
   const count = (read) => (read.state === "ok" ? read.count : 0);
-  const was = new Set(rows(before).map(key));
-  return count(before) !== count(after) || was.size !== rows(after).length || rows(after).some((row) => !was.has(key(row)));
+  const was = new Set(rows(before).map(waitingSignalKey));
+  return count(before) !== count(after) || was.size !== rows(after).length || rows(after).some((row) => !was.has(waitingSignalKey(row)));
 }
 
 const newest = (a, b) => (b.created ?? 0) - (a.created ?? 0) || (a.id < b.id ? 1 : -1);
@@ -231,7 +235,14 @@ export function mergeLists(reads) {
  *   (`waitingChanged`). The first good read of a machine, also after a failed one, is no change:
  *   a machine that fails and comes back does not count.
  */
-export async function readMachines({ names, readMachine, prior = new Map(), inFlight = new Map(), current = () => true, onUpdate = () => {}, onChange = () => {}, deadline = null, timeoutMs = 15_000 }) {
+export async function readMachines({ names, readMachine, prior = new Map(), inFlight = new Map(), current = () => true, onUpdate = () => {}, onChange = () => {}, onMachineRead = () => {}, deadline = null, timeoutMs = 15_000 }) {
+  // Forget a departed machine before comparing any new rows with the other machines.
+  if (current()) {
+    const named = new Set(names);
+    for (const machine of prior.keys()) {
+      if (!named.has(machine)) onMachineRead(machine, { state: "removed" });
+    }
+  }
   const finished = new Map();
   const compose = () => {
     const own = finished.get(null);
@@ -282,6 +293,7 @@ export async function readMachines({ names, readMachine, prior = new Map(), inFl
         if (prior.has(machine) && waitingChanged(prior.get(machine), read)) onChange();
         prior.set(machine, read);
       } else if (machine !== null || read.state !== "failed") prior.delete(machine);
+      onMachineRead(machine, read);
     }
     if (finished.has(null)) {
       const own = finished.get(null);
@@ -413,8 +425,19 @@ export function oldestWaiting(rows) {
  * `machine` null): the rows of this computer are then those of an earlier read. No row either
  * after a cut scan of this computer: `listOf` then gives `oldest` null.
  */
-export function openPlan({ state, waiting, oldest, opening, failed = false, faults = [] }) {
+export function openPlan({ state, waiting, oldest, opening, failed = false, faults = [], requestedItem = null }) {
   if (state === "loading" || state === "failed" || opening) return { wait: true };
+  if (requestedItem !== null) {
+    if (!isSessionId(requestedItem?.id)) return { target: null };
+    const machine = requestedItem.machine ?? null;
+    if (state !== "ok" || failed || (faults ?? []).some((fault) => (fault.machine ?? null) === machine)) return { target: null };
+    const wantFeedback = requestedItem.feedback === true;
+    const found = (Array.isArray(waiting) ? waiting : []).find(
+      (row) => row && row.status === "open" && row.id === requestedItem.id
+        && Boolean(row.feedback) === wantFeedback && (row.machine ?? null) === machine,
+    );
+    return { target: found ?? null };
+  }
   if (state !== "ok" || failed || (faults ?? []).some((fault) => fault.machine === null)) return { target: null };
   return { target: oldest === undefined ? oldestWaiting(waiting) : oldestWaiting(oldest ? [oldest] : []) };
 }

@@ -116,10 +116,19 @@ test("the Pi card rechecks the request and terminal and sends text through one p
     },
     writeTextFile: async (p, text, expected) => {
       assert.equal(fs.statSync(path.dirname(p)).mode & 0o777, 0o700);
-      assert.equal(fs.statSync(p).mode & 0o777, 0o600);
-      assert.equal(fs.readFileSync(p, "utf8"), expected);
-      staged.push(p);
-      fs.writeFileSync(p, text);
+      const fd = fs.openSync(p, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0));
+      try {
+        assert.equal(fs.fstatSync(fd).mode & 0o777, 0o600);
+        assert.equal(fs.readFileSync(fd, "utf8"), expected);
+        staged.push(p);
+        fs.ftruncateSync(fd, 0);
+        const buf = Buffer.from(text, "utf8");
+        for (let off = 0; off < buf.length;) {
+          off += fs.writeSync(fd, buf, off, buf.length - off, off);
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
     },
     exec: (cmd, args) => new Promise((resolve) => {
       assert.ok(!args.some((arg) => arg.includes("custom words")));

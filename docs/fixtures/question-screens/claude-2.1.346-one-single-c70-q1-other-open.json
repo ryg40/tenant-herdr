@@ -40,7 +40,7 @@
   "form": null,
   "expect": {
     "ok": false,
-    "code": "screen_unrecognized"
+    "code": "screen_cursor_moved"
   },
   "read": {
     "complete": true,

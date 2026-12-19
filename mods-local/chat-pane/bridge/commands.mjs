@@ -99,20 +99,21 @@ export class Commands {
 
   async #run(command, bound) {
     try {
-      const { result, reason } = await this.#handlers[command.type](command, this.#ending.signal, bound);
-      return { result, reason };
+      const { result, reason, reason_code } = await this.#handlers[command.type](command, this.#ending.signal, bound);
+      return typeof reason_code === "string" && reason_code ? { result, reason, reason_code } : { result, reason };
     } catch (error) {
       console.error(error);
       return { result: "unconfirmed", reason: "The chat bridge failed. Its standard error names the cause." };
     }
   }
 
-  #answer(command, { result, reason = null }) {
+  #answer(command, { result, reason = null, reason_code = undefined }) {
     this.#output.write("command.result", {
       id: isId(command?.id) ? command.id : null,
       command: typeof command?.type === "string" ? command.type : null,
       result,
       reason,
+      ...(typeof reason_code === "string" && reason_code ? { reason_code } : {}),
     });
   }
 }

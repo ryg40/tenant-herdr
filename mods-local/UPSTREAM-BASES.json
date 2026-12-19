@@ -60,6 +60,14 @@
     },
     "shipped": "spaces"
   },
+  "toast-local": {
+    "commit": "3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885",
+    "files": {
+      "main.js": "4be29bedfe89622626f16284e93c8cc1323c8aef0ca648f23a5b6ace128267c6",
+      "mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d"
+    },
+    "shipped": "toast"
+  },
   "workspace-chrome-local": {
     "commit": "3b155aa71d8945d8fc3c5fbeb2be9ac711ce7885",
     "files": {

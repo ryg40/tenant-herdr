@@ -133,7 +133,7 @@ test("open takes a path as data: it opens exactly that file and runs nothing", o
     assert.equal((await editor.call({ op: "open", path, line: 2, col: 3 })).ok, true, name);
     const shown = await until(name, () => place.read()?.buffers.find((buffer) => buffer.current && normalize(buffer.path) === normalize(path)));
     assert.equal(shown.modified, false);
-    assert.equal(await editor.expr("join(getline(1, '$'), '/')"), readFileSync(path, "utf8").trimEnd().replace("\n", "/"));
+    assert.equal(await editor.expr("join(getline(1, '$'), '/')"), readFileSync(path, "utf8").trimEnd().replaceAll("\n", "/"));
     assert.equal(await editor.expr("getcurpos()[1:2]->string()"), "[2, 3]");
   }
   // No file of the person: refused before Neovim reads it.

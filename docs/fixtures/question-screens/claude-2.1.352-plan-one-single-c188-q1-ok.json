@@ -1,0 +1,53 @@
+{
+  "v": 1,
+  "harness": "claude",
+  "version": "2.1.352",
+  "columns": 188,
+  "origin": "The dialog part (from the last rule down) of a real Claude Code 2.1.352 plan-mode screen (hc read --json --lines 0), full-screen mode, --permission-mode plan, 188 columns, 2026-12-18. One single-select question with the Planning: <path> line above Ask · Mode; real home path replaced with equal-length neutral /home/example/.",
+  "question": {
+    "questions": [
+      {
+        "question": "Which build profile should the plan use?",
+        "header": "Mode",
+        "multiSelect": false,
+        "options": [
+          {
+            "label": "Debug",
+            "description": "Fast incremental compile with symbols"
+          },
+          {
+            "label": "Release",
+            "description": "Optimized binary with full checks"
+          },
+          {
+            "label": "Minimal",
+            "description": "Strip optional features for size"
+          }
+        ]
+      }
+    ]
+  },
+  "picks": [
+    0
+  ],
+  "keys": [
+    "1"
+  ],
+  "step": {
+    "kind": "question",
+    "questionIndex": 0
+  },
+  "form": {
+    "name": "claude-2.1.352-plan-one-single-c188",
+    "index": 0,
+    "count": 1
+  },
+  "expect": {
+    "ok": true
+  },
+  "read": {
+    "complete": true,
+    "how": "screen",
+    "text": "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  Planning: /home/example/.claude/plans/print-numbers-1-to-smooth-pebble.md\n\n  Ask · Mode\n\n  Which build profile should the plan use?\n  ❯ 1. Debug\n       Fast incremental compile with symbols\n    2. Release\n       Optimized binary with full checks\n    3. Minimal\n       Strip optional features for size\n    4. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel"
+  }
+}

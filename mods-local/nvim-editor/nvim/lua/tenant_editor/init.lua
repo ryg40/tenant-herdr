@@ -7,6 +7,7 @@
 --   rpc.lua      runs the commands of the app
 --   chrome.lua   turns off the bars of the grid that the app draws itself
 --   session.lua  keeps the open files of the space over a restart
+--   scratch.lua  opens and autosaves the space's scratch page, and keeps Neovim alive on :q
 --   marks.lua, pickr.lua, prompt.lua   the marks and the send keys; each may have setup(editor)
 --
 -- `User TenantEditorFeatures` fires after the app turned a feature on or off.
@@ -89,6 +90,7 @@ function M.setup()
   start("rpc", M, key)
   start("chrome")
   start("session", M, key)
+  start("scratch", M)
   for _, name in ipairs({ "marks", "pickr", "prompt" }) do start(name, M) end
 
   local ok, given = pcall(vim.json.decode, vim.env.TENANT_EDITOR_FEATURES or "")

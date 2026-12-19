@@ -92,7 +92,9 @@ registerHooks({
         export const layout = () => globalThis.__artifactsLayout ?? null, props = () => null, settings = () => ({}), theme = () => ({});
         export const shared = (key) => globalThis.__artifactsShared?.[key] ?? null;
         export const setShared = (key, value) => { (globalThis.__artifactsShared ??= {})[key] = value; };
-        export const run = () => {}, home = () => "/nonexistent-home";
+        export const run = (name, args) => { globalThis.__artifactsRuns?.push([name, args]); };
+        export const notify = (note) => { globalThis.__artifactsToasts?.push(note); return "t1"; };
+        export const home = () => "/nonexistent-home";
         export async function exec(program, args) {
           if (globalThis.__artifactsExec) return globalThis.__artifactsExec(program, args);
           throw new Error("no program runs in this test");
@@ -197,6 +199,99 @@ test("the panel runs servr and artifactr, never artifacts", async () => {
   } finally {
     view.close();
     globalThis.__artifactsExec = undefined;
+    globalThis.__artifactsShared = undefined;
+    globalThis.__artifactsLayout = undefined;
+  }
+});
+
+test("new artifact fires toast and rail peek once when collapsed, skips startup and repeat polls, and restores rail", async () => {
+  const { default: Artifacts } = await import("./main.js");
+  const { createArrivalTracker, PEEK_KEY } = await import("../_lib/rail-signal.js");
+  const apply = (tree, commands) => {
+    const find = (n, id) => (n?.id === id ? n : (n?.children ?? []).map((c) => find(c, id)).find(Boolean) ?? null);
+    for (const [name, args] of commands) {
+      if (name === "layout.show" || name === "layout.hide") find(tree, args.id).hidden = name === "layout.hide";
+      else if (name === "layout.select") find(tree, args.stack).active = args.child;
+      else if (name === "layout.resize") find(tree, args.id).size = args.weight ? { weight: args.weight } : { px: args.px };
+    }
+  };
+  const tree = {
+    id: "root",
+    type: "row",
+    children: [
+      { id: "work-main", type: "column", children: [{ id: "main", type: "block", content: { tab: "active" } }] },
+      {
+        id: "right",
+        type: "stack",
+        active: "right-strip",
+        size: { px: 44 },
+        children: [
+          { id: "right-panels", type: "column", children: [{ id: "artifacts", type: "block", content: { mod: "artifacts" }, size: { px: 244 } }] },
+          { id: "right-strip", type: "column", children: [{ id: "rail-strip", type: "block", content: { mod: "rail-resize", props: { view: "strip" } } }] },
+        ],
+      },
+    ],
+  };
+  const before = JSON.parse(JSON.stringify(tree));
+  const toasts = (globalThis.__artifactsToasts = []);
+  const runs = (globalThis.__artifactsRuns = []);
+  const opened = [];
+  const cx = { notify() {}, open_url(address) { opened.push(address); } };
+  globalThis.__artifactsLayout = tree;
+  globalThis.__artifactsShared = { layout: "tenant-hairline", [SEEN_KEY]: seen(["a"]) };
+  const view = new Artifacts();
+  const startedAt = Date.now() - 1000;
+  Object.assign(view, {
+    isCheck: false, status: STATUS, listed: null, listError: null, listFailedAt: null, busy: null, published: null,
+    openError: null, startedAt, requests: mountRequests(null, startedAt),
+    signalTracker: createArrivalTracker(), freshUntil: new Map(), pendingPeek: null,
+  });
+  try {
+    const t0 = Date.now();
+    // 1. Startup list with existing page A fires nothing.
+    const text1 = JSON.stringify([page("a", "2026-12-18T10:00:00Z")]);
+    view.takeList(STATUS, text1, null, cx);
+    assert.equal(toasts.length, 0, "startup list must fire no toast");
+    assert.equal(runs.length, 0, "startup list must not move rail");
+
+    // 2. Second poll with the same list fires nothing.
+    view.takeList(STATUS, text1, null, cx);
+    assert.equal(toasts.length, 0);
+    assert.equal(runs.length, 0);
+
+    // 3. New artifact B arrives -> fires 1 toast + starts rail peek.
+    const text2 = JSON.stringify([page("b", "2026-12-18T11:00:00Z"), page("a", "2026-12-18T10:00:00Z")]);
+    view.takeList(STATUS, text2, null, cx);
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0].action.name, `flat-tabs.signal-open/artifacts/${slug("b")}`);
+    assert.ok(globalThis.__artifactsShared[PEEK_KEY], "rail peek record saved");
+    assert.ok(runs.length > 0, "rail peek commands emitted");
+    apply(tree, runs.splice(0));
+    assert.equal(tree.children[1].active, "right-panels");
+    // While peeked, artifacts.seen must NOT acknowledge B so the badge survives if the rail collapses back.
+    view.syncNew(cx, t0 + 100);
+    assert.equal(globalThis.__artifactsShared[NEW_KEY].count, 1);
+
+    // 4. Repeat poll with [B, A] fires nothing.
+    view.takeList(STATUS, text2, null, cx);
+    assert.equal(toasts.length, 1);
+
+    // 5. Peek confirms and restores exact prior collapsed rail state after timeout.
+    view.stepPeek(cx, t0 + 100);
+    assert.equal(globalThis.__artifactsShared[PEEK_KEY].confirmed, true);
+    view.stepPeek(cx, t0 + 10_000);
+    assert.equal(globalThis.__artifactsShared[PEEK_KEY], null);
+    apply(tree, runs.splice(0));
+    assert.deepEqual(tree, before, "rail restored to exact prior state");
+
+    // 6. Clicking toast open-request opens the exact requested artifact B.
+    globalThis.__artifactsShared["artifacts.open-request"] = { id: "sig-1", at: t0 + 10_500, block: "artifacts", item: { slug: slug("b") } };
+    view.serveOpen(cx, t0 + 10_600);
+    assert.deepEqual(opened, [url("b")]);
+  } finally {
+    view.close();
+    globalThis.__artifactsToasts = undefined;
+    globalThis.__artifactsRuns = undefined;
     globalThis.__artifactsShared = undefined;
     globalThis.__artifactsLayout = undefined;
   }

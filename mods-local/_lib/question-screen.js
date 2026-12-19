@@ -5,7 +5,7 @@
 // fail-closed harness-specific parser (Claude Code `AskUserQuestion` or Pi + rpiv
 // `ask_user_question`) that the screen shows THIS exact transcript question call at its start
 // (or at an expected mid-sequence transition step). Any unknown layout, clipped tab bar, wrapped tab
-// bar (except the Ask form of Claude Code 2.1.339 and 2.1.346, whose tab bar may take up to 4
+// bar (except the Ask form of Claude Code 2.1.339, 2.1.346 and 2.1.352, whose tab bar may take up to 4
 // lines), clipped option, scrolled view, checked box, answered tab, moved cursor, open notes/input
 // editor, Review step, alternate program, or incomplete read returns `{ ok: false }` so zero keys
 // go out.
@@ -21,9 +21,51 @@ export const SCREEN_CHECKED_BOX_LINE =
 export const SCREEN_PAST_START_LINE =
   "The terminal dialog is past its start. Nothing was sent. Answer in the terminal.";
 export const SCREEN_CURSOR_MOVED_LINE =
-  "The terminal dialog cursor moved from its start. Nothing was sent. Answer in the terminal.";
+  "The cursor in the terminal is not on option 1. Move it back, then send again.";
+export const SCREEN_OTHER_MODIFIED_LINE =
+  "A typed answer is open in the terminal.";
+export const SCREEN_SCROLLED_LINE =
+  "The terminal view is scrolled up. Scroll it to the bottom, then send again.";
+export const SCREEN_TRANSCRIPT_OPEN_LINE =
+  "The transcript view (ctrl+o) is open in the terminal.";
 export const SCREEN_UNRECOGNIZED_LINE =
   "Could not confirm this dialog is at its start on screen. Nothing was sent. Answer in the terminal.";
+
+// Fixed safe reason codes returned by verifyQuestionScreenRead / readQuestionScreen.
+// Never includes terminal screen text.
+export const SCREEN_REASON_CODES = Object.freeze([
+  "screen_unreadable",
+  "screen_invalid_json",
+  "screen_incomplete",
+  "screen_not_exact",
+  "screen_empty",
+  "screen_control_chars",
+  "screen_read_error",
+  "screen_scrolled",
+  "screen_cursor_moved",
+  "screen_other_modified",
+  "screen_transcript_open",
+  "screen_review_active",
+  "screen_checked_box",
+  "screen_question_answered",
+  "screen_wrong_question",
+  "screen_question_mismatch",
+  "screen_option_mismatch",
+  "screen_checkbox_mismatch",
+  "screen_unexpected_trailing",
+  "screen_missing_header",
+  "screen_tab_mismatch",
+  "screen_header_mismatch",
+  "screen_review_mismatch",
+  "screen_ambiguous_questions",
+  "screen_unrecognized",
+  "unproven_harness",
+]);
+const SCREEN_REASON_CODE_SET = new Set(SCREEN_REASON_CODES);
+
+export function isScreenReasonCode(code) {
+  return typeof code === "string" && SCREEN_REASON_CODE_SET.has(code);
+}
 
 const RULE_LINE_RE = /^\s*─{20,}\s*$/;
 const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
@@ -38,7 +80,7 @@ const CANCEL_ANSWERS_RE = /^(\s*)(❯)?\s*2\.\s+Cancel\s*$/;
 // takes 5 lines there. The exact comparison of the joined text is the guard; this is only a bound.
 const MAX_QUESTION_WRAP_LINES = 12;
 const MAX_DESCRIPTION_WRAP_LINES = 8;
-// Claude Code (2.1.331 to 2.1.346 at least) draws a dim left bar and one space before each line of a
+// Claude Code (2.1.331 to 2.1.352 at least) draws a dim left bar and one space before each line of a
 // question text that holds a newline or is wider than 80 cells, on its question step and before its
 // Review heading. Accepted only there, on every line of that text at once.
 const CLAUDE_GUTTER = "│ ";
@@ -46,9 +88,9 @@ const CLAUDE_GUTTER = "│ ";
 // `Ask · <header>` for one question, or the tab bar `Ask  <h1>   <h2>   Submit` (` ✔` after each
 // answered header; in a narrow terminal it goes on over more lines); no rule below the options; the
 // last row `Type something else`; and a footer that starts with `↑/↓ to navigate` and names the step.
-// Claude Code 2.1.346 draws the same Ask form and writes the key names of each footer in lower case;
-// in a narrow terminal it cuts the footer (CLAUDE_ASK_NARROW_FOOTERS). A step accepts only the exact
-// footer of that step in one of these clients, never a mix of the two.
+// Claude Code 2.1.346 and 2.1.352 draw the same Ask form and write the key names of each footer in
+// lower case; in a narrow terminal they cut the footer (CLAUDE_ASK_NARROW_FOOTERS). A step accepts
+// only the exact footer of that step in one of these clients, never a mix of the two.
 const CLAUDE_ASK_FOOTER_START = "↑/↓ to navigate";
 const CLAUDE_ASK_FOOTER_SETS = Object.freeze([
   // Claude Code 2.1.339.
@@ -61,7 +103,7 @@ const CLAUDE_ASK_FOOTER_SETS = Object.freeze([
     tabsSingle: "↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
     tabsMulti: "↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel",
   }),
-  // Claude Code 2.1.346 (real screens of each step, 70 columns, 2026-12-12).
+  // Claude Code 2.1.346 (70 columns, 2026-12-12) and 2.1.352 (188 and 70 columns, 2026-12-17).
   Object.freeze({
     single: "↑/↓ to navigate · enter to select · esc to cancel",
     multi: "↑/↓ to navigate · space to toggle · esc to cancel",
@@ -71,11 +113,12 @@ const CLAUDE_ASK_FOOTER_SETS = Object.freeze([
   }),
 ]);
 
-// Claude Code 2.1.346 in a terminal too narrow for the whole footer of a step: it leaves out the
-// first hint, then the next one, until the rest fits (`↑/↓ to navigate`, then `←/→ to switch`); the
-// hint of the step and `esc to cancel` stay. With its indent, the whole footer takes 67 cells for
-// several questions, 51 or 52 for one. Real screens (2026-12-13): cut at 64, 52, 46 and 40 columns,
-// whole at 70 columns and wider.
+// Claude Code 2.1.346 and 2.1.352 in a terminal too narrow for the whole footer of a step: they
+// leave out the first hint, then the next one, until the rest fits (`↑/↓ to navigate`, then
+// `←/→ to switch`); the hint of the step and `esc to cancel` stay. With its indent, the whole
+// footer takes 67 cells for several questions, 51 or 52 for one. Real screens (2.1.346 on
+// 2026-12-13; 2.1.352 on 2026-12-17): cut at 64, 52, 46 and 40 columns, whole at 70 columns and
+// wider.
 const CLAUDE_ASK_NARROW_FOOTERS = Object.freeze({
   single: Object.freeze(["enter to select · esc to cancel"]),
   multi: Object.freeze(["space to toggle · esc to cancel"]),
@@ -84,6 +127,30 @@ const CLAUDE_ASK_NARROW_FOOTERS = Object.freeze({
   tabsMulti: Object.freeze(["←/→ to switch · space to toggle · esc to cancel", "space to toggle · esc to cancel"]),
 });
 
+// Claude Code 2.1.352 full-screen viewport scrolled up: replaces the dialog footer with this exact
+// pill while the dialog rows above it can remain visible. Never passes as ok; triggers one guarded
+// scroll-to-bottom recovery only when all dialog rows for the expected step are otherwise in place.
+const CLAUDE_ASK_SCROLLED_FOOTER = "Waiting for your answer (ctrl+end) ↓";
+
+// Claude Code 2.1.339, 2.1.346 and 2.1.352 footers when the custom-answer row ("Type something else")
+// is focused. Never passes as ok; lets verifyClaudeAskScreen inspect the body to report whether the
+// cursor moved onto the untouched row (`screen_cursor_moved`) or a typed draft is open
+// (`screen_other_modified`).
+const CLAUDE_ASK_OTHER_FOOTERS = Object.freeze(new Set([
+  "↑/↓ to navigate · Enter to submit · ctrl+g to edit in nano · Esc to cancel",
+  "↑/↓ to navigate · Enter to confirm · ctrl+g to edit in nano · Esc to cancel",
+  "Enter to submit · ctrl+g to edit in nano · Esc to cancel",
+  "Enter to confirm · ctrl+g to edit in nano · Esc to cancel",
+  "↑/↓ to navigate · enter to submit · ctrl+g to edit in nano · esc to cancel",
+  "↑/↓ to navigate · enter to confirm · ctrl+g to edit in nano · esc to cancel",
+  "enter to submit · ctrl+g to edit in nano · esc to cancel",
+  "enter to confirm · ctrl+g to edit in nano · esc to cancel",
+]));
+
+// Claude Code detailed transcript view (ctrl+o) while a dialog is waiting (188, 70 and 46 cols).
+const CLAUDE_TRANSCRIPT_PREFIX = "dialog waiting · Showing detailed transcript";
+const CLAUDE_TRANSCRIPT_MIN_PREFIX_LEN = "dialog waiting · Showing ".length;
+
 // True when `footer` is exactly the footer of step `kind` (a key of CLAUDE_ASK_FOOTER_SETS) in
 // one client, whole or cut in a narrow terminal (CLAUDE_ASK_NARROW_FOOTERS).
 function isAskFooter(footer, kind) {
@@ -91,17 +158,72 @@ function isAskFooter(footer, kind) {
     || (CLAUDE_ASK_NARROW_FOOTERS[kind] ?? []).includes(footer);
 }
 
+// True when `footer` is one of the exact open custom-answer footers of Claude Code 2.1.339/346/352.
+function isAskOtherFooter(footer) {
+  return CLAUDE_ASK_OTHER_FOOTERS.has(footer);
+}
+
 // True when the last line of a screen selects the Ask form: a footer that starts with
-// `↑/↓ to navigate`, or a cut footer of 2.1.346.
+// `↑/↓ to navigate`, a cut footer of 2.1.346/2.1.352, or an open custom-answer footer.
 function isAskFormFooter(footer) {
   return footer.startsWith(CLAUDE_ASK_FOOTER_START)
-    || Object.values(CLAUDE_ASK_NARROW_FOOTERS).some((forms) => forms.includes(footer));
+    || Object.values(CLAUDE_ASK_NARROW_FOOTERS).some((forms) => forms.includes(footer))
+    || isAskOtherFooter(footer);
+}
+
+// True when the last line shows Claude Code's detailed transcript view (ctrl+o) while waiting.
+function isClaudeTranscriptFooter(footer) {
+  return footer === CLAUDE_TRANSCRIPT_PREFIX
+    || footer.startsWith(`${CLAUDE_TRANSCRIPT_PREFIX} · `)
+    || (footer.endsWith("…")
+      && footer.length >= CLAUDE_TRANSCRIPT_MIN_PREFIX_LEN
+      && CLAUDE_TRANSCRIPT_PREFIX.startsWith(footer.slice(0, -1)));
 }
 
 const CLAUDE_ASK_OTHER = "Type something else";
 const CLAUDE_ASK_MARK = " ✔";
 // Four headers of 12 characters take 2 lines at 70 columns.
 const MAX_ASK_TAB_LINES = 4;
+// Claude Code 2.1.352 in plan mode (`--permission-mode plan`) draws `  Planning: <path>` and one
+// blank line immediately below the top rule, above `  Ask · <header>` or the Ask tab bar. At 70
+// and 46 columns a long path wraps onto contiguous 2-space-indented lines (either starting on the
+// `Planning:` line or immediately after `  Planning:`), up to 4 lines total.
+const MAX_ASK_PLAN_LINES = 4;
+const CLAUDE_ASK_PLAN_FIRST_RE = /^  Planning:(?: (\S.*))?$/;
+const CLAUDE_ASK_PLAN_CONT_RE = /^  \S/;
+const CLAUDE_ASK_PLAN_PATH_RE = /^(?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/]|[^/\s\\]+[\\/]).*[^/\\\s]\.md$/;
+
+function askHeadAfterPlanLine(lines, startIdx, lastIdx) {
+  const firstRaw = lines[startIdx].trimEnd();
+  const m = CLAUDE_ASK_PLAN_FIRST_RE.exec(firstRaw);
+  if (!m) return -1;
+  let planEnd = startIdx + 1;
+  while (planEnd < lastIdx && lines[planEnd].trim() !== "") planEnd += 1;
+  const count = planEnd - startIdx;
+  // Require 1..MAX_ASK_PLAN_LINES lines, a non-empty path, and exactly one blank line before Ask.
+  if (count < 1 || count > MAX_ASK_PLAN_LINES) return -1;
+  if (planEnd + 1 >= lastIdx || lines[planEnd].trim() !== "" || lines[planEnd + 1].trim() === "") return -1;
+  const parts = [];
+  if (m[1] !== undefined) {
+    if (m[1].includes("❯") || OVERFLOW_GLYPH_RE.test(m[1])) return -1;
+    parts.push(m[1]);
+  } else if (count < 2) {
+    return -1;
+  }
+  for (let i = startIdx + 1; i < planEnd; i += 1) {
+    const cont = lines[i].trimEnd();
+    if (!CLAUDE_ASK_PLAN_CONT_RE.test(cont) || cont.startsWith("  Planning:")) return -1;
+    const rest = cont.slice(2);
+    if (rest.includes("❯") || OVERFLOW_GLYPH_RE.test(rest)) return -1;
+    parts.push(rest);
+  }
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (parts[i].endsWith(".md")) return -1;
+  }
+  const pathText = parts.join("");
+  if (/\s{2,}/.test(pathText) || !CLAUDE_ASK_PLAN_PATH_RE.test(pathText)) return -1;
+  return planEnd + 1;
+}
 
 function normText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim();
@@ -257,8 +379,8 @@ function isDescriptionLine(line) {
  *   `mode === "submit_row"`)
  * - No extra non-blank lines appear after the last expected row (catches notes editor, saved
  *   notes, stacked preview pane, scroll indicators, or extra rows).
- * `otherLabel` and `commitLabel` (Claude Code 2.1.339 and 2.1.346) name the only label of the custom
- * row and of the row below it; null keeps the labels of the older forms.
+ * `otherLabel` and `commitLabel` (Claude Code 2.1.339, 2.1.346 and 2.1.352) name the only label of
+ * the custom row and of the row below it; null keeps the labels of the older forms.
  */
 function verifyQuestionBody({
   bodyLines,
@@ -434,7 +556,7 @@ function verifyQuestionBody({
     const validOther = otherLabel !== null ? label === otherLabel
       : harness === "claude" ? (label === "Type something" || label === "Type something.")
       : label === "Type something.";
-    if (!validOther) return fail("screen_other_modified", SCREEN_PAST_START_LINE);
+    if (!validOther) return fail("screen_other_modified", SCREEN_OTHER_MODIFIED_LINE);
     if (box !== " ") sawCheckedBox = true;
     if (hasPointer) sawMovedCursor = true;
   } else {
@@ -447,7 +569,7 @@ function verifyQuestionBody({
     if (label.endsWith("✔")) {
       sawAnsweredMark = true;
     } else if (label !== (otherLabel ?? "Type something.")) {
-      return fail("screen_other_modified", SCREEN_PAST_START_LINE);
+      return fail("screen_other_modified", SCREEN_OTHER_MODIFIED_LINE);
     }
     if (hasPointer) sawMovedCursor = true;
   }
@@ -561,7 +683,7 @@ function verifyReviewSummaryLines({ lines, questions, picks, labelOf, claudeGutt
   return { ok: true };
 }
 
-// The header of one question in the Ask form (Claude Code 2.1.339 and 2.1.346): `Ask · <header>`.
+// The header of one question in the Ask form (Claude Code 2.1.339, 2.1.346 and 2.1.352): `Ask · <header>`.
 function verifyAskHeader(head, q) {
   const header = normText(q?.header);
   return header && head === `Ask · ${header}` ? { ok: true } : fail("screen_tab_mismatch", SCREEN_UNRECOGNIZED_LINE);
@@ -631,7 +753,7 @@ const BODY_FIRST_REASONS = new Set([
 ]);
 
 /**
- * The Ask form of Claude Code 2.1.339 and 2.1.346 (see CLAUDE_ASK_FOOTER_SETS), for the steps of
+ * The Ask form of Claude Code 2.1.339, 2.1.346 and 2.1.352 (see CLAUDE_ASK_FOOTER_SETS), for the steps of
  * verifyClaudeQuestionScreen. The footer must be the one of the step. Differences to the older form:
  * - One multi-select question has no Review step: Tab moves the cursor to its `Submit` row, and
  *   Enter there submits. Its `review` step is that screen: the boxes of `picks[0]` and no other
@@ -642,11 +764,20 @@ const BODY_FIRST_REASONS = new Set([
  */
 function verifyClaudeAskScreen({ qs, lines, step }) {
   const lastIdx = lines.length - 1;
+  const rawLast = lines[lastIdx].trim();
   const footer = normText(lines[lastIdx]);
+  const scrolled = rawLast === CLAUDE_ASK_SCROLLED_FOOTER;
+  const otherFooter = isAskOtherFooter(footer);
   const several = qs.length > 1;
   const ruleIdx = findLastRule(lines, lastIdx);
-  const headIdx = ruleIdx < 0 ? -1 : nextNonBlank(lines, ruleIdx + 1, lastIdx);
+  let headIdx = ruleIdx < 0 ? -1 : nextNonBlank(lines, ruleIdx + 1, lastIdx);
   if (headIdx < 0) return fail("screen_tab_mismatch", SCREEN_UNRECOGNIZED_LINE);
+  // Plan mode (`--permission-mode plan`, Claude Code 2.1.352) inserts one `  Planning: <path>`
+  // line (wrapped in narrow terminals) and one blank line directly below the top rule.
+  if (headIdx === ruleIdx + 1) {
+    const afterPlan = askHeadAfterPlanLine(lines, headIdx, lastIdx);
+    if (afterPlan >= 0) headIdx = afterPlan;
+  }
   // The header or the tab bar runs to the first blank line.
   let bodyIdx = headIdx + 1;
   while (bodyIdx < lastIdx && lines[bodyIdx].trim() !== "") bodyIdx += 1;
@@ -661,22 +792,26 @@ function verifyClaudeAskScreen({ qs, lines, step }) {
   if (step?.kind === "review") {
     if (!several) {
       const picked = Array.isArray(step.picks) && step.picks.length === 1 ? step.picks[0] : null;
-      if (!qs[0]?.multiSelect || !isAskFooter(footer, "submit") || !Array.isArray(picked) || picked.length === 0) {
+      if (!qs[0]?.multiSelect || (!isAskFooter(footer, "submit") && !scrolled) || !Array.isArray(picked) || picked.length === 0) {
         return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
       }
       const headCheck = verifyAskHeader(head, qs[0]);
       if (!headCheck.ok) return headCheck;
-      return verifyQuestionBody({
+      const bodyCheck = verifyQuestionBody({
         bodyLines: body, questions: qs, questionIndex: 0, harness: "claude", mode: "submit_row",
         selectedIndices: picked, otherLabel: CLAUDE_ASK_OTHER, commitLabel: "Submit",
       });
+      if (!bodyCheck.ok) return bodyCheck;
+      return scrolled ? fail("screen_scrolled", SCREEN_SCROLLED_LINE) : { ok: true };
     }
-    if (!isAskFooter(footer, "tabsSingle") || !isReview) return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
+    if ((!isAskFooter(footer, "tabsSingle") && !scrolled) || !isReview) return fail("screen_review_mismatch", SCREEN_UNRECOGNIZED_LINE);
     if (!submitRow[2] || cancelRow[2]) return fail("screen_cursor_moved", SCREEN_CURSOR_MOVED_LINE);
     const tabCheck = verifyAskTabBar(head, qs, qs.length);
     if (!tabCheck.ok) return tabCheck;
     const submitIdx = body.findLastIndex((l) => SUBMIT_ANSWERS_RE.test(l));
-    return verifyAskReviewSummary(body.slice(0, submitIdx), qs, step.picks);
+    const summaryCheck = verifyAskReviewSummary(body.slice(0, submitIdx), qs, step.picks);
+    if (!summaryCheck.ok) return summaryCheck;
+    return scrolled ? fail("screen_scrolled", SCREEN_SCROLLED_LINE) : { ok: true };
   }
 
   if (step?.kind !== "question" && step?.kind !== "toggled") {
@@ -694,10 +829,13 @@ function verifyClaudeAskScreen({ qs, lines, step }) {
   const footerKind = several
     ? (multi ? "tabsMulti" : "tabsSingle")
     : (multi ? "multi" : "single");
-  // Another footer: an open custom-answer field, the Submit row, another dialog or step.
-  if (!isAskFooter(footer, footerKind)) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+  // Another footer: another dialog or step (except the exact scrolled-up footer and open
+  // custom-answer footer, whose dialog rows are checked below; neither ever returns ok).
+  if (!isAskFooter(footer, footerKind) && !scrolled && !otherFooter) {
+    return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+  }
   const toggled = step.kind === "toggled";
-  // A checked box marks its own tab too (seen on 2.1.339 and 2.1.346).
+  // A checked box marks its own tab too (seen on 2.1.339, 2.1.346 and 2.1.352).
   const headCheck = several ? verifyAskTabBar(head, qs, toggled ? qi + 1 : qi) : verifyAskHeader(head, qs[0]);
   const bodyCheck = verifyQuestionBody({
     bodyLines: body,
@@ -710,13 +848,16 @@ function verifyClaudeAskScreen({ qs, lines, step }) {
     commitLabel: several ? "Next" : "Submit",
   });
   if (!bodyCheck.ok) return BODY_FIRST_REASONS.has(bodyCheck.reason) || headCheck.ok ? bodyCheck : headCheck;
-  return headCheck;
+  if (!headCheck.ok) return headCheck;
+  if (scrolled) return fail("screen_scrolled", SCREEN_SCROLLED_LINE);
+  if (otherFooter) return fail("screen_other_modified", SCREEN_OTHER_MODIFIED_LINE);
+  return { ok: true };
 }
 
 /**
  * Pure fail-closed verifier for Claude Code `AskUserQuestion` screens (proven on v2.1.333 and,
  * with the `│ ` bar before each line of a question text wider than 80 cells, on v2.1.334; on
- * v2.1.339 and v2.1.346 in its Ask form, verifyClaudeAskScreen, chosen by its footer).
+ * v2.1.339, v2.1.346 and v2.1.352 in its Ask form, verifyClaudeAskScreen, chosen by its footer).
  * Supports:
  * - `step = { kind: "question", questionIndex }`: verifies active question `questionIndex`
  *   (all earlier tabs `☒`, current and later tabs `☐`, question text + options + untouched
@@ -734,12 +875,20 @@ export function verifyClaudeQuestionScreen({ question, screenText, step = { kind
     return fail("screen_unreadable", SCREEN_UNREADABLE_LINE);
   }
   const lines = splitLines(screenText);
-  if (lines.length < 4) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+  if (lines.length === 0) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
 
   const lastIdx = lines.length - 1;
-  // Claude Code 2.1.339 and 2.1.346: the footer selects the Ask form, so no part of the older form
-  // passes there.
-  if (isAskFormFooter(normText(lines[lastIdx]))) {
+  const lastRaw = lines[lastIdx].trim();
+  const lastFooter = normText(lines[lastIdx]);
+  if (isClaudeTranscriptFooter(lastFooter)) {
+    return fail("screen_transcript_open", SCREEN_TRANSCRIPT_OPEN_LINE);
+  }
+  if (lines.length < 4) return fail("screen_unrecognized", SCREEN_UNRECOGNIZED_LINE);
+
+  // Claude Code 2.1.339, 2.1.346 and 2.1.352: the footer selects the Ask form, so no part of the
+  // older form passes there. The exact scrolled-up fullscreen footer enters verifyClaudeAskScreen
+  // only to verify that every dialog row is in place before returning `screen_scrolled`.
+  if (isAskFormFooter(lastFooter) || lastRaw === CLAUDE_ASK_SCROLLED_FOOTER) {
     return verifyClaudeAskScreen({ qs, lines, step });
   }
   const secondLastIdx = lines.length - 2;

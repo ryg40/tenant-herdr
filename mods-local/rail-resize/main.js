@@ -16,6 +16,8 @@ import {
   openPanelFromStrip,
   resolveRailState,
 } from "../_lib/rail-resize.js";
+import { RAIL_DRAG_KEY } from "../_lib/rail-signal.js";
+import { claimPeek } from "../_lib/rail-signal-host.js";
 
 // Sample layout used during `herdr-app check` so both the button bar and the collapsed strip render.
 const SAMPLE = {
@@ -52,6 +54,19 @@ const stop = (_e, cx) => cx.stop_propagation();
 
 // Window to wait for a trailing `on_size_change` measurement after a weighted divider drag lands.
 const WEIGHTED_MEASURE_WINDOW_MS = 500;
+// Ignore `on_size_change` right after a programmatic layout change so peeks are not mistaken for drags.
+const LAYOUT_SETTLE_MS = 400;
+// Throttle live divider drag timestamps written to shared state.
+const DRAG_WRITE_THROTTLE_MS = 200;
+
+function readViewportWidth() {
+  try {
+    const w = window.viewport_size().width;
+    return typeof w === "number" && Number.isFinite(w) && w > 0 ? w : null;
+  } catch {
+    return null;
+  }
+}
 
 function logicalWidth(px) {
   if (typeof px !== "number" || !Number.isFinite(px) || px <= 0) return null;
@@ -93,6 +108,10 @@ export default class RailResize extends View {
     this.hasMark = false;
     this.barWidthPx = null;
     this.lastSyncedKey = null;
+    this.lastObservedKey = null;
+    this.layoutChangedAt = 0;
+    this.lastViewportW = null;
+    this.lastDragWriteAt = 0;
     this.pendingWeighted = null;
     if (!this.isCheck && this.isStrip) {
       cx.timer.every(60_000, (timerCx) => {
@@ -103,7 +122,9 @@ export default class RailResize extends View {
 
   onCycle() {
     if (this.isCheck) return;
-    const step = cycleRail(layout(), shared(RAIL_RESIZE_KEY), shared("layout"));
+    const layoutName = shared("layout");
+    claimPeek();
+    const step = cycleRail(layout(), shared(RAIL_RESIZE_KEY), layoutName);
     if (step.commands.length === 0) return;
     setShared(RAIL_RESIZE_KEY, step.saved);
     for (const [name, args] of step.commands) run(name, args);
@@ -111,7 +132,9 @@ export default class RailResize extends View {
 
   onOpenPanel(entry) {
     if (this.isCheck) return;
-    const step = openPanelFromStrip(layout(), entry, shared(RAIL_RESIZE_KEY), shared("layout"), shared(FOLD_KEY));
+    const layoutName = shared("layout");
+    claimPeek();
+    const step = openPanelFromStrip(layout(), entry, shared(RAIL_RESIZE_KEY), layoutName, shared(FOLD_KEY));
     if (step.commands.length === 0) return;
     if (step.saved) setShared(RAIL_RESIZE_KEY, step.saved);
     if (step.folds) setShared(FOLD_KEY, step.folds);
@@ -122,9 +145,29 @@ export default class RailResize extends View {
     if (this.isCheck) return;
     const w = logicalWidth(size?.width);
     if (w === null) return;
-    const changed = this.barWidthPx === null || Math.abs(w - this.barWidthPx) >= 0.5;
+    const now = Date.now();
+    const vw = readViewportWidth();
+    const viewportChanged = vw !== null && this.lastViewportW !== null && Math.abs(vw - this.lastViewportW) >= 1;
+    if (vw !== null) this.lastViewportW = vw;
+    const prev = this.barWidthPx;
+    const changed = prev === null || Math.abs(w - prev) >= 0.5;
+    // Live divider drag mutates the rendered width before `finish_drag` publishes `layout()`, while
+    // viewport width stays unchanged. Report recent drag activity so temporary rail peeks never
+    // move the rail under the owner's pointer.
+    if (
+      prev !== null
+      && Math.abs(w - prev) >= 1
+      && !viewportChanged
+      && this.lastObservedKey !== null
+      && rightLayoutKey(layout()) === this.lastObservedKey
+      && now - this.layoutChangedAt > LAYOUT_SETTLE_MS
+      && now - this.lastDragWriteAt >= DRAG_WRITE_THROTTLE_MS
+    ) {
+      this.lastDragWriteAt = now;
+      setShared(RAIL_DRAG_KEY, { at: now });
+    }
     this.barWidthPx = w;
-    if (changed && this.pendingWeighted !== null && Date.now() <= this.pendingWeighted.until) {
+    if (changed && this.pendingWeighted !== null && now <= this.pendingWeighted.until) {
       this.pendingWeighted.measured = true;
       cx.notify();
     }
@@ -136,6 +179,10 @@ export default class RailResize extends View {
   syncDraggedRail(root) {
     if (this.isCheck) return;
     const key = rightLayoutKey(root);
+    if (key !== this.lastObservedKey) {
+      this.lastObservedKey = key;
+      this.layoutChangedAt = Date.now();
+    }
     if (!key) {
       this.lastSyncedKey = null;
       this.pendingWeighted = null;

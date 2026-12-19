@@ -21,7 +21,7 @@
 // Messages name the entries of the folder only, and never quote the text of a file.
 // Node standard library only.
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -92,14 +92,23 @@ function manifestText(files) {
 
 function readManifest(dir) {
   const path = join(dir, MANIFEST);
-  let stat;
+  let fd;
   try {
-    stat = lstatSync(path);
-  } catch {
-    refuse(`no ${MANIFEST}`);
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  } catch (err) {
+    if (err?.code === "ENOENT") refuse(`no ${MANIFEST}`);
+    if (err?.code === "ELOOP" || err?.code === "EISDIR" || err?.code === "ENXIO" || err?.code === "EOPNOTSUPP") {
+      refuse(`${MANIFEST} is not a regular file`);
+    }
+    throw err;
   }
-  if (!stat.isFile()) refuse(`${MANIFEST} is not a regular file`);
-  const text = readFileSync(path, "utf8");
+  let text;
+  try {
+    if (!fstatSync(fd).isFile()) refuse(`${MANIFEST} is not a regular file`);
+    text = readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
   let data;
   try {
     data = JSON.parse(text);

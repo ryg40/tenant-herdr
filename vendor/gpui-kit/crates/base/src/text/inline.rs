@@ -2077,11 +2077,10 @@ mod line_bounds_tests {
                         // one glyph had no box at all. The row walk covers every
                         // row from its start, so it may see more rows, never
                         // fewer, and agrees on every row the walk could see.
+                        // HERDR: omit geometry values from assertion messages (CodeQL rust/cleartext-logging).
                         assert!(
                             actual.len() >= expected.len(),
-                            "rows of {context}: {} < {}",
-                            actual.len(),
-                            expected.len()
+                            "row walk must cover at least as many rows as the character walk"
                         );
                         for (row, expected) in expected.iter().enumerate() {
                             let actual = actual
@@ -2094,11 +2093,10 @@ mod line_bounds_tests {
                                 "row {row} of {context}"
                             );
                             assert_eq!(actual.right(), expected.right(), "row {row} of {context}");
+                            // HERDR: omit geometry values from assertion message (CodeQL rust/cleartext-logging).
                             assert!(
                                 actual.left() <= expected.left(),
-                                "row {row} of {context} starts at {:?}, after {:?}",
-                                actual.left(),
-                                expected.left()
+                                "row walk must start at or before the character walk"
                             );
                         }
                         for actual in &actual {

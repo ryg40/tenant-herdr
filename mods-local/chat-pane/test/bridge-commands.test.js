@@ -11,15 +11,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { QUESTION_SCROLL_BOTTOM_KEY, SCREEN_REASON_CODES } from "../../_lib/question-keys.js";
 import { OTHER_SESSION_REASON, TERMINAL_UNREAD_REASON } from "../../_lib/stop.js";
 import { newestUnansweredToolCall, parseTranscript, TranscriptParser } from "../../_lib/transcript.js";
 import { CLAIM_MAX_AGE_MS, claimFolder, claimQuestion } from "../bridge/claim.mjs";
 import { Commands } from "../bridge/commands.mjs";
 import { lineId } from "../bridge/fit.mjs";
 import {
-  ANSWERED_REASON, ANSWER_SENT_REASON, BLOCKED_REASON, CUSTOM_TEXT_REASON, LATE_REASON, NO_OPEN_QUESTION_REASON,
-  NO_PROMPT_REASON, NOT_AN_OPTION_REASON, OTHER_BLOCK_REASON, OTHER_MACHINE_REASON, OTHER_PROCESS_REASON,
-  PI_KEYS_REASON, SCREEN_REASON, bindCommand, streamHandlers,
+  ANSWERED_REASON, ANSWER_SENT_REASON, BLOCKED_REASON, CUSTOM_TEXT_REASON, KEY_CHANGED_REASON, LATE_REASON,
+  NO_OPEN_QUESTION_REASON, NO_PROMPT_REASON, NOT_AN_OPTION_REASON, OTHER_BLOCK_REASON, OTHER_MACHINE_REASON,
+  OTHER_PROCESS_REASON, PI_KEYS_REASON, SCREEN_CHECKED_BOX_REASON, SCREEN_CURSOR_MOVED_REASON,
+  SCREEN_OTHER_MODIFIED_REASON, SCREEN_PAST_START_REASON, SCREEN_REASON, SCREEN_REVIEW_ACTIVE_REASON,
+  SCREEN_SCROLLED_REASON, SCREEN_TRANSCRIPT_OPEN_REASON, SCREEN_UNREADABLE_REASON, bindCommand,
+  screenRefusalReason, streamHandlers,
 } from "../bridge/handlers.mjs";
 import { appTerminal, liveTerminal } from "../bridge/terminals.mjs";
 import { exec as hostExec } from "../bridge/host.mjs";
@@ -239,24 +243,28 @@ const tmpClaims = () => join(mkdtempSync(join(tmpdir(), "claims-")), "claims");
 // handler, which each sleep moves on.
 function answerStream({ kind = "question", shown = { open: true, answered: null, turn: 1 }, answerAfter = 1,
   claimFolder = tmpClaims(), harness = "claude", questions = [COLOUR], turns: customTurns = null, item = ITEM,
-  screen = SCREEN, onKeys = null } = {}) {
+  screen = SCREEN, onKeys = null, keysReply = null } = {}) {
   const live = seen(blockedOn(kind, harness));
   const turns = customTurns ?? pendingTurns(questions);
   if (!customTurns) turns[0].items[0].question.harness = harness;
   const base = session(live);
   const shownSession = { ...base, ready: 1, reader: { ...base.reader, parser: { turns }, sizeOnDisk: () => 300 } };
-  const fx = { keys: [], screen, shown, live, session: shownSession, clock: 0 };
+  const fx = { keys: [], logs: [], screen, shown, live, session: shownSession, clock: 0 };
   const thread = { question: (each) => (each === item ? fx.shown : null) };
   fx.hcFn = async (args) => {
     if (args[0] === "get") return { code: 0, stdout: JSON.stringify(blockedOn(kind, harness)), stderr: "" };
     if (args[0] === "read") {
-      const text = typeof fx.screen === "function" ? fx.screen(fx.keys.map((each) => each.at(-1))) : fx.screen;
-      return { code: 0, stdout: JSON.stringify({ complete: true, how: "screen", text }), stderr: "" };
+      const value = typeof fx.screen === "function" ? fx.screen(fx.keys.map((each) => each.at(-1))) : fx.screen;
+      const payload = value && typeof value === "object" ? value : { complete: true, how: "screen", text: value };
+      return { code: 0, stdout: JSON.stringify(payload), stderr: "" };
     }
     if (args[0] === "keys") {
       fx.keys.push(args);
       await onKeys?.(fx);
-      if (fx.keys.length === answerAfter) {
+      const custom = typeof keysReply === "function" ? keysReply(args, fx) : null;
+      if (custom) return custom;
+      const answerKeysSent = fx.keys.filter((each) => each.at(-1) !== QUESTION_SCROLL_BOTTOM_KEY).length;
+      if (answerAfter > 0 && answerKeysSent === answerAfter) {
         fx.shown = { open: true, answered: { state: "answered" }, answeredAt: fx.clock, turn: fx.shown?.turn ?? 1 };
       }
       return { code: 0, stdout: JSON.stringify({ status: "blocked", turn: 1 }), stderr: "" };
@@ -265,7 +273,7 @@ function answerStream({ kind = "question", shown = { open: true, answered: null,
   };
   fx.stream = () => ({ canSend: true, session: fx.session, live, thread });
   fx.handlers = streamHandlers({ stream: fx.stream, hcFn: fx.hcFn, claimFolder,
-    now: () => fx.clock, sleep: async (ms) => { fx.clock += ms; } });
+    now: () => fx.clock, sleep: async (ms) => { fx.clock += ms; }, log: (line) => fx.logs.push(line) });
   fx.run = (fields) => fx.handlers["question.answer"]({ id: 1, type: "question.answer", item, ...fields },
     new AbortController().signal, bindCommand(fx.stream()));
   return fx;
@@ -462,8 +470,240 @@ test("question.answer sends no digit while an editor is open in the question", a
   fx.screen = EDITOR_SCREEN;
   const result = await fx.run(pick("Blue"));
   assert.equal(result.result, "refused");
-  assert.equal(result.reason, SCREEN_REASON);
+  assert.equal(result.reason, SCREEN_OTHER_MODIFIED_REASON);
+  assert.equal(result.reason_code, "screen_other_modified");
   assert.deepEqual(fx.keys, []);
+  assert.equal(fx.logs.length, 1);
+  assert.match(fx.logs[0], /code=screen_other_modified recovered=false$/);
+  assert.equal(fx.logs[0].includes("Which colour?"), false);
+});
+
+const QUESTION_SCREENS_DIR = new URL("../../../docs/fixtures/question-screens/", import.meta.url);
+const readScreenFixture = (name) => JSON.parse(readFileSync(new URL(`${name}.json`, QUESTION_SCREENS_DIR), "utf8"));
+
+test("scrolled-up Claude Code 2.1.352 screens recover once with ctrl+end and refuse with scrolled reason on second failure", async () => {
+  const portOk = readScreenFixture("claude-2.1.352-one-single-c188-q1-ok");
+  const portScrolled = readScreenFixture("claude-2.1.352-one-single-c188-q1-scrolled");
+  const portPick = { answers: [{ question_index: 0, selected: [portOk.question.questions[0].options[0].label] }] };
+
+  // 1-question single-select: scrolled -> ctrl+end sent once -> normal screen -> option 1 sent -> accepted.
+  {
+    const fx = answerStream({
+      questions: portOk.question.questions,
+      screen: (sent) => (sent.includes(QUESTION_SCROLL_BOTTOM_KEY) ? portOk.read : portScrolled.read),
+      answerAfter: 1,
+    });
+    const res = await fx.run(portPick);
+    assert.deepEqual(res, { result: "accepted", reason: null });
+    assert.deepEqual(fx.keys.map((args) => keysCall(args).keys[0]), [QUESTION_SCROLL_BOTTOM_KEY, "1"]);
+    assert.deepEqual(keysCall(fx.keys[0]).flags, {
+      "--if-blocked": "question",
+      "--if-app": "claude-code",
+      "--if-record": `desktop-chat=${SID}`,
+    });
+    assert.deepEqual(fx.logs, []);
+  }
+
+  // 3-question mixed: scrolled Q1 -> ctrl+end sent once -> recorded sequence -> accepted.
+  {
+    const files = [
+      "claude-2.1.352-three-mixed-c188-q1-ok",
+      "claude-2.1.352-three-mixed-c188-q2-ok",
+      "claude-2.1.352-three-mixed-c188-q2-box1-ok",
+      "claude-2.1.352-three-mixed-c188-q2-box13-ok",
+      "claude-2.1.352-three-mixed-c188-q3-ok",
+      "claude-2.1.352-three-mixed-c188-review-ok",
+    ].map(readScreenFixture);
+    const qs = files[0].question.questions;
+    const scrolledFooter = portScrolled.read.text.split("\n").at(-1);
+    const q1Lines = files[0].read.text.split("\n");
+    const scrolledQ1 = [...q1Lines.slice(0, -1), scrolledFooter].join("\n");
+    const fx = answerStream({
+      questions: qs,
+      screen: (sent) => {
+        if (!sent.includes(QUESTION_SCROLL_BOTTOM_KEY)) return scrolledQ1;
+        const ansCount = sent.filter((k) => k !== QUESTION_SCROLL_BOTTOM_KEY).length;
+        return files[Math.min(ansCount, files.length - 1)].read;
+      },
+      answerAfter: files[0].keys.length,
+    });
+    const fields = {
+      answers: [
+        { question_index: 0, selected: [qs[0].options[files[0].picks[0]].label] },
+        { question_index: 1, selected: files[0].picks[1].map((i) => qs[1].options[i].label) },
+        { question_index: 2, selected: [qs[2].options[files[0].picks[2]].label] },
+      ],
+    };
+    const res = await fx.run(fields);
+    assert.deepEqual(res, { result: "accepted", reason: null });
+    assert.deepEqual(fx.keys.map((args) => keysCall(args).keys[0]), [QUESTION_SCROLL_BOTTOM_KEY, ...files[0].keys]);
+    assert.deepEqual(fx.logs, []);
+  }
+
+  // Second failed read after ctrl+end: refuses with SCREEN_SCROLLED_REASON, ctrl+end sent once, zero answer keys, claim released.
+  {
+    const claimFolder = tmpClaims();
+    const fx = answerStream({
+      questions: portOk.question.questions,
+      screen: portScrolled.read,
+      claimFolder,
+    });
+    const res = await fx.run(portPick);
+    assert.deepEqual(res, {
+      result: "refused",
+      reason: SCREEN_SCROLLED_REASON,
+      reason_code: "screen_scrolled",
+    });
+    assert.deepEqual(fx.keys.map((args) => keysCall(args).keys[0]), [QUESTION_SCROLL_BOTTOM_KEY]);
+    assert.equal(fx.logs.length, 1);
+    assert.match(fx.logs[0], /code=screen_scrolled recovered=true$/);
+    assert.equal(fx.logs[0].includes("Waiting for your answer"), false);
+    assert.equal(fx.logs[0].includes("Port and push"), false);
+    // Claim was released because zero answer keys went out: sending again after scrolling down succeeds.
+    const retry = answerStream({
+      questions: portOk.question.questions,
+      screen: portOk.read,
+      claimFolder,
+    });
+    assert.deepEqual(await retry.run(portPick), { result: "accepted", reason: null });
+  }
+
+  // Multi-select second failed read after ctrl+end: same refusal, ctrl+end once, zero answer keys.
+  {
+    const multiOk = readScreenFixture("claude-2.1.352-one-multi-c70-q1-ok");
+    const scrolledFooter = portScrolled.read.text.split("\n").at(-1);
+    const multiScrolled = [...multiOk.read.text.split("\n").slice(0, -1), scrolledFooter].join("\n");
+    const fx = answerStream({
+      questions: multiOk.question.questions,
+      screen: multiScrolled,
+    });
+    const multiPick = { answers: [{ question_index: 0, selected: multiOk.picks[0].map((i) => multiOk.question.questions[0].options[i].label) }] };
+    const res = await fx.run(multiPick);
+    assert.deepEqual(res, {
+      result: "refused",
+      reason: SCREEN_SCROLLED_REASON,
+      reason_code: "screen_scrolled",
+    });
+    assert.deepEqual(fx.keys.map((args) => keysCall(args).keys[0]), [QUESTION_SCROLL_BOTTOM_KEY]);
+    assert.equal(fx.logs.length, 1);
+    assert.match(fx.logs[0], /code=screen_scrolled recovered=true$/);
+  }
+
+  // ctrl+end failure paths: status_mismatch refuses with KEY_CHANGED_REASON; missing receipt refuses with SCREEN_SCROLLED_REASON.
+  {
+    const fxMismatch = answerStream({
+      questions: portOk.question.questions,
+      screen: portScrolled.read,
+      keysReply: () => ({ code: 10, stdout: "", stderr: "" }),
+    });
+    const resMismatch = await fxMismatch.run(portPick);
+    assert.deepEqual(resMismatch, { result: "refused", reason: KEY_CHANGED_REASON });
+    assert.deepEqual(fxMismatch.keys.map((args) => keysCall(args).keys[0]), [QUESTION_SCROLL_BOTTOM_KEY]);
+
+    const fxNoReceipt = answerStream({
+      questions: portOk.question.questions,
+      screen: portScrolled.read,
+      keysReply: () => ({ code: 0, stdout: "{}", stderr: "" }),
+    });
+    const resNoReceipt = await fxNoReceipt.run(portPick);
+    assert.deepEqual(resNoReceipt, {
+      result: "refused",
+      reason: SCREEN_SCROLLED_REASON,
+      reason_code: "screen_scrolled",
+    });
+    assert.deepEqual(fxNoReceipt.keys.map((args) => keysCall(args).keys[0]), [QUESTION_SCROLL_BOTTOM_KEY]);
+    assert.equal(fxNoReceipt.logs.length, 1);
+    assert.match(fxNoReceipt.logs[0], /code=screen_scrolled recovered=true$/);
+  }
+});
+
+test("every other refused Claude screen fixture refuses with zero keys, mapped reason, reason_code, and one safe stderr log line", async () => {
+  const names = readdirSync(QUESTION_SCREENS_DIR)
+    .filter((name) => name.startsWith("claude-") && name.endsWith(".json"))
+    .sort()
+    .map((name) => name.slice(0, -".json".length));
+  let checkedCount = 0;
+  for (const name of names) {
+    const file = readScreenFixture(name);
+    if (file.expect.ok || file.expect.code === "screen_scrolled") continue;
+    if (file.step.kind !== "question" || file.step.questionIndex !== 0) continue;
+    checkedCount += 1;
+    const qs = file.question.questions;
+    const fields = {
+      answers: qs.map((q, qi) => ({
+        question_index: qi,
+        selected: q.multiSelect
+          ? file.picks[qi].map((i) => q.options[i].label)
+          : [q.options[file.picks[qi]].label],
+      })),
+    };
+    const fx = answerStream({ questions: qs, screen: file.read });
+    const res = await fx.run(fields);
+    assert.equal(res.result, "refused", name);
+    assert.equal(res.reason, screenRefusalReason(file.expect.code), name);
+    assert.equal(res.reason_code, file.expect.code, name);
+    assert.deepEqual(fx.keys, [], `${name}: zero keys including no ctrl+end`);
+    assert.equal(fx.logs.length, 1, `${name}: one stderr log line`);
+    assert.ok(fx.logs[0].includes(`code=${file.expect.code}`), `${name}: log names code`);
+    assert.ok(fx.logs[0].includes("recovered=false"), `${name}: no recovery attempted`);
+    const sampleLine = String(file.read.text ?? "").split("\n").map((l) => l.trim()).find((l) => l.length >= 12);
+    if (sampleLine) assert.equal(fx.logs[0].includes(sampleLine), false, `${name}: no screen text in stderr`);
+  }
+  assert.ok(checkedCount >= 10, `checked ${checkedCount} refused Claude fixtures`);
+});
+
+test("every verifyQuestionScreenRead reason code maps to its plain sentence, and Commands forwards reason_code on command.result", async () => {
+  const expected = {
+    screen_scrolled: SCREEN_SCROLLED_REASON,
+    screen_cursor_moved: SCREEN_CURSOR_MOVED_REASON,
+    screen_other_modified: SCREEN_OTHER_MODIFIED_REASON,
+    screen_transcript_open: SCREEN_TRANSCRIPT_OPEN_REASON,
+    screen_review_active: SCREEN_REVIEW_ACTIVE_REASON,
+    screen_checked_box: SCREEN_CHECKED_BOX_REASON,
+    screen_question_answered: SCREEN_PAST_START_REASON,
+    screen_wrong_question: SCREEN_PAST_START_REASON,
+    screen_unreadable: SCREEN_UNREADABLE_REASON,
+    screen_invalid_json: SCREEN_UNREADABLE_REASON,
+    screen_incomplete: SCREEN_UNREADABLE_REASON,
+    screen_not_exact: SCREEN_UNREADABLE_REASON,
+    screen_empty: SCREEN_UNREADABLE_REASON,
+    screen_control_chars: SCREEN_UNREADABLE_REASON,
+    screen_read_error: SCREEN_UNREADABLE_REASON,
+  };
+  for (const code of SCREEN_REASON_CODES) {
+    assert.equal(screenRefusalReason(code), expected[code] ?? SCREEN_REASON, code);
+  }
+  assert.equal(screenRefusalReason("not_a_known_code"), SCREEN_REASON);
+  assert.equal(screenRefusalReason(null), SCREEN_REASON);
+
+  // Commands forwards reason_code into command.result when present and omits it on other commands.
+  const portOther = readScreenFixture("claude-2.1.352-one-single-c188-q1-other-open");
+  const fx = answerStream({ questions: portOther.question.questions, screen: portOther.read });
+  const written = [];
+  const output = { opened: true, opening: Promise.resolve(), write: (type, row) => written.push({ type, ...row }) };
+  const commands = new Commands(output, fx.handlers, { bind: () => bindCommand(fx.stream()) });
+  const input = new PassThrough();
+  const reading = commands.read(input);
+  input.write(`${JSON.stringify({
+    id: "q-other",
+    type: "question.answer",
+    item: ITEM,
+    answers: [{ question_index: 0, selected: [portOther.question.questions[0].options[0].label] }],
+  })}\n`);
+  input.end(`${JSON.stringify({ id: "p-blocked", type: "prompt.send", text: "Hi" })}\n`);
+  await reading;
+  await until(() => written.length === 2);
+  const qRes = written.find((row) => row.id === "q-other");
+  assert.deepEqual(qRes, {
+    type: "command.result",
+    id: "q-other",
+    command: "question.answer",
+    result: "refused",
+    reason: SCREEN_CURSOR_MOVED_REASON,
+    reason_code: "screen_cursor_moved",
+  });
+  const pRes = written.find((row) => row.id === "p-blocked");
+  assert.equal("reason_code" in pRes, false);
 });
 
 test("question.answer refuses Pi with PI_KEYS_REASON and sends no key", async () => {
