@@ -39,27 +39,27 @@ function sampleModelsJson({
 } = {}) {
   const defaultRows = [
     {
-      label: "table/claude/sonnet5.5",
-      name: "sonnet5.5",
+      label: "table/claude/sonnet5.6",
+      name: "sonnet5.6",
       harness: "claude",
       family: "claude",
       levels: ["low", "medium", "high", "xhigh", "max"],
       needs_level: false,
       account: "2",
       accounts: ["1", "2", "3"],
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       problem: null,
     },
     {
-      label: "table/claude/opus5.5",
-      name: "opus5.5",
+      label: "table/claude/opus5.6",
+      name: "opus5.6",
       harness: "claude",
       family: "claude",
       levels: ["low", "medium", "high", "xhigh", "max"],
       needs_level: false,
       account: "2",
       accounts: ["1", "2", "3"],
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
       problem: "Account 2 token expired",
     },
     {
@@ -114,9 +114,9 @@ function sampleModelsJson({
 
 test("model choice normalization, defaults, and multi-space persistence", () => {
   assert.equal(MODEL_KEY, "editor.model");
-  assert.deepEqual(DEFAULT_MODEL_CHOICE, { harness: "claude", model: "sonnet5.5", thinking: "medium" });
-  assert.equal(formatModelShort(null), "sonnet5.5 · medium");
-  assert.equal(formatModelButtonLabel(null), "sonnet5.5 · medium ▾");
+  assert.deepEqual(DEFAULT_MODEL_CHOICE, { harness: "claude", model: "sonnet5.6", thinking: "medium" });
+  assert.equal(formatModelShort(null), "sonnet5.6 · medium");
+  assert.equal(formatModelButtonLabel(null), "sonnet5.6 · medium ▾");
 
   assert.deepEqual(
     normalizeModelChoice({ harness: "pi", model: "astra", thinking: "high" }),
@@ -124,7 +124,7 @@ test("model choice normalization, defaults, and multi-space persistence", () => 
   );
   assert.equal(normalizeModelChoice({ harness: "shell", model: "x", thinking: "low" }), null);
   assert.equal(normalizeModelChoice({ harness: "claude", model: "../bad", thinking: "low" }), null);
-  assert.equal(normalizeModelChoice({ harness: "claude", model: "sonnet5.5", thinking: "turbo" }), null);
+  assert.equal(normalizeModelChoice({ harness: "claude", model: "sonnet5.6", thinking: "turbo" }), null);
   assert.equal(normalizeModelChoice(null), null);
 
   // Two spaces keep independent choices; unsafe keys and malformed entries are ignored.
@@ -133,7 +133,7 @@ test("model choice normalization, defaults, and multi-space persistence", () => 
     "bad/remote": { harness: "agy", model: "neon", thinking: "low" },
     "sp-bad": { harness: "unknown", model: "x", thinking: "low" },
   };
-  Object.defineProperty(raw, "__proto__", { value: { harness: "claude", model: "opus5.5", thinking: "max" }, enumerable: true });
+  Object.defineProperty(raw, "__proto__", { value: { harness: "claude", model: "opus5.6", thinking: "max" }, enumerable: true });
   const clean = readModelMap(raw);
   assert.deepEqual(clean, { "sp-a": { harness: "pi", model: "astra", thinking: "high" } });
 
@@ -146,7 +146,7 @@ test("model choice normalization, defaults, and multi-space persistence", () => 
     "sp-a": { harness: "pi", model: "astra", thinking: "high" },
     "sp-b": { harness: "agy", model: "neon", thinking: "xhigh" },
   });
-  assert.equal(setModelChoice(updated, "remote/sp", { harness: "claude", model: "sonnet5.5", thinking: "low" }), null);
+  assert.equal(setModelChoice(updated, "remote/sp", { harness: "claude", model: "sonnet5.6", thinking: "low" }), null);
   assert.equal(setModelChoice(updated, "sp-a", { harness: "bad", model: "x", thinking: "low" }), null);
 });
 
@@ -249,27 +249,27 @@ test("buildModelPicker matches tableGroups, dims disallowed and leftOut rows, no
     stdout: sampleModelsJson({
       rows: [
         {
-          label: "table/claude/sonnet5.5",
-          name: "sonnet5.5",
+          label: "table/claude/sonnet5.6",
+          name: "sonnet5.6",
           harness: "claude",
           family: "claude",
           levels: ["low", "medium", "high", "xhigh", "max"],
           needs_level: false,
           account: "2",
           accounts: ["1", "2", "3"],
-          model: "claude-sonnet-5-5",
+          model: "claude-sonnet-5-6",
           problem: null,
         },
         {
-          label: "table/claude/opus5.5",
-          name: "opus5.5",
+          label: "table/claude/opus5.6",
+          name: "opus5.6",
           harness: "claude",
           family: "claude",
           levels: ["low", "medium", "high", "xhigh", "max"],
           needs_level: false,
           account: "2",
           accounts: ["1", "2", "3"],
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           problem: "Account 2 token expired",
         },
         {
@@ -351,6 +351,13 @@ test("buildModelPicker matches tableGroups, dims disallowed and leftOut rows, no
   const unknownPicker = buildModelPicker({ harness: "pi", model: "old-model", thinking: "medium" }, parsed);
   assert.ok(unknownPicker.savedMissing);
   assert.match(unknownPicker.savedMissing.reason, /not in the model table/i);
+
+  // A stored name of an earlier model table (sonnet5.5) stays shown, marked as missing, and does not launch.
+  const stored = modelChoiceFor({ sp: { harness: "claude", model: "sonnet5.5", thinking: "medium" } }, "sp");
+  const storedPicker = buildModelPicker(stored, parsed);
+  assert.equal(storedPicker.savedMissing.name, "sonnet5.5");
+  assert.match(storedPicker.savedMissing.reason, /not in the model table/i);
+  assert.equal(resolveModelLaunch(stored, parsed).ok, false);
 });
 
 test("resolveModelLaunch resolves claude multi/single account, pi provider prefix, agy <level>, and rejects disallowed choices", () => {
@@ -359,15 +366,15 @@ test("resolveModelLaunch resolves claude multi/single account, pi provider prefi
     stdout: sampleModelsJson({
       rows: [
         {
-          label: "table/claude/sonnet5.5",
-          name: "sonnet5.5",
+          label: "table/claude/sonnet5.6",
+          name: "sonnet5.6",
           harness: "claude",
           family: "claude",
           levels: ["low", "medium", "high", "xhigh", "max"],
           needs_level: false,
           account: "2",
           accounts: ["1", "2", "3"],
-          model: "claude-sonnet-5-5",
+          model: "claude-sonnet-5-6",
           problem: null,
         },
         {
@@ -391,7 +398,7 @@ test("resolveModelLaunch resolves claude multi/single account, pi provider prefi
           needs_level: false,
           account: "2",
           accounts: ["1", "2"],
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           problem: "Missing credentials",
         },
         {
@@ -425,12 +432,12 @@ test("resolveModelLaunch resolves claude multi/single account, pi provider prefi
   });
 
   // Multi-account claude -> launcher claude2
-  const claudeMulti = resolveModelLaunch({ harness: "claude", model: "sonnet5.5", thinking: "medium" }, parsed);
+  const claudeMulti = resolveModelLaunch({ harness: "claude", model: "sonnet5.6", thinking: "medium" }, parsed);
   assert.deepEqual(claudeMulti, {
     ok: true,
     harness: "claude",
-    name: "sonnet5.5",
-    model: "claude-sonnet-5-5",
+    name: "sonnet5.6",
+    model: "claude-sonnet-5-6",
     thinking: "medium",
     account: "2",
     launcher: "claude2",
@@ -514,7 +521,7 @@ test("buildModelPicker propagates loading during refresh and validateModelSelect
 
   // Selection refused while refresh is in flight.
   const duringRefresh = validateModelSelection(
-    { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+    { harness: "claude", model: "sonnet5.6", thinking: "medium" },
     refreshing,
   );
   assert.equal(duringRefresh.ok, false);
@@ -530,7 +537,7 @@ test("buildModelPicker propagates loading during refresh and validateModelSelect
 
   // Problem row refused.
   const problemSel = validateModelSelection(
-    { harness: "claude", model: "opus5.5", thinking: "medium" },
+    { harness: "claude", model: "opus5.6", thinking: "medium" },
     parsed,
   );
   assert.equal(problemSel.ok, false);

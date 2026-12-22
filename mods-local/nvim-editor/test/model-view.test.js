@@ -83,27 +83,27 @@ async function until(predicate, { timeoutMs = 1500, intervalMs = 5, label = "con
 function sampleTableStdout({ rows = null, leftOut = null } = {}) {
   const defaultRows = [
     {
-      label: "table/claude/sonnet5.5",
-      name: "sonnet5.5",
+      label: "table/claude/sonnet5.6",
+      name: "sonnet5.6",
       harness: "claude",
       family: "claude",
       levels: ["low", "medium", "high", "xhigh", "max"],
       needs_level: false,
       account: "1",
       accounts: ["1", "2", "3"],
-      model: "claude-sonnet-5-5",
+      model: "claude-sonnet-5-6",
       problem: null,
     },
     {
-      label: "table/claude/opus5.5",
-      name: "opus5.5",
+      label: "table/claude/opus5.6",
+      name: "opus5.6",
       harness: "claude",
       family: "claude",
       levels: ["low", "medium", "high", "xhigh", "max"],
       needs_level: false,
       account: "1",
       accounts: ["1", "2", "3"],
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
       problem: "Account 1 rate limited",
     },
     {
@@ -169,6 +169,7 @@ test("model button and overlay render groups, agy note, dimmed problem/leftOut, 
       export const v_flex = () => globalThis.__modelViewTest.makeElement("v_flex");
       export const Checkbox = { new: (id) => globalThis.__modelViewTest.makeElement("Checkbox", id) };
       export const Textarea = { new: () => globalThis.__modelViewTest.makeElement("Textarea") };
+      export const TextView = { markdown: (id, text) => { const e = globalThis.__modelViewTest.makeElement("TextView", id); e.child(text); return e; } };
       export const TextareaState = { new: () => ({ value: () => "", set_value: () => {}, set_soft_wrap: () => {}, on: () => {}, release: () => {} }) };
     `,
     herdr: `
@@ -221,7 +222,7 @@ test("model button and overlay render groups, agy note, dimmed problem/leftOut, 
       queue: { items: [], paused: false, reason: null },
       snippets: { loaded: true, error: null, items: [] },
       model: {
-        choice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+        choice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
         caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
         machineModels: parsedModels,
       },
@@ -253,7 +254,7 @@ test("model button and overlay render groups, agy note, dimmed problem/leftOut, 
     const sideTree = side.render(sideCopy);
     const chip = findById(sideTree, "editor-model-chip");
     assert.ok(chip);
-    assert.ok(collectStrings(chip).includes("sonnet5.5 · medium ▾"));
+    assert.ok(collectStrings(chip).includes("sonnet5.6 · medium ▾"));
     assert.equal(typeof chip.handlers.get("on_click"), "function");
     chip.handlers.get("on_click")({ bounds: { x: 400, y: 120, width: 140, height: 24 } }, makeCx());
     assert.equal(state.openedOverlays.length, 1);
@@ -291,7 +292,7 @@ test("model button and overlay render groups, agy note, dimmed problem/leftOut, 
     assert.ok(findById(tree, "editor-model-family-codex"));
     assert.ok(findById(tree, "editor-model-family-antigravity"));
 
-    const opusRow = findById(tree, "editor-model-row-claude-opus5.5");
+    const opusRow = findById(tree, "editor-model-row-claude-opus5.6");
     assert.ok(opusRow);
     assert.equal(opusRow.cursor, "not-allowed");
     assert.equal(opusRow.handlers.has("on_click"), false);
@@ -329,7 +330,7 @@ test("model button and overlay render groups, agy note, dimmed problem/leftOut, 
     assert.ok(refreshBtn);
     assert.equal(refreshBtn.handlers.has("on_click"), false);
     assert.ok(collectStrings(refreshBtn).includes("Refreshing…"));
-    assert.equal(findById(refreshingTree, "editor-model-row-claude-sonnet5.5").handlers.has("on_click"), false);
+    assert.equal(findById(refreshingTree, "editor-model-row-claude-sonnet5.6").handlers.has("on_click"), false);
     assert.equal(findById(refreshingTree, "editor-model-level-pi-astra-high").handlers.has("on_click"), false);
 
     // 4c. Rejected selection keeps overlay open and displays the rejection error cleanly.
@@ -381,7 +382,7 @@ test("model button and overlay render groups, agy note, dimmed problem/leftOut, 
     assert.equal(disabledRefreshBtn.handlers.has("on_click"), false);
     assert.equal(disabledRefreshBtn.cursor, "default");
     assert.equal(disabledRefreshBtn.opacity, 0.6);
-    assert.equal(findById(duringSelectTree, "editor-model-row-claude-sonnet5.5").handlers.has("on_click"), false);
+    assert.equal(findById(duringSelectTree, "editor-model-row-claude-sonnet5.6").handlers.has("on_click"), false);
     assert.equal(findById(duringSelectTree, "editor-model-level-pi-astra-high").handlers.has("on_click"), false);
 
     // Invoking a stale onRefresh handler while selecting is also ignored.
@@ -423,7 +424,7 @@ test("model button and overlay render groups, agy note, dimmed problem/leftOut, 
     const statusBanner = findById(missingTree, "editor-model-status");
     assert.ok(statusBanner);
     assert.ok(collectStrings(statusBanner).some((s) => s.includes("herdr-role-set not found")));
-    assert.ok(collectStrings(findById(side.render(sideCopy), "editor-model-chip")).includes("sonnet5.5 · medium ▾"));
+    assert.ok(collectStrings(findById(side.render(sideCopy), "editor-model-chip")).includes("sonnet5.6 · medium ▾"));
 
     // 6. Pill look renders cleanly too.
     state.themeName = "claude-dark";
@@ -515,6 +516,7 @@ test("sync controller deduplicates --models single-flight, skips remote spaces, 
       export const run = () => null;
       export const runResult = async () => ({ ok: true });
       export const setShared = (k, v) => s().setShared(k, v);
+      export const settings = () => ({});
       export const shared = (k) => s().shared(k);
       export const spaces = () => s().spaces();
       export const terminals = () => [];
@@ -633,7 +635,7 @@ test("sync controller deduplicates --models single-flight, skips remote spaces, 
     type: "select",
     spaceKey: key1,
     harness: "claude",
-    model: "sonnet5.5",
+    model: "sonnet5.6",
     thinking: "low",
   });
   assert.equal(duringRefreshSel.ok, false);
@@ -673,7 +675,7 @@ test("sync controller deduplicates --models single-flight, skips remote spaces, 
 
   activeSpace = "sp2";
   sync.render(run1.copy, run1.cx);
-  assert.deepEqual(store.current().model.choice, { harness: "claude", model: "sonnet5.5", thinking: "medium" });
+  assert.deepEqual(store.current().model.choice, { harness: "claude", model: "sonnet5.6", thinking: "medium" });
 
   const sel2 = await store.controller().model({
     type: "select",
@@ -694,7 +696,7 @@ test("sync controller deduplicates --models single-flight, skips remote spaces, 
   const remoteSelect = await store.controller().model({
     type: "select",
     harness: "claude",
-    model: "sonnet5.5",
+    model: "sonnet5.6",
     thinking: "low",
   });
   assert.equal(remoteSelect.ok, false);
@@ -794,6 +796,7 @@ test("sync controller shares in-flight --models across controller close and repl
       export const run = () => null;
       export const runResult = async () => ({ ok: true });
       export const setShared = (k, v) => s().setShared(k, v);
+      export const settings = () => ({});
       export const shared = (k) => s().shared(k);
       export const spaces = () => s().spaces();
       export const terminals = () => [];

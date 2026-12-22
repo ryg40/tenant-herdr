@@ -6,6 +6,8 @@
 --   state.lua    writes the state file that the app draws from
 --   rpc.lua      runs the commands of the app
 --   chrome.lua   turns off the bars of the grid that the app draws itself
+--   footer.lua   the row of key hints that chrome.lua shows instead
+--   copy.lua     copies a mouse selection to the clipboard
 --   session.lua  keeps the open files of the space over a restart
 --   scratch.lua  opens and autosaves the space's scratch page, and keeps Neovim alive on :q
 --   marks.lua, pickr.lua, prompt.lua   the marks and the send keys; each may have setup(editor)
@@ -100,7 +102,9 @@ function M.setup()
   for _, name in ipairs({ "marks", "pickr", "prompt" }) do start(name, M) end
 
   local ok, given = pcall(vim.json.decode, vim.env.TENANT_EDITOR_FEATURES or "")
-  M.set_features(ok and type(given) == "table" and given or {})
+  given = ok and type(given) == "table" and given or {}
+  if given.copy_on_select ~= false then start("copy") end
+  M.set_features(given)
 end
 
 return M

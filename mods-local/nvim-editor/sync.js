@@ -8,7 +8,7 @@
 // Only a click on Restart editor can ask an outdated editor to quit. Hiding it never does.
 import { div } from "gpui-kit";
 import {
-  appHome, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, readTextFile, run, runResult, setShared, shared,
+  appHome, exec, focused, hc, home, layout, machines, nextCommand, notify, panes, readTextFile, run, runResult, setShared, settings, shared,
   spaces, terminals, watchFolder, writeTextFile,
 } from "herdr";
 import { coordinatorOf } from "../_lib/coordinator.js";
@@ -1304,7 +1304,7 @@ class Controller {
         if (!features.enabled) return null;
         const scratch = await this.resolveScratch(space, key);
         const host = { execFn: exec, hcFn: hc, rpc: this.rpc, enabled: () => this.prepared() };
-        const startedAddress = await startEditor(host, { paths, space, folder: this.folderOf(space), nvim, features, scratch });
+        const startedAddress = await startEditor(host, { paths, space, folder: this.folderOf(space), nvim, features: { ...features, copy_on_select: settings().copy_on_select !== false }, scratch });
         if (!startedAddress) return null;
         this.scratchHide.set(key, { address: startedAddress, hide: 0 });
         this.states.delete(key);

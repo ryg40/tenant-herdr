@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Run one command under the heavy-job lock shared with tenant-pi.
+
+Off Linux, a helper that left the process group of the command can stay after an interrupt.
+"""
+import fcntl
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+INTERRUPTS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def acquire(lock, holder):
+    deadline = time.monotonic() + 1800
+    report = 0
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            now = time.monotonic()
+            if now >= report:
+                try:
+                    details = holder.read_text(encoding="utf-8").strip()
+                except (OSError, UnicodeError):
+                    details = ""
+                print(f"last recorded holder: {details or 'not known'}", file=sys.stderr, flush=True)
+                report = now + 300
+            if now >= deadline:
+                raise TimeoutError(f"timed out waiting for {lock.name}") from None
+            time.sleep(min(1, deadline - now))
+
+
+def record(holder, command):
+    start = datetime.now(timezone.utc).isoformat()
+    quoted = shlex.join(command).replace("\n", r"\n").replace("\r", r"\r")
+    with tempfile.NamedTemporaryFile("w", dir=holder.parent, encoding="utf-8", delete=False) as temp:
+        try:
+            temp.write(f"repository=herdr-app command={quoted} pid={os.getpid()} start={start}\n")
+            temp.flush()
+            os.replace(temp.name, holder)
+        except BaseException:
+            Path(temp.name).unlink(missing_ok=True)
+            raise
+
+
+def wait_for_load():
+    deadline = time.monotonic() + 1200
+    while (load := os.getloadavg()[0]) >= 8:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(f"Starting after 1200s at one-minute load {load}", file=sys.stderr, flush=True)
+            return
+        time.sleep(min(10, remaining))
+
+
+def adopt_helpers():
+    # Linux can give us orphaned helpers, even if a driver dies before
+    # cleaning up a separate session (e.g. Node under test-mods on SIGTERM).
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+
+
+def adopted():
+    """The unreaped children of this wrapper: on Linux, also the orphans of the command."""
+    me = os.getpid()
+    files = list(Path(f"/proc/{me}/task").glob("*/children"))
+    pids = set()
+    if files:
+        for path in files:
+            try:
+                pids.update(int(pid) for pid in path.read_text().split())
+            except OSError:
+                pass  # The thread ended.
+        return pids
+    # A kernel without CONFIG_PROC_CHILDREN: find the children by their parent PID.
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue  # The process ended.
+        if int(fields[1]) == me:
+            pids.add(int(stat.parent.name))
+    return pids
+
+
+def describe(pid):
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]
+        line = shlex.join(arg.decode(errors="replace") for arg in argv)
+        if not line:
+            line = "[" + Path(f"/proc/{pid}/comm").read_text().strip() + "]"
+    except OSError:
+        line = "[ended]"
+    return f"{pid} {line[:200]}"
+
+
+def signal_each(pids, signum):
+    own = os.getpgrp()
+    for pid in pids:
+        try:
+            # The helpers of a leftover often share its group: they get the signal too.
+            # A child stays ours until we reap it, so its PID cannot be reused here.
+            group = os.getpgid(pid)
+            if group != own:
+                os.killpg(group, signum)
+            os.kill(pid, signum)
+        except (ProcessLookupError, PermissionError):
+            pass  # It ended or changed user. The loop still reaps it.
+
+
+def reap_leftovers(child, signals):
+    """Reap what the ended command left. Report it, or stop it after an interrupt."""
+    report = time.monotonic() + 10
+    deadline = None
+    sent = 0
+    while True:
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return child.returncode
+        now = time.monotonic()
+        if sent < len(signals):
+            # Each interrupt goes to each leftover, not only to the first group.
+            signal_each(adopted(), signals[-1])
+            sent = len(signals)
+            if deadline is None:
+                deadline = now + 10
+        elif deadline is not None and now >= deadline:
+            signal_each(adopted(), signal.SIGKILL)
+        elif deadline is None and now >= report:
+            leftovers = "; ".join(describe(pid) for pid in sorted(adopted()))
+            print("heavy-job: the command ended; the lock stays held while these processes run "
+                  f"(Ctrl-C or SIGTERM stops them): {leftovers}", file=sys.stderr, flush=True)
+            report = now + 60
+        time.sleep(0.1)
+
+
+def wait_for_job(child, signals):
+    if sys.platform != "linux":
+        # Without subreaping, the group can outlive our only child.
+        code = child.wait()
+        while True:
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                return code
+            except PermissionError:
+                pass  # The group still exists.
+            time.sleep(0.1)
+
+    # Reap helpers as they exit, not just after the driver finishes.
+    while child.returncode is None:
+        pid, status = os.wait()
+        if pid == child.pid:
+            child.returncode = os.waitstatus_to_exitcode(status)
+    return reap_leftovers(child, signals)
+
+
+def run_job(command, lock_fd):
+    if sys.platform == "linux":
+        adopt_helpers()
+    child = None
+    pending = set()
+    # Each interrupt of the wrapper. After the command ends, Linux sends them to its leftovers.
+    signals = []
+
+    def forward(signum, frame):
+        signals.append(signum)
+        if child is None:
+            # Defer during Popen without passing a blocked signal mask to exec.
+            pending.add(signum)
+        elif child.returncode is None:
+            try:
+                os.killpg(child.pid, signum)
+            except (ProcessLookupError, PermissionError):
+                pass  # Even if the group exited or changed user, still wait.
+
+    for sig in INTERRUPTS:
+        signal.signal(sig, forward)
+    # The child keeps the lock if SIGKILL stops this wrapper.
+    with subprocess.Popen(command, start_new_session=True, pass_fds=(lock_fd,)) as child:
+        for sig in pending:
+            forward(sig, None)
+        return wait_for_job(child, signals)
+
+
+def interrupt(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def main(command):
+    if not command:
+        print("usage: scripts/heavy-job COMMAND [ARG ...]", file=sys.stderr)
+        return 2
+    path = Path.home() / ".cache/heavy-jobs/heavy.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    holder = path.with_suffix(".holder")
+    with path.open("a") as lock:
+        acquire(lock, holder)
+        try:
+            record(holder, command)
+            wait_for_load()
+            code = run_job(command, lock.fileno())
+            return code if code >= 0 else 128 - code
+        finally:
+            holder.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    for sig in INTERRUPTS:
+        signal.signal(sig, interrupt)
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except OSError as error:
+        print(f"heavy-job: {error}", file=sys.stderr)
+        sys.exit(1)

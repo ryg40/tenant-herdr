@@ -37,7 +37,7 @@ function store(initial = {}) {
 
 const OLD_A = { roles: { coordinator: { model: "claude/opus", thinking: "high" } } };
 const OLD_B = { roles: { worker: { model: "codex/astra" }, reviewer: { model: "agy/neon", thinking: "low" } } };
-const TABLE_A = { coordinator: { model: "table/claude/opus5.5", thinking: "xhigh" }, worker: { model: "codex/sol" } };
+const TABLE_A = { coordinator: { model: "table/claude/opus5.6", thinking: "xhigh" }, worker: { model: "codex/sol" } };
 const TABLE_B = { reviewer: { model: "table/pi/astra" }, reviewer2: { model: "table/agy/neon", thinking: "high" } };
 
 // The v1 reader of an earlier window: the old key only, table labels are not valid.

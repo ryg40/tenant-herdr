@@ -321,8 +321,8 @@ export function shortModelLabel(model) {
   // A table label shows its row name, as on the tile; the tooltip keeps the full label.
   const table = tableLabelParts(model);
   if (table) return table.name;
-  // agy/* and google/neon share short names with other providers (claude/*, agy/neon) and start different harnesses: keep the provider.
-  if (model.startsWith("agy/") || model === "google/neon") return model;
+  // Google and agy share model names but start different harnesses. Keep both prefixes.
+  if (model.startsWith("agy/") || model.startsWith("google/")) return model;
   const slash = model.indexOf("/");
   return slash >= 0 ? model.slice(slash + 1) : model;
 }

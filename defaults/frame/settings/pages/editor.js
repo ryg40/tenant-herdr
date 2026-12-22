@@ -11,6 +11,7 @@ const EDITOR_SWITCHES = [
   ["pickr", true, "Pickr block selection", "Select whole blocks of text for comments."],
   ["queue", true, "Send queue", "Send one queued message when the coordinator stops."],
   ["lazyvim", true, "LazyVim base", "Use LazyVim at startup if you installed it."],
+  ["wrap", true, "Word wrap", "Wrap long lines at word boundaries and keep the indent. Applies to editors that start after the change."],
 ];
 
 function editorFeatures() {

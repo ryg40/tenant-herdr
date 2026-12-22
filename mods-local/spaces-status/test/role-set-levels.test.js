@@ -39,7 +39,9 @@ test("the offered levels are low to xhigh, and Claude choices also max", () => {
     "codex/luna": ["Any", "low", "medium", "high", "xhigh"],
     "codex/terra": ["Any", "low", "medium", "high", "xhigh"],
     "google/neon": ["Any", "low", "medium", "high", "xhigh"],
+    "google/helium": ["Any", "low", "medium", "high", "xhigh"],
     "agy/neon": ["Any", "low", "medium", "high", "xhigh"],
+    "agy/helium": ["Any", "low", "medium", "high", "xhigh"],
     "agy/opus": ["Any", "low", "medium", "high"],
     "agy/sonnet": ["Any", "low", "medium", "high"],
   };
@@ -59,7 +61,7 @@ test("table rows offer low to xhigh of their levels; a row of the family claude 
   const mm = machineModelsWith(tableField({
     rows: [
       tableRow(),
-      tableRow({ label: "table/claude/opus5.5", name: "opus5.5", harness: "claude", family: "claude", levels: ["low", "medium", "high", "xhigh", "max"], accounts: ["1", "2", "3"], model: "claude-opus-5-5" }),
+      tableRow({ label: "table/claude/opus5.6", name: "opus5.6", harness: "claude", family: "claude", levels: ["low", "medium", "high", "xhigh", "max"], accounts: ["1", "2", "3"], model: "claude-opus-5-6" }),
       tableRow({ label: "table/claude/haiku5.5", name: "haiku5.5", harness: "claude", family: "claude", levels: ["low", "medium", "high"], accounts: ["1", "2", "3"], model: "claude-haiku-5-5" }),
       tableRow({ label: "table/agy/agy-opus5.5", name: "agy-opus5.5", harness: "agy", family: "antigravity", levels: ["low", "medium", "high", "max"], needs_level: true, account: "antigravity", accounts: ["antigravity"], model: "claude-opus-5-5-<level>" }),
       tableRow({ label: "table/agy/neon", name: "neon", harness: "agy", family: "antigravity", levels: ["low", "medium", "high", "xhigh"], needs_level: true, account: "antigravity", accounts: ["antigravity"], model: "gemini-4-neon-<level>" }),
@@ -69,13 +71,13 @@ test("table rows offer low to xhigh of their levels; a row of the family claude 
     labels: {},
   }));
   assert.deepEqual(offeredLevelsFor("table/pi/astra", mm), ["Any", "low", "medium", "high", "xhigh"]);
-  assert.deepEqual(offeredLevelsFor("table/claude/opus5.5", mm), ["Any", "low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(offeredLevelsFor("table/claude/opus5.6", mm), ["Any", "low", "medium", "high", "xhigh", "max"]);
   assert.deepEqual(offeredLevelsFor("table/claude/haiku5.5", mm), ["Any", "low", "medium", "high"]);
   assert.deepEqual(offeredLevelsFor("table/agy/agy-opus5.5", mm), ["low", "medium", "high"]);
   assert.deepEqual(offeredLevelsFor("table/agy/neon", mm), ["low", "medium", "high", "xhigh"]);
   assert.deepEqual(offeredLevelsFor("table/pi/edge", mm), ["Any"]);
   assert.deepEqual(offeredLevelsFor("table/agy/edge", mm), []);
-  assert.equal(isOfferedLevel("table/claude/opus5.5", "max", mm), true);
+  assert.equal(isOfferedLevel("table/claude/opus5.6", "max", mm), true);
   assert.equal(isOfferedLevel("table/agy/agy-opus5.5", "max", mm), false);
 });
 

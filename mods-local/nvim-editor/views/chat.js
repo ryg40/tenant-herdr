@@ -4,8 +4,9 @@
 // newline, and acts exclusively through `copy.chat(action)`.
 import { div } from "gpui-kit";
 import { OUTDATED_NOTICE } from "../store.js";
-import { v_flex, h_flex, Textarea, TextareaState } from "gpui-base";
+import { v_flex, h_flex, Textarea, TextareaState, TextView } from "gpui-base";
 import { HAIRLINE_SHAPES as S } from "../../_lib/look.js";
+import { hexColor, imagesAsLinks, literalMarkdown, openExternalUrl } from "../../_lib/markdown.js";
 import { DEFAULT_MODEL_CHOICE } from "../../_lib/editor/model-choice.js";
 import {
   CHAT_COMPOSER_KEY_BINDINGS,
@@ -223,6 +224,20 @@ function submitComposer(copy, own, editor, ui, cx) {
     });
 }
 
+// The text of a message: the mouse selects it, and the copy key of the app copies it.
+function messageText(id, markdown, { t, hairline }) {
+  const size = hairline ? S.fontSize.small : 11.5;
+  return TextView.markdown(id, markdown, {
+    foreground: hexColor(t.foreground), muted_foreground: hexColor(t.muted), link: hexColor(t.ansi4),
+    heading_color: hexColor(t.foreground), border: hexColor(t.border), code_background: hexColor(t.canvas),
+    inline_code_background: hexColor(t.raised), code_block_radius: hairline ? S.radius.chip : 6,
+    heading_sizes: Array(6).fill(size), code_text_size: size, paragraph_gap: 6,
+  })
+    .w_full().min_w(0).text_size(size).line_height(1.4).text_color(t.foreground)
+    .selectable(true)
+    .on_link_click((url, cx) => openExternalUrl(url, cx));
+}
+
 function renderDiffBox(msg, { t, mono, hairline }) {
   const diff = msg.diff;
   if (!diff || !Array.isArray(diff.lines) || diff.lines.length === 0) return null;
@@ -280,10 +295,7 @@ function renderUserMessage(msg, { t, mono, hairline, ui }) {
         .bg(ui.alpha(t.accent, hairline ? "18" : "24"))
         .border_1().border_color(ui.alpha(t.accent, "55"))
         .child(
-          div().w_full().min_w(0).whitespace_normal()
-            .text_size(hairline ? S.fontSize.small : 11.5).line_height(1.38)
-            .text_color(t.foreground)
-            .child(msg.text || ""),
+          messageText(`editor-chat-text-${msg.id}`, literalMarkdown(msg.text), { t, hairline }),
         )
         .when(Boolean(snippetBadge), (el) => el.child(
           div().w_full().min_w(0).font_family(mono)
@@ -342,10 +354,7 @@ function renderAssistantMessage(msg, { copy, own, t, mono, hairline, editor, ui,
             .child(statusLine),
         ))
         .when(Boolean(msg.text) && msg.text !== msg.refusalReason, (el) => el.child(
-          div().w_full().min_w(0).whitespace_normal()
-            .text_size(hairline ? S.fontSize.small : 11.5).line_height(1.4)
-            .text_color(t.foreground)
-            .child(msg.text),
+          messageText(`editor-chat-text-${msg.id}`, imagesAsLinks(msg.text), { t, hairline }),
         ))
         .when(Boolean(noticeText), (el) => el.child(
           div().id(`editor-chat-notice-${msg.id}`).w_full().min_w(0).whitespace_normal()

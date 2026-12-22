@@ -53,7 +53,7 @@ const SUPPORTED_HARNESS_SET = new Set(SUPPORTED_HARNESSES);
 /** Default per-space model choice when unset or invalid. */
 export const DEFAULT_MODEL_CHOICE = Object.freeze({
   harness: "claude",
-  model: "sonnet5.5",
+  model: "sonnet5.6",
   thinking: "medium",
 });
 

@@ -2,8 +2,15 @@
 """Run the tests of the local mods in mods-local/, and check each mod in a temporary copy.
 
     scripts/test-mods [--unit] [--check] [--bin PATH]
+    scripts/test-mods --lower-waits
 
---unit   Runs the Node tests of each folder of mods-local/ (also _lib/): every *.test.js file
+--unit   First runs the ratchet of the fixed-time waits (a sleep or a timer with a set delay;
+         the exact rule is beside WAITS below): no counted test file may have more of them than
+         its count in mods-local/TEST-WAITS.json, and a file with no entry may have none. A failure
+         names the file, its count and its baseline, and fails the run. A line with the comment
+         `// fixed-wait: <reason>` (or `# fixed-wait: <reason>`) does not count. When neither the
+         baseline nor a counted wait exists (a small test tree), the ratchet is skipped.
+         Then it runs the Node tests of each folder of mods-local/ (also _lib/): every *.test.js file
          at any depth of the folder, outside node_modules. One generated entry module imports
          them all, and Node's module cache loads each file one time, also when test files
          import each other, so each test runs one time. A stub hc exits 1 unless a test puts
@@ -20,12 +27,17 @@
 --bin    The herdr-app binary of --check. On a Mac, look for Herdr or herdr-app in
          ~/Applications/Herdr.app/Contents/MacOS/ first. Otherwise use
          ~/.local/share/herdr-app-fork/herdr-app.
+--lower-waits  Writes mods-local/TEST-WAITS.json again with each count lowered to the count of
+         the tree, after a wait is removed, and runs nothing else. It never raises a count and
+         never adds a file: a new wait needs the marker, or a hand edit of the baseline that the
+         review sees.
 
 With neither --unit nor --check, both run. Each run has a scratch HOME and TMPDIR, removed at
 the end. Exit status: 0 when everything passes, 1 when a test or a check fails, 2 when the
 command cannot run (a bad argument, no binary, no node).
 """
 import argparse
+import json
 import os
 import re
 import shutil
@@ -40,6 +52,26 @@ MODS = ROOT / "mods-local"
 # The upgrade guard of the local copies of shipped mods and its record, run by --unit.
 GUARD = ROOT / "scripts/check-upstream-forks.mjs"
 RECORD = MODS / "UPSTREAM-BASES.json"
+# The ratchet of the fixed-time waits of the mod tests, run first by --unit. The baseline maps the
+# path of a counted file below mods-local/ to its count. A fixed-time wait is a line of a counted
+# file that holds one of these:
+#   - a call of setTimeout, sleep, delay or Atomics.wait: the name, then "(", any receiver
+#     (time.sleep of a Python fake in a string too). The call does not count when its last argument
+#     is the literal 0: that is one turn of the event loop, not a time. A call that does not close
+#     on its line counts. setImmediate, setInterval and condition waits (vim.wait, h.wait) do not.
+#   - a shell `sleep N` (N a number other than 0, also with a unit suffix s, m, h or d or with a
+#     leading dot: 5s, .5, 1.5m), for example in the script of a fake program.
+# A line counts one time, also with two waits. A comment line (it starts with //, /*, "* " or "# ")
+# does not count. A line with the marker "// fixed-wait: <reason>" or "# fixed-wait: <reason>"
+# does not count; a marker whose reason has no letter or digit is no marker.
+# Counted files: the *.test.js files of test_files() and the other .js and .mjs files below a
+# test/ folder of a mod (test helpers), outside node_modules.
+WAITS = MODS / "TEST-WAITS.json"
+WAIT_CALL = re.compile(r"\b(?:setTimeout|sleep|delay|Atomics\.wait)\(")
+SHELL_SLEEP = re.compile(r"\bsleep\s+(\d*\.?\d+)[smhd]?\b")
+WAIT_MARKER = re.compile(r"(?://|#)\s*fixed-wait:[^\n]*?[A-Za-z0-9]")
+COMMENT_LINE = re.compile(r"\s*(?://|/\*|\*(?:\s|$)|#(?:\s|$))")
+ZERO = re.compile(r"0+(?:\.0*)?")
 # The summary lines of the spec reporter, for example "ℹ tests 90", after the color codes go.
 SUMMARY = re.compile(r"^\S+ (tests|pass|fail) (\d+)\s*$", re.M)
 COLOR = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -47,6 +79,18 @@ COUNTS = ("tests", "pass", "fail")
 # Without these the scratch HOME decides where the app, Mesa's shader cache and the tests write.
 UNSET = ("HERDR_APP_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
          "MESA_SHADER_CACHE_DIR", "MESA_GLSL_CACHE_DIR")
+
+
+class Stopped(BaseException):
+    """SIGTERM or SIGHUP. It stops the run as Ctrl-C does."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def stopped(signum, frame):
+    raise Stopped(signum)
 
 
 def scratch_env(base):
@@ -71,9 +115,131 @@ def test_files(folder):
     return sorted(p for p in folder.rglob("*.test.js") if "node_modules" not in p.relative_to(folder).parts)
 
 
+def last_argument(line, start):
+    """The last argument of the call whose "(" is at start, or None when the call does not close on the line."""
+    depth, quote, begin, last = 0, None, start + 1, ""
+    i = start + 1
+    while i < len(line):
+        char = line[i]
+        if quote:
+            if char == "\\":
+                i += 1
+            elif char == quote:
+                quote = None
+        elif char in "'\"`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}" and depth:
+            depth -= 1
+        elif char in ",)" and not depth:
+            last = line[begin:i].strip() or last
+            if char == ")":
+                return last
+            begin = i + 1
+        i += 1
+    return None
+
+
+def is_wait(line):
+    if COMMENT_LINE.match(line) or WAIT_MARKER.search(line):
+        return False
+    for call in WAIT_CALL.finditer(line):
+        argument = last_argument(line, call.end() - 1)
+        if argument is None or not ZERO.fullmatch(argument):
+            return True
+    return any(float(match.group(1)) for match in SHELL_SLEEP.finditer(line))
+
+
+def counted_files():
+    files = set()
+    for folder in folders(MODS):
+        files.update(test_files(folder))
+        for path in folder.rglob("*"):
+            parts = path.relative_to(folder).parts
+            if path.suffix in (".js", ".mjs") and "test" in parts[:-1] and "node_modules" not in parts and path.is_file():
+                files.add(path)
+    return sorted(files)
+
+
+def count_waits():
+    """The count of fixed-time waits of each counted file that has one, by its path below mods-local/."""
+    counts = {}
+    for path in counted_files():
+        count = sum(map(is_wait, path.read_text(encoding="utf-8", errors="replace").splitlines()))
+        if count:
+            counts[path.relative_to(MODS).as_posix()] = count
+    return counts
+
+
+def read_waits():
+    """The baseline, or a reason why it cannot be read."""
+    if not WAITS.is_file():
+        return None, "mods-local/TEST-WAITS.json is no plain file"
+    try:
+        baseline = json.loads(WAITS.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        return None, f"mods-local/TEST-WAITS.json cannot be read: {error}"
+    if not isinstance(baseline, dict) or not all(
+            isinstance(key, str) and type(value) is int and value >= 0 for key, value in baseline.items()):
+        return None, "mods-local/TEST-WAITS.json must map each file path to a count (an integer, 0 or more)"
+    return baseline, None
+
+
+def waits_check():
+    """The ratchet: a list of failure lines, empty when it passes or is skipped."""
+    counts = count_waits()
+    if not present(WAITS):
+        # A real checkout has the baseline. A missing one must fail there, not pass in silence.
+        return [f"mods-local/TEST-WAITS.json is missing, and {len(counts)} test files hold fixed-time waits"] if counts else []
+    baseline, problem = read_waits()
+    if problem:
+        return [problem]
+    over = [f"{path}: {count} fixed-time wait{'' if count == 1 else 's'}, "
+            f"baseline {baseline[path] if path in baseline else 'none (no entry)'}"
+            for path, count in sorted(counts.items()) if count > baseline.get(path, 0)]
+    if over:
+        return over + ["remove the new waits, or mark a reviewed one with `// fixed-wait: <reason>` on its line"]
+    lower = sorted(path for path, count in baseline.items() if counts.get(path, 0) < count)
+    print(f"ok   test-waits: {sum(counts.values())} fixed-time waits in {len(counts)} files, none above the baseline")
+    if lower:
+        print(f"--   test-waits: {len(lower)} files below their baseline; scripts/test-mods --lower-waits lowers it")
+    return []
+
+
+def lower_waits():
+    """Writes the baseline again with the counts of the tree where they are lower. It never raises a count."""
+    if not present(WAITS):
+        stop("no mods-local/TEST-WAITS.json to lower")
+    baseline, problem = read_waits()
+    if problem:
+        stop(problem)
+    counts = count_waits()
+    lowered = {path: min(count, counts.get(path, 0)) for path, count in sorted(baseline.items())}
+    lowered = {path: count for path, count in lowered.items() if count}
+    for path, count in sorted(baseline.items()):
+        if lowered.get(path, 0) != count:
+            print(f"lowered {path}: {count} -> {lowered.get(path, 0)}")
+    for path, count in sorted(counts.items()):
+        if count > baseline.get(path, 0):
+            print(f"kept {path}: {count} fixed-time waits stay above the baseline {baseline.get(path, 0)}")
+    if lowered != baseline:
+        temporary = WAITS.with_name(WAITS.name + ".tmp")
+        temporary.write_text(json.dumps(lowered, indent=2) + "\n", encoding="utf-8")
+        os.replace(temporary, WAITS)
+    print(f"test-waits: baseline {sum(baseline.values())} -> {sum(lowered.values())}")
+    return 0
+
+
 def unit(scratch, timeout=None):
     totals = {key: 0 for key in COUNTS}
     failed, unknown = [], []
+    problems = waits_check()
+    if problems:
+        failed.append("test-waits")
+        print("FAIL test-waits: " + problems[0])
+        for line in problems[1:]:
+            print("     " + line)
     for folder in folders(MODS):
         name = folder.name
         paths = test_files(folder)
@@ -98,7 +264,7 @@ def unit(scratch, timeout=None):
                               text=True, start_new_session=True) as child:
             try:
                 output, _ = child.communicate(timeout=limit)
-            except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, Stopped) as exc:
                 try:
                     if hasattr(os, "killpg"):
                         os.killpg(child.pid, signal.SIGKILL)
@@ -106,11 +272,16 @@ def unit(scratch, timeout=None):
                         child.kill()
                 except ProcessLookupError:
                     pass
-                if isinstance(exc, KeyboardInterrupt):
+                if not isinstance(exc, subprocess.TimeoutExpired):
                     raise
                 failed.append(name)
                 unknown.append(name)
-                print(f"FAIL {name}: timed out after {limit} seconds", flush=True)
+                try:
+                    load = f"{os.getloadavg()[0]:.2f}"
+                except (AttributeError, OSError):
+                    load = "unavailable"
+                print(f"{name} (limit {limit} seconds, 1-minute load average {load}): "
+                      "timed out, counts unknown; run again at low load", flush=True)
                 if exc.output:
                     print((exc.output.decode(errors="replace") if isinstance(exc.output, bytes) else exc.output).rstrip())
                 continue
@@ -207,7 +378,13 @@ def main():
     parser.add_argument("--unit", action="store_true", help="run the Node tests of each mod one time")
     parser.add_argument("--check", action="store_true", help="run herdr-app check on a temporary copy of each mod")
     parser.add_argument("--bin", metavar="PATH", help="the herdr-app binary of --check")
+    parser.add_argument("--lower-waits", action="store_true",
+                        help="lower the counts of mods-local/TEST-WAITS.json to the tree, never raise one, and run nothing else")
     args = parser.parse_args()
+    if args.lower_waits:
+        if args.unit or args.check or args.bin:
+            stop("--lower-waits goes alone")
+        return lower_waits()
     run_unit = args.unit or not args.check
     run_check = args.check or not args.unit
     binary = binary_of(args.bin) if run_check else None
@@ -228,4 +405,11 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Without a handler, SIGTERM and SIGHUP end this script before it stops the node group.
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stopped)
+    try:
+        sys.exit(main())
+    except Stopped as stop:
+        sys.exit(128 + stop.signum)

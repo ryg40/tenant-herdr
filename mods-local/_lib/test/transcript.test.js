@@ -46,7 +46,7 @@ test("tool calls track running, ok, error, output text, ANSI stripping, and dura
       effort: "high",
       message: {
         id: "msg_a",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         role: "assistant",
         stop_reason: "tool_use",
         usage: { input_tokens: 100, cache_read_input_tokens: 900, cache_creation_input_tokens: 500, output_tokens: 50 },
@@ -82,7 +82,7 @@ test("tool calls track running, ok, error, output text, ANSI stripping, and dura
   assert.equal(item.durationMs, 1400);
   assert.equal(formatToolDuration(item.durationMs), "Took 1.4s");
   assert.equal(parser.thinkingLevel, "high");
-  assert.equal(parser.model, "claude-opus-5-5");
+  assert.equal(parser.model, "claude-opus-5-6");
 });
 
 test("Claude multi-line streaming message deduplicates usage and keeps chronological items", () => {

@@ -61,7 +61,7 @@ function table(overrides = {}) {
 
 test("table labels have the form table/<harness>/<name> and nothing else", () => {
   assert.equal(isTableLabel("table/pi/astra"), true);
-  assert.equal(isTableLabel("table/claude/opus5.5"), true);
+  assert.equal(isTableLabel("table/claude/opus5.6"), true);
   assert.deepEqual(tableLabelParts("table/agy/agy-sonnet5.5"), { harness: "agy", name: "agy-sonnet5.5" });
   for (const bad of ["codex/astra", "table/pi", "table//astra", "table/Pi/astra", "table/pi/as tra", "table/pi/a/b", `table/pi/${"a".repeat(65)}`, "table/1pi/astra", null, 7]) {
     assert.equal(isTableLabel(bad), false, String(bad));

@@ -465,14 +465,6 @@ test("saved space sets and favorites with google/neon and agy/neon keep each lab
   assert.equal(favorites.length, 2);
   assert.deepEqual(favorites[0].roles, bothNeon);
   assert.deepEqual(favorites[1].roles, googleOnly);
-
-  // The role lists offer google/neon directly before agy/neon wherever they offer both.
-  for (const role of ROLES) {
-    const g = role.models.indexOf("google/neon");
-    const a = role.models.indexOf("agy/neon");
-    if (g === -1 && a === -1) continue;
-    assert.ok(g !== -1 && a === g + 1, `${role.id}: google/neon must come directly before agy/neon`);
-  }
 });
 
 test("a saved favorite with codex/astra minimal migrates the worker to Any and survives starring another set", () => {

@@ -1,7 +1,7 @@
 // The stack hides the terminal, not the Neovim process. Only a modified buffer needs an RPC.
 import { div } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle, TextView } from "gpui-base";
-import { exec, fonts, home, notify, readTextFile, settings, spaces, theme, watchFolder, window } from "herdr";
+import { exec, fonts, home, keys, notify, readTextFile, settings, spaces, theme, watchFolder, window } from "herdr";
 import { isHairline, HAIRLINE_SHAPES as S } from "../../_lib/look.js";
 import { hexColor, imagesAsLinks, openExternalUrl } from "../../_lib/markdown.js";
 import { folderOf, frontMatter, headingLine, imageRoot, linkTarget, localImage, previewKind, previewLine } from "../../_lib/editor/preview.js";
@@ -221,6 +221,23 @@ async function followLink(copy, file, href, cx) {
   if (latest()) reportEditorCall(editor, reply);
 }
 
+// The keys of the footer that work in Preview, as the person bound them; an unbound one is left out.
+const FOOTER = [["preview", "edit in Neovim"], ["terminal", "terminal"], ["toggle", "hide editor"]];
+
+function footer(copy, t) {
+  const bound = copy.checking ? [] : keys();
+  const hint = (key, text) => h_flex().flex_none().gap(5)
+    .child(div().text_color(t.ansi4).child(key)).child(div().text_color(t.muted).child(text));
+  const hints = FOOTER.flatMap(([name, text]) => {
+    const found = bound.find((entry) => entry.section === "global" && entry.action === `nvim-editor.${name}`);
+    return found?.keys ? [hint(found.keys, text)] : [];
+  });
+  if (settings().copy_on_select !== false) hints.push(hint("select", "copy"));
+  return h_flex().id("editor-preview-footer").w_full().min_w(0).flex_none().overflow_hidden().items_center()
+    .gap(12).px(S.padX).py(3).border_t(S.border).border_color(t.border).bg(t.chrome)
+    .text_size(S.fontSize.label).children(hints);
+}
+
 export function render(copy) {
   const t = theme(), hairline = isHairline();
   const size = settings().font_size ?? 14;
@@ -280,5 +297,10 @@ export function render(copy) {
     }
   }
   return body.child(view.selectable(true).scrollable(true).flex_1().min_h(0).w_full().px(S.padX).py(8)
-    .on_link_click((href, cx) => cx.spawn((cx) => followLink(copy, file, href, cx))));
+    .on_selection_change((selection, cx) => {
+      // Copy on select, as in the panes and in Neovim.
+      if (selection && settings().copy_on_select !== false) cx.write_to_clipboard(selection.text);
+    })
+    .on_link_click((href, cx) => cx.spawn((cx) => followLink(copy, file, href, cx))))
+    .child(footer(copy, t));
 }

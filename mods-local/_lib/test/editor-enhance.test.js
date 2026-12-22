@@ -141,7 +141,7 @@ test("extractTicketRefs extracts numeric issue/PR refs safely, avoids false posi
 
 test("buildEnhancePopup warns when pi/agy startup overhead exceeds half cap and notes agy commands", () => {
   const claudePopup = buildEnhancePopup({
-    modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+    modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
     caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
   });
   assert.equal(claudePopup.agyNote, null);

@@ -61,7 +61,7 @@ class TestMods(unittest.TestCase):
     @unittest.skipIf(shutil.which("node") is None, "no node on PATH")
     def test_stalled_folder_fails_and_the_next_folder_runs(self):
         marker = self.scratch / "ran"
-        self.write("first/stall.test.js", PASSING + "setTimeout(() => {}, 8000);\n")
+        self.write("first/stall.test.js", PASSING + "setTimeout(() => {}, 8000); // fixed-wait: a stall for the timeout test\n")
         self.write("next/run.test.js", PASSING + 'import fs from "node:fs";\n'
                    + f'fs.writeFileSync({json.dumps(str(marker))}, "ok");\n')
         unit = runpy.run_path(str(self.repo / "scripts/test-mods"))["unit"]

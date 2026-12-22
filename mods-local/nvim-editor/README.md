@@ -32,6 +32,7 @@ A send already waiting for a draft still runs to completion or timeout.
 | `queue` | Send queue | Allows queued sends. Off holds pending items but still allows Send now |
 | `lazyvim` | LazyVim base | Uses LazyVim at startup if setup succeeded |
 | `preview` | File preview | Enables Preview in the editor column |
+| `wrap` | Word wrap | Wraps long lines at word boundaries and keeps the indent, from the next editor start |
 
 ## Keys and commands
 
@@ -63,6 +64,11 @@ The app keeps these shortcuts even when the editor is off.
   Below the tabs, the path bar shows Back, Forward, Up and one button for each folder of the current file.
   Clicking a folder button sets that folder as the root of the right-rail Files tree and reveals the Files block.
   When the path bar is narrow, middle folders collapse into a `…` popup menu. Back and Forward keep up to 50 files per space in memory.
+- **Copy on select:** Release the mouse over a selection to copy it to the clipboard, in Neovim and in Preview. Blank text copies nothing. Preview drops spaces at both ends of the selection.
+  The app setting `copy_on_select` turns this off; Neovim reads it at the next editor start. `y` copies in both cases.
+- **Key hints:** The last row of Neovim shows the help menu (`Space`), the search of all keys (`Space s k`), `:help` and common keys for the current mode.
+  A narrow column drops the last hints. Without LazyVim, the row leaves out the LazyVim keys. With native bars off, LazyVim or Neovim draws its own status line there.
+  Preview has its own row with the shortcuts that work there.
 - **Status:** The bar shows the mode, branch, diagnostics, language servers, file type, scratch save age (`saved 1 s ago`), the **Terminal** button and cursor position.
   If a prompt blocks a request, check the Neovim command line for a key to press.
   With native bars on, `:set laststatus=2` takes effect only after you turn them off.
@@ -124,7 +130,7 @@ Neovim shows other files without taking keyboard focus; click the editor or pres
   Press the requested key in **Source** if Neovim waits for input.
 - Without unsaved changes, Preview reads the saved UTF-8 file up to 1 MiB.
   It reloads after a save or an outside change. Preview never writes the file.
-- Select and copy text in the view. Scroll with the mouse or touchpad.
+- Select text in the view to copy it. Scroll with the mouse or touchpad.
 - Markdown shows leading YAML as code. In both formats, code blocks in known languages use the editor colors for preview text up to 32 KiB.
   Larger previews show plain code.
 - HTML reader mode omits stylesheets, scripts and remote images. **Open in browser** uses `xdg-open` (Linux) or `open` (macOS) on the saved file.
@@ -196,7 +202,7 @@ All writes use compare-and-swap (`writeTextFile` with read-reapply-write retries
 ## Model button and runner (`editor-run`)
 
 One button in the Editor panel shows `<model> · <thinking>` for both Mini chat and Enhance.
-Each local space stores its choice in the shared key `editor.model` (default: `claude`, `sonnet5.5`, `medium`).
+Each local space stores its choice in the shared key `editor.model` (default: `claude`, `sonnet5.6`, `medium`).
 Clicking the button loads the local model table from `herdr-role-set --models`; unavailable rows appear dim with their reason. When `agy` is listed or active, the UI shows the note `"agy can run commands"`.
 
 Chat and Enhance execute through `mods-local/nvim-editor/run/editor-run`, a Python runner that starts one harness (`claude`, `pi` or `agy`) in print mode with its configured launcher, streams events, enforces token and time caps, and stops the entire child process group on cap or **Stop**.
@@ -205,14 +211,15 @@ Chat and Enhance execute through `mods-local/nvim-editor/run/editor-run`, a Pyth
 - **Caps (`editor.caps`):** Shared key holding `{ "small": 50000, "medium": 150000, "large": 200000, "chat": 75000 }`. `large` applies per role, with both turns of the lead counted together.
 - **Time limits:** Mini chat and Enhance Small allow 5 minutes. Enhance Medium allows 40 minutes. Enhance Large allows 40 minutes for each part.
 - **Startup-cost warning:** Starting `pi` uses about 28,000 tokens and `agy` uses about 40,000 tokens. The Enhance popup warns whenever a harness's startup cost exceeds half of a level's cap.
-- **Safety:** Prompts go through stdin or private `0600` files under `<dir>/packets/.runs/<run id>/`, never through a shell command. Workspace text, snippets, marks, file trees and tickets are framed as untrusted data. No model or network request starts without a user click or Enter.
+- **Safety:** Prompts go through stdin or private `0600` files under `<dir>/packets/.runs/<run id>/`, never through a shell command. Workspace text, snippets, marks, file trees and tickets are framed as untrusted data. No model or network request starts without a user click or Enter. The app sets no tool limit for `agy`, so `agy` can run commands. The prompt only asks for no tool calls in Mini chat and for read-only inspection in Enhance.
 
 ## Mini chat
 
 Mini chat provides one per-space conversation in the Editor panel for reorganizing or cleaning the space's scratch page.
 
+- **Text:** Drag over a message to select it, then copy it with the copy key of your system. Answers show their Markdown. Your questions show as typed.
 - **Send and Stop:** Press `Enter` to send (`Shift+Enter` inserts a new line). One request runs at a time per space; **Send** becomes **Stop**.
-- **Context:** Each request sends the open scratch page buffer (including unsaved text), checked snippets (kept checked), marks, queue items, the active rail file tree and the last 10 messages (without earlier page copies). The model gets read-only codebase tools (`agy` receives text only and cannot run tools).
+- **Context:** Each request sends the open scratch page buffer (including unsaved text), checked snippets (kept checked), marks, queue items, the active rail file tree and the last 10 messages (without earlier page copies). `claude` and `pi` get read-only codebase tools. `agy` has no tool limit (see **Safety** above).
 - **Applying edits:** When the model returns a replacement scratch page, the app applies it in one undo step (`u` in Neovim or **Undo** in chat). **Show change** opens a line diff.
 - **Conflict protection:** If you edited the scratch page while the request ran, nothing is overwritten; chat shows **Apply** and **Drop** buttons instead. Replacements that are empty, above 1 MiB or cut by the token cap are refused.
 - **History:** Persisted in `snippets.json` (up to 50 messages per space) and folded to the last exchange with an `"n earlier messages"` toggle. **New** clears the space's chat history.
@@ -227,7 +234,7 @@ Clicking **Enhance** on a snippet opens a popup with **Small**, **Medium** and *
 | Medium | One `scout` (code) or `researcher` (code + web) produces snippet bullets and a Markdown packet | 1 terminal in tab `Editor` | 150,000 | 40 min |
 | Large | 4 roles (1 lead and 3 gatherers): `lead-plan` splits work into 3 briefs, 3 gatherers run in parallel, and `lead-join` writes the snippet and packet | Up to 5 terminals in tab `Editor` (`lead-plan`, 3 gatherers, `lead-join`) | 200,000 / role (lead turns share cap) | 40 min / part |
 
-- **Roles and tools:** In Medium, the model picks `scout` or `researcher` on its first line (`ROLE: scout` or `ROLE: researcher`). In Large, `lead-plan` assigns each gatherer `scout` (code read tools only) or `researcher` (code read plus web search and fetch where supported).
+- **Roles and tools:** In Medium, the model picks `scout` or `researcher` on its first line (`ROLE: scout` or `ROLE: researcher`). In Large, `lead-plan` assigns each gatherer `scout` (code read tools only) or `researcher` (code read plus web search and fetch where supported). For `agy`, these tool limits are only a request (see **Safety** above).
 - **Large roles, terminals and cap:** Large runs 4 roles (1 lead and 3 gatherers) across up to 5 separate terminals in tab `Editor`. It starts `lead-plan`, then 3 gatherers in parallel, then `lead-join`. Each part gets up to 40 minutes. Both lead turns share one 200,000-token cap, so `lead-join` gets `cap - leadPlanTokens`.
 - **Large partial failure:** If 1 gatherer fails or hits its cap, its pane stays open. `lead-join` still joins the other 2 gatherers and notes the gap in the snippet and packet. If 2 or 3 gatherers fail or hit their cap, Large stops without starting `lead-join`. The snippet stays unchanged.
 - **Panes, Show and Stop:** Medium and Large terminals open in the space's `Editor` tab (`herdr.tab.name=Editor`, `tenant.editor.run=<runId>`, and `tenant.editor.part=<part>` for Large). Succeeded panes close automatically. Failed, capped or stopped panes stay open for inspection. While running, the snippet shows the level, role or stage (`lead · planning`, `gatherers N/3`, `lead · joining`), seconds and tokens. Click **Show** to focus the active phase's verified `Editor` pane or tab, or to toggle the Small output tail. Click **Stop** to persist cancellation, write private `stop` markers and end all run process groups. If stopping fails, **Retry Stop** stays active.
@@ -239,7 +246,7 @@ Clicking **Enhance** on a snippet opens a popup with **Small**, **Medium** and *
 ## Coordinator queue
 
 Use one app window per app home. Two windows can send the same request.
-The side panel enables both send buttons only when the space has a coordinator.
+In a space with no local coordinator, a send-now request becomes `refused`. Start a coordinator, then click **Retry**. While the queue is paused or has an `unconfirmed` request, the send-now request stays `pending` instead.
 The queue shortcut can save a request before a coordinator starts.
 A queue without a target uses the first coordinator it sees in the space.
 If it sees several at once, it chooses the newest terminal.
@@ -328,9 +335,9 @@ A hyphen and eight hexadecimal digits follow. They encode the FNV-1a hash of the
 
 | Shared key | Form | Purpose |
 | --- | --- | --- |
-| `editor.features` | `{ enabled, column, chrome, tree, side, pickr, queue, lazyvim, preview }` | Global feature switches for local spaces (`enabled` starts off; others start on) |
+| `editor.features` | `{ enabled, column, chrome, tree, side, pickr, queue, lazyvim, preview, wrap }` | Global feature switches for local spaces (`enabled` starts off; others start on) |
 | `editor.scratch` | `{ "dir": "<absolute folder>" }` | Scratch folder holding `scratch-<space>.md`, `snippets.json` and `packets/` (default `<appHome>/data/nvim-editor/scratch`) |
-| `editor.model` | `{ <spaceKey>: { harness, model, thinking } }` | Per-space model choice for Mini chat and Enhance (default `claude`, `sonnet5.5`, `medium`) |
+| `editor.model` | `{ <spaceKey>: { harness, model, thinking } }` | Per-space model choice for Mini chat and Enhance (default `claude`, `sonnet5.6`, `medium`) |
 | `editor.caps` | `{ small, medium, large, chat }` | Token caps (defaults `50000`, `150000`, `200000` per pane, `75000`) |
 | `editor.tree-root` | `{ <spaceKey>: "<absolute folder>" }` | Custom right-rail Files tree root per local space |
 | `editor.tree-reveal` | `{ space: <spaceKey>, seq: <integer> }` | Signals `rail-files` to close Preview and reveal the Files tree on folder-button clicks |

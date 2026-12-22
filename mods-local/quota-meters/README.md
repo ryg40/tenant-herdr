@@ -9,11 +9,11 @@ window. The mod only reads files that other programs write. It sends no request 
 - A section label: `Quota` in the tokyo pill look, `QUOTA` in the obsidian hairline look. A hover on the
   label shows which subscription has a shared reading now.
 - One row for each account, in identity order: `Codex1`, `Codex2`, ... then `Claude` (or `Claude1`,
-  `Claude2` and `Claude3`), then `Copilot`, then `Antigravity`, then `OpenRouter`. `*` marks the Claude slot of the last `claude-account`
+  `Claude2` and `Claude3`), then `Copilot`, then `Google` (Google AI Ultra), then `Antigravity`, then `OpenRouter`. `*` marks the Claude slot of the last `claude-account`
   switch. Percent, state and reset time never change the order.
 - Row labels take their provider color from the theme via the shared `_lib/provider-color.js` helper
   (matching the role tiles): Codex in green (`ansi2`), Claude in red (`ansi1`, including the `*` mark on
-  the active slot), and Antigravity in blue (`ansi4`), each with a fallback when the theme lacks that
+  the active slot), Google in cyan (`ansi6`), and Antigravity in blue (`ansi4`), each with a fallback when the theme lacks that
   token. Any other provider (such as `Copilot` and `OpenRouter`) keeps `muted`.
 - The rows that show: an account with a reading, and an account whose last collection failed (`✗ error`).
   An account with no reading and no error takes no row. A Codex account with no login takes no row, as in
@@ -81,15 +81,18 @@ Each refresh checks `codex-N.json` and `claude-N.json` in `~/.local/state/tenant
 
 Every reading is a file in one of two folders below the home folder: `~/.cache/claude-pi-footer/` (the
 shared folder of the tenant-pi writers) and `~/.local/state/claude-accounts/` (the account store). The mod
-follows no folder from the environment (`XDG_CACHE_HOME`, `XDG_STATE_HOME`, `PI_CODING_AGENT_DIR`) and
-reads no settings file. A writer that uses another folder is not read.
+follows no folder from the environment (`XDG_CACHE_HOME`, `XDG_STATE_HOME`, `PI_CODING_AGENT_DIR`,
+`PI_FOOTER_PROFILE`) and reads no settings file. A writer that uses another folder is not read. The name of
+the Google reading comes from the Pi profile: `~/.pi/profiles/tenant-pi/`, else `~/.pi/profiles/tenant-pi-full/`
+(see "Privacy").
 
 | Account | File | Shape | Writer |
 | --- | --- | --- | --- |
 | `Claude` | `usage.json`, `rate-limits.json` | `{ attemptAt, at, limits }`, and `{ at, limits }` of the status line | `anthropic-usage` in Pi; the Claude Code status line of tenant-pi (`packages/tenantext/claude-code/scripts/statusline-pi-footer.mjs`), which writes the `rate-limits` file and also refreshes the `usage` file; the `agy` status line of tenant-pi (`packages/agy/scripts/statusline-ops-footer.mjs`) also refreshes the `usage` file. [The chat pane document](../chat-pane/README.md) gives its install steps |
 | `Claude1`, `Claude2`, `Claude3` | `usage-<slot>.json`, `rate-limits-<slot>.json`, with the store `state.json` | The same; a usage file also holds `account`, a 12-character hash | The same writers, with the account store of `claude-account` |
-| `Codex<n>` | `codex-usage.json` | `{ attemptAt, at, goodAt, snapshot }`; `snapshot` is the `CodexStatusSnapshot` of tenant-pi | The same Claude Code status line, when the Codex meter is on and a login exists; also the `agy` status line. The mod reads only this plain file name, which the `agy` status line writes for the default Pi profile only |
-| `Copilot` | `copilot-usage.json` | `{ attemptAt, at, snapshot }`; `snapshot` is the `CopilotStatusSnapshot` of tenant-pi | The same two status lines, when the Copilot meter is on and a login exists, with the same limit to the default Pi profile |
+| `Codex<n>` | `codex-usage.json` | `{ attemptAt, at, goodAt, snapshot }`; `snapshot` is the `CodexStatusSnapshot` of tenant-pi | `codex-accounts` in Pi (`shared/codex-cache.mjs`, `sharePiReading`), so a machine with Pi only has the row too; the same Claude Code status line, when the Codex meter is on and a login exists; also the `agy` status line. The writers share the one file. The mod reads only this plain file name, which the writers write for the default Pi profile only |
+| `Copilot` | `copilot-usage.json` | `{ attemptAt, at, snapshot }`; `snapshot` is the `CopilotStatusSnapshot` of tenant-pi | The same two status lines, when the Copilot meter is on and a login exists, with the same limit to the default Pi profile. `copilot-usage` in Pi writes no file, so a machine with Pi only has no `Copilot` row |
+| `Google` | `google-ultra-<login>.json`, of the login of the Pi profile only | `{ checkedAt, remaining, resetsAt, shares }` (`shares` is dropped by the reader) | `google-ultra-usage` in Pi (one request in 5 minutes for the login). The Claude Code status line only reads it |
 | `Antigravity` | `antigravity-usage.json` | `{ attemptAt, at, windows, other, backoffAt, backoffUntil }` | `ops-footer` in Pi (`agy -p "/usage"`, one run in 5 minutes for the computer); the two status lines run the same reading when it is configured |
 | `OpenRouter` | `openrouter-usage.json` | `{ attemptAt, at, limit, spent, interval, resetsAt, balance }` (`key` is dropped by the reader) | `ops-footer` in Pi (`GET /api/v1/key` and `/api/v1/credits`, one run in 5 minutes for the computer) |
 
@@ -124,6 +127,10 @@ reads no settings file. A writer that uses another folder is not read.
   reset (`n/a`) or a refused shape follows the existing rules.
 - A back-off of the Antigravity reading, or an empty reading (an API-key sign-in), gives no row, as in the
   footer.
+- Google: one `month` chip with the percent left of the monthly allowance. A reading with only `checkedAt` (a poll that
+  runs now or that failed) shows `month n/a`, as `Google unknown` in the footer. The reading of another login, a profile
+  without the `google-ai-ultra` login or without its public key, and a link at the path give no row. Pi writes its
+  reading also without a public key, named from the profile folder; the mod reads no such file.
 - To refresh the Antigravity row, the owner runs `tenant-pi account login antigravity`. Add `--no-browser` on a host without a browser.
 - The mod never runs `agy`. The footer and the status lines run it, and only with a sign-in file or with the footer setting
   `antigravityUsage` `"on"`.
@@ -140,6 +147,7 @@ row.
 | Copilot | `checkedAt` of the snapshot | `staleAfter` (at most 2 hours), at least 153 s, + 45 s |
 | Antigravity | `at` | 15 minutes + 45 s |
 | OpenRouter | `at` | 15 minutes + 45 s |
+| Google | `checkedAt` | 5 minutes + 153 s (the cutoff of the Claude Code status line) + 45 s |
 
 The 45 s are one refresh of the mod. The mod reads no `pollSeconds`: a longer poll period in the Pi
 settings can show a row as `stale` before its next reading.
@@ -171,7 +179,7 @@ reaches the view. The reader checks each field with the same lists before it wri
 - Window labels: Claude `7d`, `opus`, `sonnet`, `fable`. Codex: a duration of 1 to 3 digits with `m`,
   `h` or `d`, or `week`, `weekly` (shown as `week`) and `daily` (shown as `24h`); any other label shows as
   `window`, and `5h` gives no chip. Copilot `premium`, `chat`, `compl` (or `unlimited` when `state` is `ok` with no metered window).
-  Antigravity `7d`. OpenRouter: `daily` (`24h`), `weekly` (`week`), `monthly` (`month`), or `total`
+  Antigravity `7d`. Google `month`. OpenRouter: `daily` (`24h`), `weekly` (`week`), `monthly` (`month`), or `total`
   for a limit that never resets.
 - Percents: numbers in 0 to 100. A string is not a percent.
 - Times: a reading time after 2001 and at most 5 minutes after the clock. An ISO reset needs a real
@@ -182,7 +190,7 @@ reaches the view. The reader checks each field with the same lists before it wri
 ## Refresh
 
 The mod runs the reader again every 45 seconds (`REFRESH_MS` in `sources.js`). A failed run, or an answer
-that lacks one of the 13 files or has a value of the wrong type, keeps the last files, so their rows turn
+that lacks one of the 14 readings or has a value of the wrong type, keeps the last files, so their rows turn
 `stale` and then go. Only a complete answer replaces them: then a file that is gone takes its row with it.
 `render()` reads no file, runs no program and makes no request: it draws the rows of the last read, with
 the relative times of now, in the look of the theme now (`_lib/look.js` takes the theme name from
@@ -244,8 +252,8 @@ It also does not replace reader code that the remote chat bridge already cached.
 ## Privacy
 
 - One reader opens the files: `quota_read.py`, run as `python3 -I` with no argument. Its list of files is
-  fixed: the 13 files of the Sources table and the six files in Meter controls.
-  It writes nothing.
+  fixed: the 13 files of the Sources table with fixed names, the six files in Meter controls, `auth.json` of the Pi
+  profile and the Google reading that it names. It writes nothing.
 - The reader parses each file and writes only the fields that `sources.js` reads, each after its check:
   numbers in their range, strict times (a real calendar date, clock and zone offset, the checks of
   `sources.js`), the ids of the Codex accounts, the short account hash and fixed
@@ -256,8 +264,12 @@ It also does not replace reader code that the remote chat bridge already cached.
   regular file, a file with a second hard link, a file of another user and a text that is not UTF-8.
   For quota readings only, the reader follows links to the home folder and accepts up to 64 KiB per file.
   For preferences, the stricter rules in Meter controls apply.
-- The mod reads no settings file and no credential file: not `~/.claude/.credentials.json`, not
-  `~/.claude.json`, not the Pi `auth.json`, not a Codex token file, not the sign-in file of `agy`.
+- The mod reads no settings file and one credential file: `auth.json` of the Pi profile, with the same open rules
+  and up to 256 KiB. It uses only `dpopKey.x` and `dpopKey.y` of the `google-ai-ultra` login there: the public key
+  that Pi makes at the login. The login id is the first 24 hex digits of the SHA-256 of `[x, y]` as JSON, as
+  `sharedReadingPath` of `google-ultra-usage` makes it. No token, no private key and no other field is used, and no
+  field of the file leaves the reader. It reads no other credential file: not `~/.claude/.credentials.json`, not
+  `~/.claude.json`, not a Codex token file, not the sign-in file of `agy`.
 - The shared files hold times and percents. A slot file also holds a short account hash; the mod only
   compares it, and it never reaches the view. The details name only file names.
 - It sends no request, writes no file and keeps no state on disk. The one program that it runs is the

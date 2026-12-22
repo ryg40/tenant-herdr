@@ -1,0 +1,21 @@
+{
+  "_lib/test/agy-reader.test.js": 2,
+  "_lib/test/chat-readers.test.js": 4,
+  "_lib/test/send-safety.test.js": 2,
+  "chat-pane/test/bridge-commands.test.js": 1,
+  "chat-pane/test/bridge.test.js": 12,
+  "chat-pane/test/launch.test.js": 1,
+  "chat-pane/test/permission-request.test.js": 4,
+  "chat-pane/test/pi-answers.test.js": 4,
+  "nvim-editor/test/chat-rpc.test.js": 1,
+  "nvim-editor/test/chat.test.js": 7,
+  "nvim-editor/test/enhance.test.js": 22,
+  "nvim-editor/test/model-view.test.js": 3,
+  "nvim-editor/test/nvim-plugin.test.js": 2,
+  "nvim-editor/test/scratch.test.js": 17,
+  "nvim-editor/test/snippets-lua.test.js": 1,
+  "nvim-editor/test/snippets-sync.test.js": 3,
+  "owner-rail/test/beside.test.js": 2,
+  "spaces-status/test/role-set-favorites.test.js": 2,
+  "walkr/test/sessions.test.js": 1
+}

@@ -35,6 +35,7 @@ import { parseModelsOutput } from "../../_lib/editor/model-choice.js";
 import { spaceKey as computeSpaceKey } from "../../_lib/editor/paths.js";
 import { createRpc } from "../../_lib/editor/rpc.js";
 import { storePathOf } from "../../_lib/editor/scratch.js";
+import { literalMarkdown } from "../../_lib/markdown.js";
 import { MAX_CHAT_MESSAGES, createSnippet } from "../../_lib/editor/snippets.js";
 import { stateOf } from "../../_lib/editor/state-read.js";
 import {
@@ -158,15 +159,15 @@ function sampleMachineModels() {
           active: { claude: "1" },
           rows: [
             {
-              label: "table/claude/sonnet5.5",
-              name: "sonnet5.5",
+              label: "table/claude/sonnet5.6",
+              name: "sonnet5.6",
               harness: "claude",
               family: "claude",
               levels: ["low", "medium", "high", "xhigh", "max"],
               needs_level: false,
               account: "1",
               accounts: ["1", "2"],
-              model: "claude-sonnet-5-5",
+              model: "claude-sonnet-5-6",
               problem: null,
             },
             {
@@ -364,7 +365,7 @@ print(json.dumps({
       scratchBufId: nv.scratchBufId,
       scratchFileName: "scratch-demo.md",
       editorLive: true,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: models,
       marks: [{ path: siblingFile, from: 1, to: 1, comment: "Keep safe", text: "must never" }],
@@ -537,7 +538,7 @@ print(json.dumps({"type":"result","subtype":"success","result":answer,"usage":{"
         scratchBufId: nv.scratchBufId,
         scratchFileName: isA ? "scratch-alpha.md" : "scratch-beta.md",
         editorLive: true,
-        modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+        modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
         caps: { small: 50000, medium: 150000, large: 200000, chat: chatCap },
         machineModels: models,
         marks: [],
@@ -724,7 +725,7 @@ print(json.dumps({"type":"result","subtype":"success","result":answer,"usage":{"
       scratchBufId: nvA.scratchBufId,
       scratchFileName: "scratch-alpha.md",
       editorLive: true,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: models,
       marks: [],
@@ -739,6 +740,11 @@ print(json.dumps({"type":"result","subtype":"success","result":answer,"usage":{"
   const symRefused = await badChat.send({ text: "should fail symlink packets" });
   assert.equal(symRefused.ok, false);
   assert.match(symRefused.error, /symlink|non-directory/i);
+});
+
+test("a question shows as it was typed, with no Markdown in it", () => {
+  assert.equal(literalMarkdown("- **a** #1\n  <b> `c`\n\nd "), "\\- \\*\\*a\\*\\* \\#1\\\n\u00a0\u00a0\\<b\\> \\`c\\`\\\n\\\nd");
+  assert.equal(literalMarkdown(null), "");
 });
 
 test("Mini chat view handles Enter vs Shift+Enter, foldable history, New, Show change diff, Send->Stop, Apply/Drop, remote space, and depth <= 16 in hairline and pill", async () => {
@@ -759,6 +765,7 @@ test("Mini chat view handles Enter vs Shift+Enter, foldable history, New, Show c
         if (prop === "id") return (id) => { target.id = id; return el; };
         if (prop === "tooltip") return (t) => { target.tip = t; return el; };
         if (prop === "disabled") return (v) => { target.disabled = Boolean(v); return el; };
+        if (prop === "selectable") return (v) => { target.selectable = v; return el; };
         if (prop === "key_context") return (v) => { target.keyContext = v; return el; };
         if (prop === "on_click") return (fn) => { target.handlers.set("on_click", fn); return el; };
         if (prop === "on_action") return (act, fn) => { target.handlers.set(`on_action:${act}`, fn); return el; };
@@ -840,6 +847,7 @@ test("Mini chat view handles Enter vs Shift+Enter, foldable history, New, Show c
       export const v_flex = () => globalThis.__chatViewTest.makeElement("v_flex");
       export const Checkbox = { new: (id) => globalThis.__chatViewTest.makeElement("Checkbox", id) };
       export const Textarea = { new: (st) => { const e = globalThis.__chatViewTest.makeElement("Textarea"); e.__node.state = st; return e; } };
+      export const TextView = { markdown: (id, text) => { const e = globalThis.__chatViewTest.makeElement("TextView", id); e.child(text); return e; } };
       export const TextareaState = { new: (opts) => globalThis.__chatViewTest.newTextareaState(opts) };
     `,
     herdr: `
@@ -913,7 +921,7 @@ test("Mini chat view handles Enter vs Shift+Enter, foldable history, New, Show c
         error: null,
         items: [{ id: "s1", text: "checked note", checked: true, height: 80, original: null, run: null }],
       },
-      model: { choice: { harness: "claude", model: "sonnet5.5", thinking: "medium" } },
+      model: { choice: { harness: "claude", model: "sonnet5.6", thinking: "medium" } },
       chat: {
         loaded: true,
         error: null,
@@ -962,6 +970,12 @@ test("Mini chat view handles Enter vs Shift+Enter, foldable history, New, Show c
     assert.equal(findById(tree1, "editor-chat-msg-c1"), null);
     assert.ok(findById(tree1, "editor-chat-msg-c3"));
     assert.ok(findById(tree1, "editor-chat-msg-c4"));
+    for (const [id, text] of [["c3", "Reorder tasks"], ["c4", "Moved Task A to top."]]) {
+      const view = findById(tree1, `editor-chat-text-${id}`);
+      assert.equal(view.kind, "TextView", "the mouse can select the text of a message");
+      assert.equal(view.selectable, true);
+      assert.equal(view.kids[0], text);
+    }
     assert.ok(collectStrings(findById(tree1, "editor-chat-history-toggle")).some((s) => s.includes("2 earlier messages")));
     assert.ok(collectStrings(findById(tree1, "editor-chat-snippets-hint")).some((s) => s.includes("+ 1 snippet")));
 
@@ -1191,7 +1205,7 @@ test("regression: failed snippet draft flush aborts Send before model launch", a
       scratchBufId: 1,
       scratchFileName: "scratch-a.md",
       editorLive: true,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { chat: 75000 },
       machineModels: models,
     }),
@@ -1236,7 +1250,7 @@ test("regression: corrupt snippets.json load failure aborts Send before model la
       scratchBufId: 1,
       scratchFileName: "scratch-a.md",
       editorLive: true,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { chat: 75000 },
       machineModels: models,
     }),
@@ -1380,7 +1394,7 @@ test("regression: Stop during preparation cancels cleanly before spawning editor
       scratchBufId: 1,
       scratchFileName: "scratch-prep.md",
       editorLive: true,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { chat: 75000 },
       machineModels: models,
     }),
@@ -1452,7 +1466,7 @@ test("regression: failed stop write stays retryable, late done after stopRequest
       scratchBufId: 1,
       scratchFileName: "scratch-sr.md",
       editorLive: true,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { chat: 75000 },
       machineModels: models,
     }),
@@ -1553,7 +1567,7 @@ test("regression: late Stop during final state.json read, result.txt read, or la
           scratchBufId: 1,
           scratchFileName: "scratch-ls.md",
           editorLive: true,
-          modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+          modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
           caps: { chat: 75000 },
           machineModels: models,
         }),
@@ -1622,7 +1636,7 @@ test("regression: Stop rejects cleanly once ops.replace has started applying", a
       scratchBufId: 1,
       scratchFileName: "scratch-al.md",
       editorLive: true,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { chat: 75000 },
       machineModels: models,
     }),
@@ -1688,7 +1702,7 @@ test("regression: staging write failure, commit non-zero exit, and invalid commi
         scratchBufId: 1,
         scratchFileName: "scratch-sf.md",
         editorLive: true,
-        modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+        modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
         caps: { chat: 75000 },
         machineModels: models,
       }),
@@ -1735,7 +1749,7 @@ test("regression: staging write failure, commit non-zero exit, and invalid commi
         scratchBufId: 1,
         scratchFileName: "scratch-cf.md",
         editorLive: true,
-        modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+        modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
         caps: { chat: 75000 },
         machineModels: models,
       }),
@@ -1787,7 +1801,7 @@ test("regression: staging write failure, commit non-zero exit, and invalid commi
         scratchBufId: 1,
         scratchFileName: "scratch-cbj.md",
         editorLive: true,
-        modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+        modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
         caps: { chat: 75000 },
         machineModels: models,
       }),
@@ -1830,7 +1844,7 @@ test("regression: stage helpers refuse identity mismatch, non-0700 stage, and no
         scratchBufId: 1,
         scratchFileName: "scratch-mr.md",
         editorLive: true,
-        modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+        modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
         caps: { chat: 75000 },
         machineModels: models,
       }),
@@ -1887,7 +1901,7 @@ test("regression: stage helpers refuse identity mismatch, non-0700 stage, and no
         scratchBufId: 1,
         scratchFileName: "scratch-u.md",
         editorLive: true,
-        modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+        modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
         caps: { chat: 75000 },
         machineModels: models,
       }),
@@ -2101,7 +2115,7 @@ test("regression: runtime pruning bounds msgMeta, ephemeralMessages, and pending
       scratchBufId: 1,
       scratchFileName: "scratch-p.md",
       editorLive: true,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { chat: 75000 },
       machineModels: models,
     }),
@@ -2178,7 +2192,7 @@ print(json.dumps({"type":"result","subtype":"success","result":ans,"usage":{"inp
       scratchBufId: nv.scratchBufId,
       scratchFileName: "scratch-rst.md",
       editorLive: true,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { chat: 75000 },
       machineModels: models,
     }),
@@ -2331,15 +2345,15 @@ test("sync.js enforces active local key on ALL 8 chat actions, aborts Send on dr
               error: null,
               active: { claude: "1" },
               rows: [{
-                label: "table/claude/sonnet5.5",
-                name: "sonnet5.5",
+                label: "table/claude/sonnet5.6",
+                name: "sonnet5.6",
                 harness: "claude",
                 family: "claude",
                 levels: ["low", "medium", "high"],
                 needs_level: false,
                 account: "1",
                 accounts: ["1"],
-                model: "claude-sonnet-5-5",
+                model: "claude-sonnet-5-6",
                 problem: null,
               }],
               left_out: [],
@@ -2398,6 +2412,7 @@ test("sync.js enforces active local key on ALL 8 chat actions, aborts Send on dr
       export const run = () => null;
       export const runResult = async () => ({ ok: true });
       export const setShared = (k, v) => s().setShared(k, v);
+      export const settings = () => ({});
       export const shared = (k) => s().shared(k);
       export const spaces = () => s().spaces();
       export const terminals = () => s().terminals();

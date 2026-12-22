@@ -28,8 +28,8 @@ function prepareReader(home) {
 }
 
 // The bin folder of the fake `hc` with this shell text, or with no `hc` when it is null.
-function layout(t, hcText) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "chat-bridge-"));
+function layout(t, hcText, parent = os.tmpdir()) {
+  const home = fs.mkdtempSync(path.join(parent, "chat-bridge-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   for (const name of ["_lib", "chat-pane"]) {
     fs.cpSync(path.join(MODS, name), path.join(home, "mods", name), { recursive: true });
@@ -582,6 +582,8 @@ test("screen ends its hc child on SIGTERM and gives the error stopped", async (t
 test("list sends the window only ls and the core only doc.get, and on macOS runs no hc connect", async (t) => {
   // On macOS `hc connect` can restart the core: there the names come from the window and `where`.
   const mac = process.platform === "darwin";
+  // macOS allows 104 bytes for a socket path, and the TMPDIR of scripts/test-mods can be longer.
+  const parent = mac ? "/tmp" : os.tmpdir();
   const run = layout(t, [
     'echo "$1" >> "$HOME/hc.log"',
     'if [ "$1" = connect ]; then',
@@ -596,7 +598,7 @@ test("list sends the window only ls and the core only doc.get, and on macOS runs
       terminal("t1", "bash", { labels: { "herdr.space": "spA", where: "where-a / 1" } }),
       terminal("t2", "bash", { labels: { "herdr.space": "spB", where: "where-b / 1" } }),
     ]),
-  ].join("\n"));
+  ].join("\n"), parent);
   const requests = [];
   const server = net.createServer((socket) => {
     socket.on("error", () => {});

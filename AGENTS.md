@@ -12,6 +12,8 @@ For fork builds and local mods, follow `README.md`. A development checkout also 
 Keep telemetry, feedback delivery and self-update disabled in every build.
 Setup can download a core only on request from an explicit `HERDR_RELEASES_URL`.
 Keep SSH as the default and Herd opt-in.
+Commits on every branch of the fork follow the commit rule of "Contributing upstream".
+A check record goes into the result file of the task, not into the commit body.
 
 ## Compatibility
 
@@ -74,6 +76,12 @@ bigger goes behind one small module per concern rather than `#[cfg]` spread
 through shared code. Give the quirk a test on its platform and keep the other
 platforms' behavior unchanged (and tested). Windows and macOS changes are
 checked on those systems, not only by cross-compiling.
+
+Rule of the fork: the fork supports Linux and macOS and has no Windows
+support. There is no Windows build, test or check before a merge or a
+release. A finding that applies only to Windows is no review finding and
+blocks nothing. Leave upstream's Windows code as it is, so upstream merges
+stay clean.
 
 ## Building and testing
 

@@ -240,6 +240,7 @@ async function setupEnv(t, { initialSpace = "sp1", scratchDir, writeFailRef = { 
               export const v_flex = () => globalThis.__snippetsSyncTest.makeElement("v_flex");
               export const Checkbox = { new: (id) => globalThis.__snippetsSyncTest.makeElement("Checkbox", id) };
               export const Textarea = { new: (st) => { const e = globalThis.__snippetsSyncTest.makeElement("Textarea"); e.__node.state = st; return e; } };
+              export const TextView = { markdown: (id, text) => { const e = globalThis.__snippetsSyncTest.makeElement("TextView", id); e.child(text); return e; } };
               export const TextareaState = { new: (opts) => globalThis.__snippetsSyncTest.newTextareaState(opts, ${JSON.stringify(owner)}) };
             `,
             shortCircuit: true,

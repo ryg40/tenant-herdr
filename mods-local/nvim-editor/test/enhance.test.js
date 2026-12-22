@@ -147,15 +147,15 @@ function makeFakeModels() {
         active: { claude: "1", codex: "2" },
         rows: [
           {
-            label: "table/claude/sonnet5.5",
-            name: "sonnet5.5",
+            label: "table/claude/sonnet5.6",
+            name: "sonnet5.6",
             harness: "claude",
             family: "claude",
             levels: ["low", "medium", "high"],
             needs_level: false,
             account: "1",
             accounts: ["1"],
-            model: "claude-sonnet-5-5",
+            model: "claude-sonnet-5-6",
             problem: null,
           },
           {
@@ -474,7 +474,7 @@ test("end-to-end Small Enhance with real editor-run replaces snippet, toggles Or
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -595,7 +595,7 @@ test("end-to-end Medium Enhance verifies hc labels, live ROLE detection, safe 06
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -730,7 +730,7 @@ test("capped and failed Medium runs leave snippet text untouched, persist reason
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 1000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -809,7 +809,7 @@ test("editing a snippet during Enhance (saved edit OR unsaved live draft) leaves
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -911,7 +911,7 @@ test("concurrency caps enforce 1/snippet and 3/space synchronously, and space sw
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -1012,7 +1012,7 @@ test("Stop kills process group cleanly, suppresses late done & packet write, ref
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -1087,7 +1087,7 @@ test("Stop kills process group cleanly, suppresses late done & packet write, ref
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -1130,7 +1130,7 @@ test("Stop kills process group cleanly, suppresses late done & packet write, ref
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -1384,7 +1384,7 @@ test("sync.js refuses remote and cross-space Enhance actions with 0 calls and pr
   const sharedMap = new Map([
     ["editor.features", { enabled: true }],
     ["editor.scratch", { dir: scratchDir }],
-    ["editor.model", { [localKey]: { harness: "claude", model: "sonnet5.5", thinking: "medium" } }],
+    ["editor.model", { [localKey]: { harness: "claude", model: "sonnet5.6", thinking: "medium" } }],
   ]);
 
   // Seed snippets.json in scratchDir.
@@ -1408,15 +1408,15 @@ test("sync.js refuses remote and cross-space Enhance actions with 0 calls and pr
       active: { claude: "1" },
       rows: [
         {
-          label: "table/claude/sonnet5.5",
-          name: "sonnet5.5",
+          label: "table/claude/sonnet5.6",
+          name: "sonnet5.6",
           harness: "claude",
           family: "claude",
           levels: ["low", "medium", "high"],
           needs_level: false,
           account: "1",
           accounts: ["1"],
-          model: "claude-sonnet-5-5",
+          model: "claude-sonnet-5-6",
           problem: null,
         },
       ],
@@ -1495,6 +1495,7 @@ test("sync.js refuses remote and cross-space Enhance actions with 0 calls and pr
       export const run = () => null;
       export const runResult = async () => ({ ok: true });
       export const setShared = (k, v) => s().setShared(k, v);
+      export const settings = () => ({});
       export const shared = (k) => s().shared(k);
       export const spaces = () => s().spaces();
       export const terminals = () => s().terminals();
@@ -1728,6 +1729,7 @@ test("views/snippets.js and enhance overlay render popup warnings, live status/t
       export const v_flex = () => globalThis.__enhanceViewTest.makeElement("v_flex");
       export const Checkbox = { new: (id) => globalThis.__enhanceViewTest.makeElement("Checkbox", id) };
       export const Textarea = { new: () => globalThis.__enhanceViewTest.makeElement("Textarea") };
+      export const TextView = { markdown: (id, text) => { const e = globalThis.__enhanceViewTest.makeElement("TextView", id); e.child(text); return e; } };
       export const TextareaState = { new: (opts) => globalThis.__enhanceViewTest.newTextareaState(opts) };
     `,
     herdr: `
@@ -2234,7 +2236,7 @@ test("Finding 3: Stop persists cancellation before returning ok, and recovery/la
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -2497,7 +2499,7 @@ test("Finding 5: Medium aborts before hc run when enhance-start fails and stops+
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -2550,7 +2552,7 @@ test("Finding 5: Medium aborts before hc run when enhance-start fails and stops+
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -2629,7 +2631,7 @@ test("Finding 6: Stop clicked while hc run is pending checks stop-file write, ex
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -2749,7 +2751,7 @@ test("Finding 7: recoverRuns synchronously reserves pending slots before async l
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -2834,7 +2836,7 @@ test("Findings 8, 10 & Item 11: space-scoped start errors, final Packet line cla
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -2911,7 +2913,7 @@ test("Findings 8, 10 & Item 11: space-scoped start errors, final Packet line cla
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -3244,7 +3246,7 @@ test("Review 2 Item 6: post-launch paneId save rejects stopped or superseded run
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -4057,6 +4059,7 @@ test("Review 3 Finding 1 (sync.js): reloadSnippets skips maybeRecoverEnhance on 
       export const run = () => null;
       export const runResult = async () => ({ ok: true });
       export const setShared = (k, v) => s().setShared(k, v);
+      export const settings = () => ({});
       export const shared = (k) => s().shared(k);
       export const spaces = () => s().spaces();
       export const terminals = () => s().terminals();
@@ -4360,7 +4363,7 @@ test("Large happy path runs lead-plan -> 3 concurrent gatherers -> lead-join (re
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -4522,7 +4525,7 @@ test("Large proceeds with 2/3 gatherers (noting 1 failed/capped gatherer and kee
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -4641,7 +4644,7 @@ test("Large enforces combined lead cap across lead-plan and lead-join, marking c
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 10000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -4758,7 +4761,7 @@ test("Large Stop mid-run persists cancellation, writes parent + per-part stop ma
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -4933,7 +4936,7 @@ test("Large edit-during-run (saved edit and mid-read live draft) preserves user 
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -5011,7 +5014,7 @@ test("Large restart recovery resumes cleanly across plan -> gather -> join once,
     cwd: created1.cwd,
     partKey: "lead-plan",
     runtimeDir,
-    requestObj: { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 },
+    requestObj: { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 },
     promptText: "plan prompt",
   });
   assert.equal(prepLp.ok, true);
@@ -5057,7 +5060,7 @@ test("Large restart recovery resumes cleanly across plan -> gather -> join once,
     treeTruncated: false,
     tickets: [],
     ticketNote: null,
-    launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+    launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
     phase: "plan",
     leadPlanTokens: 0,
     plan: null,
@@ -5126,7 +5129,7 @@ test("Large restart recovery resumes cleanly across plan -> gather -> join once,
     cwd: created2.cwd,
     partKey: "lead-join",
     runtimeDir,
-    requestObj: { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 15000, timeout_sec: 2400 },
+    requestObj: { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 15000, timeout_sec: 2400 },
     promptText: "join prompt",
   });
   const sB = "<<<ENHANCE_SNIPPET_BEGIN_st2222>>>";
@@ -5160,7 +5163,7 @@ test("Large restart recovery resumes cleanly across plan -> gather -> join once,
       packetFileName: pktName2,
       packetPath: pktPath2,
       baseText: "Recover stopped lead-join",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "join",
       leadPlanTokens: 1000,
       plan: { summary: "S", gatherers: [] },
@@ -5384,7 +5387,7 @@ test("Large private run-file helpers and part-label pane cleanup refuse invalid 
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 200000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -5413,7 +5416,7 @@ test("Large private run-file helpers and part-label pane cleanup refuse invalid 
   const g2E = "<<<ENHANCE_FINDINGS_END_midg2>>>";
   const g3B = "<<<ENHANCE_FINDINGS_BEGIN_midg3>>>";
   const g3E = "<<<ENHANCE_FINDINGS_END_midg3>>>";
-  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
+  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
   const pG1 = await writePrivateRunPartFiles({ exec, writeTextFile, runDir: midCreated.runDir, runDev: midCreated.runDev, runIno: midCreated.runIno, cwd: midCreated.cwd, partKey: "gatherer-1", runtimeDir, requestObj: baseReq, promptText: "g1" });
   const pG2 = await writePrivateRunPartFiles({ exec, writeTextFile, runDir: midCreated.runDir, runDev: midCreated.runDev, runIno: midCreated.runIno, cwd: midCreated.cwd, partKey: "gatherer-2", runtimeDir, requestObj: baseReq, promptText: "g2" });
   const pG3 = await writePrivateRunPartFiles({ exec, writeTextFile, runDir: midCreated.runDir, runDev: midCreated.runDev, runIno: midCreated.runIno, cwd: midCreated.cwd, partKey: "gatherer-3", runtimeDir, requestObj: baseReq, promptText: "g3" });
@@ -5443,7 +5446,7 @@ test("Large private run-file helpers and part-label pane cleanup refuse invalid 
     packetFileName: midPktName,
     packetPath: midPktPath,
     baseText: "Mid-gather recovery test",
-    launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+    launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
     phase: "gather",
     leadPlanTokens: 1500,
     plan: {
@@ -5603,7 +5606,7 @@ test("Step 8 Fix 1 Finding 1: rejected gatherer hc run settles independently, re
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -5812,7 +5815,7 @@ test("Step 8 Fix 1 Finding 2: Stop pressed during Large recovery while plan.json
     cwd: created.cwd,
     partKey: "lead-plan",
     runtimeDir,
-    requestObj: { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 },
+    requestObj: { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 },
     promptText: `${lpBegin}\nplan\n${lpEnd}\n`,
   });
   assert.equal(prepLp.ok, true);
@@ -5841,7 +5844,7 @@ test("Step 8 Fix 1 Finding 2: Stop pressed during Large recovery while plan.json
       packetFileName: pktName,
       packetPath: pktPath,
       baseText: "Stop while plan.json load is blocked",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "plan",
       leadPlanTokens: 0,
       plan: null,
@@ -6055,7 +6058,7 @@ test("Step 8 Fix 1 Finding 3 & 8b: show() focuses only the active phase's verifi
       cwd,
       treeRoot: cwd,
       runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -6140,7 +6143,7 @@ test("Step 8 Fix 1 Finding 3 & 8b: show() focuses only the active phase's verifi
     cwd: createdNoSp.cwd,
     partKey: "lead-plan",
     runtimeDir,
-    requestObj: { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 },
+    requestObj: { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 },
     promptText: "plan",
   });
   assert.equal(prepNoSp.ok, true);
@@ -6166,7 +6169,7 @@ test("Step 8 Fix 1 Finding 3 & 8b: show() focuses only the active phase's verifi
       packetFileName: "20261218-140500-nospace.md",
       packetPath: join(scratchDir, "packets", "20261218-140500-nospace.md"),
       baseText: "Fail closed when spaceId missing",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "plan",
       leadPlanTokens: 0,
       plan: null,
@@ -6458,7 +6461,7 @@ test("Step 8 Fix 1 Finding 5: recovery safely reconciles unfinished part dirs wi
       v: 1, runId: runPrepId, snippetId: "s-mid-prep", spaceId: "sp1", spaceKey, spaceName: "demo",
       startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: cPrep.cwd, treeRoot: cPrep.cwd,
       packetFileName: pktPrepName, packetPath: pktPrepPath, baseText: "Recover mid-prep unfinished + already-launched dirs",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "gather", leadPlanTokens: 1000,
       plan: {
         summary: "Mid prep recovery",
@@ -6521,7 +6524,7 @@ test("Step 8 Fix 1 Finding 5: recovery safely reconciles unfinished part dirs wi
   // Seed s-live-gather (g1 done, g2 done, g3 LIVE real editor-run!)
   const runLgId = "enh-l-liveg-1";
   const cLg = await createPrivateRunDir({ exec, scratchDir, cwd, runId: runLgId });
-  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
+  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
   const lg1 = await writePrivateRunPartFiles({ exec, writeTextFile, runDir: cLg.runDir, runDev: cLg.runDev, runIno: cLg.runIno, cwd: cLg.cwd, partKey: "gatherer-1", runtimeDir, requestObj: baseReq, promptText: "g1" });
   const lg2 = await writePrivateRunPartFiles({ exec, writeTextFile, runDir: cLg.runDir, runDev: cLg.runDev, runIno: cLg.runIno, cwd: cLg.cwd, partKey: "gatherer-2", runtimeDir, requestObj: baseReq, promptText: "g2" });
   const lg3B = "<<<ENHANCE_FINDINGS_BEGIN_lg3live>>>";
@@ -6547,7 +6550,7 @@ test("Step 8 Fix 1 Finding 5: recovery safely reconciles unfinished part dirs wi
       v: 1, runId: runLgId, snippetId: "s-live-gather", spaceId: "sp1", spaceKey, spaceName: "demo",
       startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: cLg.cwd, treeRoot: cLg.cwd,
       packetFileName: pktLgName, packetPath: pktLgPath, baseText: "Recover during live gather",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "gather", leadPlanTokens: 1000,
       plan: { summary: "Live gather", gatherers: [{ id: "gatherer-1", role: "scout", title: "1", brief: "1" }, { id: "gatherer-2", role: "scout", title: "2", brief: "2" }, { id: "gatherer-3", role: "researcher", title: "3", brief: "3" }] },
       parts: {
@@ -6589,7 +6592,7 @@ test("Step 8 Fix 1 Finding 5: recovery safely reconciles unfinished part dirs wi
       v: 1, runId: runLjId, snippetId: "s-live-join", spaceId: "sp1", spaceKey, spaceName: "demo",
       startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: cLj.cwd, treeRoot: cLj.cwd,
       packetFileName: pktLjName, packetPath: pktLjPath, baseText: "Recover during live join",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "join", leadPlanTokens: 1000, plan: { summary: "Live join", gatherers: [] },
       parts: {
         "lead-join": { dir: ljPart.partDir, dev: ljPart.partDev, ino: ljPart.partIno, paneId: ljAddr, launched: true, role: "lead", status: "running", tokens: 0, seconds: 0, snippetBeginTag: ljSB, snippetEndTag: ljSE, packetBeginTag: ljPB, packetEndTag: ljPE, cap: 19000 },
@@ -6693,7 +6696,7 @@ test("Step 8 Fix 1 Finding 6: internal early-abort with 2 capped + 1 live gather
   const setupCase = async ({ snippetId, runId, g1State, g2State, tag }) => {
     const c = await createPrivateRunDir({ exec, scratchDir, cwd, runId });
     assert.equal(c.ok, true);
-    const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
+    const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
     const p1 = await writePrivateRunPartFiles({ exec, writeTextFile, runDir: c.runDir, runDev: c.runDev, runIno: c.runIno, cwd: c.cwd, partKey: "gatherer-1", runtimeDir, requestObj: baseReq, promptText: "g1" });
     const p2 = await writePrivateRunPartFiles({ exec, writeTextFile, runDir: c.runDir, runDev: c.runDev, runIno: c.runIno, cwd: c.cwd, partKey: "gatherer-2", runtimeDir, requestObj: baseReq, promptText: "g2" });
     const p3 = await writePrivateRunPartFiles({ exec, writeTextFile, runDir: c.runDir, runDev: c.runDev, runIno: c.runIno, cwd: c.cwd, partKey: "gatherer-3", runtimeDir, requestObj: baseReq, promptText: "Gatherer: gatherer-3\n<<<ENHANCE_FINDINGS_BEGIN_f6>>>\n<<<ENHANCE_FINDINGS_END_f6>>>\n" });
@@ -6722,7 +6725,7 @@ test("Step 8 Fix 1 Finding 6: internal early-abort with 2 capped + 1 live gather
         v: 1, runId, snippetId, spaceId: "sp1", spaceKey, spaceName: "demo",
         startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: c.cwd, treeRoot: c.cwd,
         packetFileName: pktName, packetPath: pktPath, baseText: "orig",
-        launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+        launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
         phase: "gather", leadPlanTokens: 1000,
         plan: { summary: "F6", gatherers: [{ id: "gatherer-1", role: "scout", title: "1", brief: "1" }, { id: "gatherer-2", role: "scout", title: "2", brief: "2" }, { id: "gatherer-3", role: "researcher", title: "3", brief: "3" }] },
         parts: {
@@ -6894,7 +6897,7 @@ test("Step 8 Fix 2 Finding 1: rejected launch with hidden pane and state.json ru
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -6983,7 +6986,7 @@ test("Step 8 Fix 2 Finding 1: rejected launch with hidden pane and state.json ru
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -7039,7 +7042,7 @@ test("Step 8 Fix 2 Finding 1: rejected launch with hidden pane and state.json ru
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -7133,7 +7136,7 @@ test("Step 8 Fix 2 Finding 2: incremental paneId persistence while sibling launc
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -7174,7 +7177,7 @@ test("Step 8 Fix 2 Finding 2: incremental paneId persistence while sibling launc
   // empty terminal lookups, AND real editor-run running in gatherer-1/state.json!
   const runIdB = "enh-l-f2-rec-g";
   const cB = await createPrivateRunDir({ exec, scratchDir, cwd, runId: runIdB });
-  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
+  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
   const g1B = "<<<ENHANCE_FINDINGS_BEGIN_f2g1>>>"; const g1E = "<<<ENHANCE_FINDINGS_END_f2g1>>>";
   const g2B = "<<<ENHANCE_FINDINGS_BEGIN_f2g2>>>"; const g2E = "<<<ENHANCE_FINDINGS_END_f2g2>>>";
   const g3B = "<<<ENHANCE_FINDINGS_BEGIN_f2g3>>>"; const g3E = "<<<ENHANCE_FINDINGS_END_f2g3>>>";
@@ -7211,7 +7214,7 @@ test("Step 8 Fix 2 Finding 2: incremental paneId persistence while sibling launc
       v: 1, runId: runIdB, snippetId: "s-rec-g-run", spaceId: "sp1", spaceKey, spaceName: "demo",
       startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: cB.cwd, treeRoot: cB.cwd,
       packetFileName: "20261218-150000-f2b.md", packetPath: pktB, baseText: "Recover pending gatherer with running state.json",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "gather", leadPlanTokens: 1000,
       plan: { summary: "F2B", gatherers: [{ id: "gatherer-1", role: "scout", title: "1", brief: "1" }, { id: "gatherer-2", role: "scout", title: "2", brief: "2" }, { id: "gatherer-3", role: "researcher", title: "3", brief: "3" }] },
       parts: {
@@ -7264,7 +7267,7 @@ test("Step 8 Fix 2 Finding 2: incremental paneId persistence while sibling launc
       v: 1, runId: runIdC, snippetId: "s-rec-j-run", spaceId: "sp1", spaceKey, spaceName: "demo",
       startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: cC.cwd, treeRoot: cC.cwd,
       packetFileName: "20261218-150001-f2c.md", packetPath: pktC, baseText: "Recover pending lead-join with running state.json",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "join", leadPlanTokens: 1000, plan: { summary: "F2C", gatherers: [] },
       parts: {
         "lead-join": { dir: pLjC.partDir, dev: pLjC.partDev, ino: pLjC.partIno, paneId: null, launched: false, role: "lead", status: "pending", tokens: 0, seconds: 0, snippetBeginTag: ljSB, snippetEndTag: ljSE, packetBeginTag: ljPB, packetEndTag: ljPE, cap: 19000 },
@@ -7292,7 +7295,7 @@ test("Step 8 Fix 2 Finding 2: incremental paneId persistence while sibling launc
       v: 1, runId: runIdD, snippetId: "s-rec-g-ev", spaceId: "sp1", spaceKey, spaceName: "demo",
       startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: cD.cwd, treeRoot: cD.cwd,
       packetFileName: "20261218-150002-f2d.md", packetPath: pktD, baseText: "Recover pending gatherer with events.jsonl only",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "gather", leadPlanTokens: 1000,
       plan: { summary: "F2D", gatherers: [{ id: "gatherer-1", role: "scout", title: "1", brief: "1" }, { id: "gatherer-2", role: "scout", title: "2", brief: "2" }, { id: "gatherer-3", role: "researcher", title: "3", brief: "3" }] },
       parts: {
@@ -7418,7 +7421,7 @@ test("Step 8 Fix 2 Finding 3: recovery stops and awaits live gatherer before per
 
   const seedCase = async ({ snippetId, runId, tag }) => {
     const c = await createPrivateRunDir({ exec: baseExec, scratchDir, cwd, runId });
-    const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
+    const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
     const g1B = `<<<ENHANCE_FINDINGS_BEGIN_f3a_${tag}>>>`;
     const g1E = `<<<ENHANCE_FINDINGS_END_f3a_${tag}>>>`;
     const g3B = `<<<ENHANCE_FINDINGS_BEGIN_f3c_${tag}>>>`;
@@ -7449,7 +7452,7 @@ test("Step 8 Fix 2 Finding 3: recovery stops and awaits live gatherer before per
         v: 1, runId, snippetId, spaceId: "sp1", spaceKey, spaceName: "demo",
         startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: c.cwd, treeRoot: c.cwd,
         packetFileName: pktName, packetPath: pktPath, baseText: "orig",
-        launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+        launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
         phase: "gather", leadPlanTokens: 1000,
         plan: { summary: "F3", gatherers: [{ id: "gatherer-1", role: "scout", title: "1", brief: "1" }, { id: "gatherer-2", role: "scout", title: "2", brief: "2" }, { id: "gatherer-3", role: "researcher", title: "3", brief: "3" }] },
         parts: {
@@ -7573,7 +7576,7 @@ test("Step 8 Fix 2 Finding 4: >=2 gatherer caps or failures during live monitori
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -7712,7 +7715,7 @@ test("Step 8 Fix 2 coverage gaps: discoverPrivateRunParts returns verified parts
 
   // Gap A: DISCOVER_RUN_PARTS_PY returns verified existing parts + planInvalid:true when plan.json has invalid JSON!
   const cCorrupt = await createPrivateRunDir({ exec: baseExec, scratchDir, cwd, runId: "enh-l-corrupt-plan" });
-  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
+  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
   const pLp = await writePrivateRunPartFiles({ exec: baseExec, writeTextFile, runDir: cCorrupt.runDir, runDev: cCorrupt.runDev, runIno: cCorrupt.runIno, cwd: cCorrupt.cwd, partKey: "lead-plan", runtimeDir, requestObj: baseReq, promptText: "lp" });
   const pG1 = await writePrivateRunPartFiles({ exec: baseExec, writeTextFile, runDir: cCorrupt.runDir, runDev: cCorrupt.runDev, runIno: cCorrupt.runIno, cwd: cCorrupt.cwd, partKey: "gatherer-1", runtimeDir, requestObj: baseReq, promptText: "Gatherer: gatherer-1\n<<<ENHANCE_FINDINGS_BEGIN_gapc>>>\n<<<ENHANCE_FINDINGS_END_gapc>>>\n" });
   writeFileSync(join(cCorrupt.runDir, "plan.json"), "{not-valid-json", { mode: 0o600 });
@@ -8006,7 +8009,7 @@ test("Step 8 Fix 3 Finding 1: hidden running gatherer with state.json read error
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -8097,7 +8100,7 @@ test("Step 8 Fix 3 Finding 1: hidden running gatherer with state.json read error
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -8208,7 +8211,7 @@ test("Step 8 Fix 3 Finding 1: hidden running gatherer with state.json read error
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -8288,7 +8291,7 @@ test("Step 8 Fix 3 Finding 2: lead-plan and lead-join inspection errors stop and
 
   const hcF2 = makeFakeHcRunner();
   t.after(() => hcF2.cleanup());
-  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
+  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
   const isPidAlive = (pid) => {
     try { process.kill(pid, 0); return true; } catch { return false; }
   };
@@ -8318,7 +8321,7 @@ test("Step 8 Fix 3 Finding 2: lead-plan and lead-join inspection errors stop and
       v: 1, runId: lpRunId, snippetId: "s-lp-insp-err", spaceId: "sp1", spaceKey, spaceName: "demo",
       startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: cLp.cwd, treeRoot: cLp.cwd,
       packetFileName: "20261218-160000-f3lp.md", packetPath: pktLp, baseText: "Live lead-plan inspection error",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "plan", leadPlanTokens: 0, plan: null,
       parts: {
         "lead-plan": { dir: pLp.partDir, dev: pLp.partDev, ino: pLp.partIno, paneId: lpAddr, launched: true, role: "lead", status: "running", tokens: 0, seconds: 0, beginTag: lpB, endTag: lpE, cap: 20000 },
@@ -8360,7 +8363,7 @@ test("Step 8 Fix 3 Finding 2: lead-plan and lead-join inspection errors stop and
       v: 1, runId: ljRunId, snippetId: "s-lj-insp-err", spaceId: "sp1", spaceKey, spaceName: "demo",
       startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: cLj.cwd, treeRoot: cLj.cwd,
       packetFileName: "20261218-160001-f3lj.md", packetPath: pktLj, baseText: "Live lead-join inspection error",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "join", leadPlanTokens: 1000, plan: { summary: "F3-2", gatherers: [] },
       parts: {
         "lead-plan": { status: "done", tokens: 1000, seconds: 1, paneId: null },
@@ -8550,7 +8553,7 @@ test("Step 8 Fix 3 Finding 3: pane status save and persistLaunchedState plan sav
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -8626,7 +8629,7 @@ test("Step 8 Fix 3 Finding 3: pane status save and persistLaunchedState plan sav
     getContext: () => ({
       enabled: true, isRemote: false, space: "sp1", spaceKey, spaceName: "demo",
       scratchDir, cwd, treeRoot: cwd, runtimeDir,
-      modelChoice: { harness: "claude", model: "sonnet5.5", thinking: "medium" },
+      modelChoice: { harness: "claude", model: "sonnet5.6", thinking: "medium" },
       caps: { small: 50000, medium: 150000, large: 20000, chat: 75000 },
       machineModels: makeFakeModels(),
     }),
@@ -8665,7 +8668,7 @@ test("Step 8 Fix 3 Finding 4: valid gather plan recovery with persisted stopRequ
 
   const runId = "enh-l-f3-valid-stop";
   const c = await createPrivateRunDir({ exec: baseExec, scratchDir, cwd, runId });
-  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
+  const baseReq = { harness: "claude", mode: "large", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude", web: false, token_cap: 20000, timeout_sec: 2400 };
   const g1B = "<<<ENHANCE_FINDINGS_BEGIN_f3f4>>>"; const g1E = "<<<ENHANCE_FINDINGS_END_f3f4>>>";
   const pG1 = await writePrivateRunPartFiles({
     exec: baseExec, writeTextFile, runDir: c.runDir, runDev: c.runDev, runIno: c.runIno, cwd: c.cwd,
@@ -8679,7 +8682,7 @@ test("Step 8 Fix 3 Finding 4: valid gather plan recovery with persisted stopRequ
       v: 1, runId, snippetId: "s-valid-plan-stopfail", spaceId: "sp1", spaceKey, spaceName: "demo",
       startedAt: 1000, cap: 20000, timeoutSec: 2400, cwd: c.cwd, treeRoot: c.cwd,
       packetFileName: pktName, packetPath: pktPath, baseText: "Valid gather plan recovery Stop retry",
-      launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+      launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
       phase: "gather", leadPlanTokens: 1000,
       plan: {
         summary: "F3-4",
@@ -8779,7 +8782,7 @@ test("Step 8 Fix 4: visible running sibling with failed stop write and failed pa
   const baseReq = {
     harness: "claude",
     mode: "large",
-    model: "claude-sonnet-5-5",
+    model: "claude-sonnet-5-6",
     thinking: "medium",
     launcher: "claude",
     web: false,
@@ -8907,7 +8910,7 @@ test("Step 8 Fix 4: visible running sibling with failed stop write and failed pa
         v: 1, runId, snippetId: "s-fix4-app", spaceId: "sp1", spaceKey, spaceName: "demo",
         startedAt: 9_000, cap: 20000, timeoutSec: 2400, cwd: c.cwd, treeRoot: c.cwd,
         packetFileName: pktName, packetPath: pktPath, baseText: "Visible liveInApp sibling failed stop and close",
-        launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+        launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
         phase: "gather", leadPlanTokens: 500,
         plan: {
           summary: "Fix 4 Subcase A",
@@ -9095,7 +9098,7 @@ test("Step 8 Fix 4: visible running sibling with failed stop write and failed pa
         v: 1, runId, snippetId: "s-fix4-core", spaceId: "sp1", spaceKey, spaceName: "demo",
         startedAt: 49_000, cap: 20000, timeoutSec: 2400, cwd: c.cwd, treeRoot: c.cwd,
         packetFileName: pktName, packetPath: pktPath, baseText: "Visible liveInCore sibling failed stop and close",
-        launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+        launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
         phase: "gather", leadPlanTokens: 500,
         plan: {
           summary: "Fix 4 Subcase B",
@@ -9235,7 +9238,7 @@ test("Step 8 Fix 5: Retry Stop advancing abortRequestedAt during in-flight core 
   const baseReq = {
     harness: "claude",
     mode: "large",
-    model: "claude-sonnet-5-5",
+    model: "claude-sonnet-5-6",
     thinking: "medium",
     launcher: "claude",
     web: false,
@@ -9373,7 +9376,7 @@ test("Step 8 Fix 5: Retry Stop advancing abortRequestedAt during in-flight core 
         packetFileName: pktName,
         packetPath: pktPath,
         baseText,
-        launch: { harness: "claude", model: "claude-sonnet-5-5", thinking: "medium", launcher: "claude" },
+        launch: { harness: "claude", model: "claude-sonnet-5-6", thinking: "medium", launcher: "claude" },
         phase: "plan",
         leadPlanTokens: 0,
         plan: null,

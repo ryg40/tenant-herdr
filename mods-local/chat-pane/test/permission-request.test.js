@@ -444,6 +444,24 @@ for (const label of ["partial", "foreign", "side chain", "invalid side", "invali
   });
 }
 
+test("a Claude question gets its record when the call row comes late and in two writes", async (t) => {
+  const { input, answer, env, spool, rows, save } = questionCase(t);
+  const call = rows.pop();
+  save();
+  const { child, done } = spawnHook(JSON.stringify(input), env);
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const line = JSON.stringify({ sessionId: input.session_id, ...call });
+  await new Promise((r) => setTimeout(r, 1700)); // fixed-wait: Claude Code writes the call row late
+  appendFileSync(input.transcript_path, line.slice(0, 40));
+  await new Promise((r) => setTimeout(r, 200)); // fixed-wait: the hook reads the row while it is incomplete
+  appendFileSync(input.transcript_path, line.slice(40) + "\n");
+  const record = await waitRecord(spool, child);
+  assert.ok(record, "no question record");
+  assert.equal(JSON.parse(readFileSync(record.file)).tool_call_id, answer.tool_call_id);
+  writeFileSync(path.join(spool, record.id + ".answer.json"), JSON.stringify(answer), { mode: 0o600 });
+  assert.equal(JSON.parse((await done).stdout).hookSpecificOutput.decision.behavior, "allow");
+});
+
 test("a terminal result closes a Claude question while the terminal still reports blocked", { timeout: 1900 }, async (t) => {
   const { input, answer, env, state, spool } = questionCase(t);
   const { done, child } = spawnHook(JSON.stringify(input), env);

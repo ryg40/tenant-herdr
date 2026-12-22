@@ -24,6 +24,12 @@ vim.opt.termguicolors = true
 vim.opt.mouse = "a"
 vim.opt.signcolumn = "yes"
 vim.opt.showmode = false
+-- Soft wrap at word boundaries; a wrapped line keeps its indent. Off leaves the base config's value.
+if features.wrap ~= false then
+  vim.opt.wrap = true
+  vim.opt.linebreak = true
+  vim.opt.breakindent = true
+end
 if not lazy then
   vim.opt.fillchars:append({ eob = " " })
   vim.opt.autoread = true
@@ -39,6 +45,8 @@ local function grid()
   for _, name in ipairs({ "Normal", "NormalNC", "SignColumn", "EndOfBuffer" }) do
     vim.api.nvim_set_hl(0, name, {})
   end
+  -- The row of key hints (tenant_editor/footer.lua) has no band of its own.
+  if features.chrome ~= false then vim.api.nvim_set_hl(0, "StatusLine", {}) end
 end
 -- The TUI can detect a light background after init.lua and reset the palette.
 vim.api.nvim_create_autocmd({ "ColorScheme", "VimEnter" }, { callback = vim.schedule_wrap(grid) })

@@ -117,6 +117,7 @@ test("side view composes Marks, Chat, Snippets, Queue (folded), manages Textarea
       export const v_flex = () => globalThis.__snippetsViewTest.makeElement("v_flex");
       export const Checkbox = { new: (id) => globalThis.__snippetsViewTest.makeElement("Checkbox", id) };
       export const Textarea = { new: (st) => { const e = globalThis.__snippetsViewTest.makeElement("Textarea"); e.__node.state = st; return e; } };
+      export const TextView = { markdown: (id, text) => { const e = globalThis.__snippetsViewTest.makeElement("TextView", id); e.child(text); return e; } };
       export const TextareaState = { new: (opts) => globalThis.__snippetsViewTest.newTextareaState(opts) };
     `,
     herdr: `
@@ -394,6 +395,7 @@ test("in-flight and failed snippet drafts survive stale refreshes, chain mid-fli
       export const v_flex = () => globalThis.__snippetsViewTest.makeElement("v_flex");
       export const Checkbox = { new: (id) => globalThis.__snippetsViewTest.makeElement("Checkbox", id) };
       export const Textarea = { new: (st) => { const e = globalThis.__snippetsViewTest.makeElement("Textarea"); e.__node.state = st; return e; } };
+      export const TextView = { markdown: (id, text) => { const e = globalThis.__snippetsViewTest.makeElement("TextView", id); e.child(text); return e; } };
       export const TextareaState = { new: (opts) => globalThis.__snippetsViewTest.newTextareaState(opts) };
     `,
     herdr: `
@@ -609,6 +611,7 @@ test("pending delete blurs focused textarea outside render, renders read-only di
       export const v_flex = () => globalThis.__snippetsViewTest.makeElement("v_flex");
       export const Checkbox = { new: (id) => globalThis.__snippetsViewTest.makeElement("Checkbox", id) };
       export const Textarea = { new: (st) => { const e = globalThis.__snippetsViewTest.makeElement("Textarea"); e.__node.state = st; return e; } };
+      export const TextView = { markdown: (id, text) => { const e = globalThis.__snippetsViewTest.makeElement("TextView", id); e.child(text); return e; } };
       export const TextareaState = { new: (opts) => globalThis.__snippetsViewTest.newTextareaState(opts) };
     `,
     herdr: `

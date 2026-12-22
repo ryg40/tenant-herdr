@@ -43,6 +43,11 @@ export const CODEX_FLOOR_MS = 2 * 300_000 + 33_000;
 const ACCOUNT_HASH = /^[0-9a-f]{12}$/;
 /** The footer runs `agy` one time in 5 minutes and keeps a reading for three poll periods. */
 export const ANTIGRAVITY_LIFETIME_MS = Math.max(3 * 5 * MINUTE, FLOOR_MS) + REFRESH_MS;
+/**
+ * Pi polls Google AI Ultra one time in 5 minutes. The Claude Code status line keeps a reading for that poll and the
+ * lifetime floor (5 minutes + 153 s); then one refresh of the mod.
+ */
+export const GOOGLE_LIFETIME_MS = 5 * MINUTE + FLOOR_MS + REFRESH_MS;
 /** The footer polls OpenRouter one time in 5 minutes and keeps a reading for three poll periods (15 minutes). */
 export const OPENROUTER_LIFETIME_MS = Math.max(3 * 5 * MINUTE, FLOOR_MS) + REFRESH_MS;
 /** The footer's back-off after a sign-in request of `agy`. A longer back-off in the file does not hold. */
@@ -89,7 +94,7 @@ export const FILE_KEYS = [
   "store",
   "usage", ...CLAUDE_SLOTS.map((slot) => `usage-${slot}`),
   "rate-limits", ...CLAUDE_SLOTS.map((slot) => `rate-limits-${slot}`),
-  "codex", "copilot", "antigravity", "openrouter",
+  "codex", "copilot", "antigravity", "openrouter", "google",
 ];
 
 /**
@@ -385,6 +390,26 @@ export function copilotRows(file, now) {
   }];
 }
 
+// --- Google AI Ultra: the shared reading of google-ultra-usage in Pi ----------------------------------------------
+
+/**
+ * `google-ultra-<login>.json` of google-ultra-usage, of the login of the Pi profile (quota_read.py picks the file):
+ * `{ checkedAt, remaining, resetsAt }`, the percent left of the monthly allowance and its reset in epoch ms. A reading
+ * with only `checkedAt` (a poll that runs now or that failed) shows `month n/a`, as `Google unknown` in the footer.
+ */
+export function googleRows(file, now) {
+  const v = record(file);
+  const at = readingTime(v?.checkedAt, now);
+  if (at === undefined || now - at > MAX_AGE_MS) return [];
+  const remaining = percentOf(v.remaining);
+  const resetsAt = resetTime(finite(v.resetsAt), now);
+  const window = remaining !== undefined && resetsAt !== undefined ? { label: "month", remaining, resetsAt } : { label: "month", unavailable: true };
+  return [{
+    id: "google", provider: "google", label: "Google", order: 1050, state: "ok", windows: [window],
+    checkedAt: at, lifetime: GOOGLE_LIFETIME_MS, sources: ["google-ultra-<login>.json"],
+  }];
+}
+
 // --- OpenRouter: the shared reading of ops-footer ---------------------------------------------------------------
 
 /** The fixed US dollar scale of the OpenRouter chip: empty at $0 left, full at $25 left or more. */
@@ -468,7 +493,7 @@ export function chipText(label, level, remaining) {
 }
 
 /**
- * Every row in identity order: Codex accounts, Claude accounts, Copilot, Antigravity. An account with no
+ * Every row in identity order: Codex accounts, Claude accounts, Copilot, Google, Antigravity, OpenRouter. An account with no
  * window and no error takes no row. Severity, percent and reset time never change the order.
  */
 export function buildRows(files, now, options = {}) {
@@ -476,6 +501,7 @@ export function buildRows(files, now, options = {}) {
     ...codexRows(files.codex, now),
     ...claudeRows(files, now, options),
     ...copilotRows(files.copilot, now),
+    ...googleRows(files.google, now),
     ...antigravityRows(files.antigravity, now),
     ...openrouterRows(files.openrouter, now),
   ].filter((r) => r.state === "error" || r.windows.length);
@@ -567,6 +593,7 @@ export function sourceNotes(rows) {
     { name: "Codex", text: has(/^codex\d+$/) ? "codex-usage.json" : "no shared reading" },
     { name: "Claude", text: has(/^claude\d?$/) ? "usage and rate-limits files" : "no shared reading" },
     { name: "Copilot", text: has(/^copilot$/) ? "copilot-usage.json" : "no shared reading" },
+    { name: "Google", text: has(/^google$/) ? "google-ultra-<login>.json" : "no shared reading" },
     { name: "Antigravity", text: has(/^antigravity$/) ? "antigravity-usage.json" : "no shared reading" },
     { name: "OpenRouter", text: has(/^openrouter$/) ? "openrouter-usage.json" : "no shared reading" },
   ];

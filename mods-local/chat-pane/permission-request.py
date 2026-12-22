@@ -11,6 +11,8 @@ TMP_NAME_RE = re.compile(r"\A\.tmp\.req_[0-9a-f]{32}\.[0-9]+\.[0-9a-f]{8}\Z")
 TOOL_MAX, ARG_MAX, RECORD_MAX_BYTES, ANSWER_MAX_BYTES = 128, 2000, 16384, 4096
 WAIT_S, STATE_POLL_S, ANSWER_POLL_S, START_GRACE_S, HC_TIMEOUT_S = 600.0, 0.25, 0.05, 2.0, 0.75
 MAX_AGE_S, MAX_RECORDS, DENY_MESSAGE = 3600, 200, "Denied from the phone."
+# Claude Code 2.1.353 writes the call row of a question 0.1 to 1.7 s after PermissionRequest.
+ROW_WAIT_S, ROW_POLL_S = 3.0, 0.05
 NO_HARD_LINKS = {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS}
 ARG_KEYS = ("command", "cmd", "file_path", "notebook_path", "path", "url", "uri", "pattern", "query", "skill", "description")
 SPOOL_PARTS = (".local", "state", "herdr-app", "chat-requests")
@@ -74,7 +76,11 @@ ALIASES = {
     "terminal": ("terminal", "terminal_id", "terminalId", "address"),
     "report": ("status", "report"),
 }
-MISSING, CONFLICT = object(), object()
+MISSING, CONFLICT, NOT_YET = object(), object(), object()
+
+
+class IncompleteTranscript(ValueError):
+    pass
 
 
 def identity(obj, field, tool_use=False):
@@ -163,7 +169,7 @@ def transcript_rows(data, helper, terminal, *, polling=False):
         partial = start and handle.read(1) != b"\n"
         lines = handle.read(st.st_size - start).split(b"\n")
     if lines.pop() and not polling:
-        raise ValueError("incomplete transcript")
+        raise IncompleteTranscript("incomplete transcript")
     for line in lines[1 if partial else 0:]:
         if not line:
             continue
@@ -199,7 +205,10 @@ def pending_call(data, helper, terminal=None):
                 if block.get("name") == "AskUserQuestion":
                     questions[call] = (prompt, block["input"])
     pending = questions.keys() - completed
-    if prompt != data["prompt_id"] or len(pending) != 1:
+    # A later row can still bring the call of this prompt. Every other mismatch is a refusal.
+    if prompt != data["prompt_id"] or not any(questions[c][0] == prompt for c in pending):
+        return NOT_YET
+    if len(pending) != 1:
         return None
     call = next(iter(pending))
     call_prompt, tool_input = questions[call]
@@ -216,6 +225,28 @@ def completed_call(data, helper, rec):
                                     and ids.get("tool", rec["tool"]) == rec["tool"] for ids, _ in tools):
             return True
     return False
+
+
+def poll_call(data, helper, terminal):
+    # Read again only when the transcript changed: each read parses up to 4 MiB.
+    end, seen = time.monotonic() + ROW_WAIT_S, None
+    while True:
+        try:
+            st = os.stat(data["transcript_path"], follow_symlinks=False)
+            mark = (st.st_size, st.st_mtime_ns)
+        except (OSError, KeyError, TypeError, ValueError):
+            mark = None  # The read below then fails as before.
+        if mark is None or mark != seen:
+            seen = mark
+            try:
+                call = pending_call(data, helper, terminal)
+            except IncompleteTranscript:  # Claude Code is writing the row now.
+                call = NOT_YET
+            if call is not NOT_YET:
+                return call
+        if time.monotonic() >= end:
+            return None
+        time.sleep(ROW_POLL_S)
 
 
 def question_record(data, terminal, wait_s, helper):
@@ -239,13 +270,7 @@ def question_record(data, terminal, wait_s, helper):
         questions.append({"question": q["question"], "header": q["header"], "multi_select": q["multiSelect"], "options": options})
     if not helper["questions_ok"](questions):
         return None
-    call = pending_call(data, helper, terminal)
-    # Claude may still be flushing the matching PreToolUse entry.
-    for _ in range(5):
-        if call:
-            break
-        time.sleep(0.05)
-        call = pending_call(data, helper, terminal)
+    call = poll_call(data, helper, terminal)
     if not call:
         return None
     sid = data["session_id"]

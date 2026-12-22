@@ -104,22 +104,22 @@ export const ROLES = [
   {
     id: "coordinator",
     label: "Coordinator",
-    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon", "agy/neon", "agy/opus"],
+    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon", "google/helium", "agy/neon", "agy/helium", "agy/opus"],
   },
   {
     id: "researcher",
     label: "Researcher / Scout",
-    models: ["Any", "claude/sonnet", "claude/haiku", "codex/luna", "codex/terra", "agy/sonnet"],
+    models: ["Any", "claude/sonnet", "claude/haiku", "codex/luna", "codex/terra", "agy/helium", "agy/sonnet"],
   },
   {
     id: "worker",
     label: "Worker",
-    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon", "agy/neon", "agy/opus"],
+    models: ["Any", "claude/opus", "claude/fable", "codex/sol", "codex/astra", "google/neon", "google/helium", "agy/neon", "agy/helium", "agy/opus"],
   },
   {
     id: "reviewer",
     label: "Reviewer",
-    models: ["Any", "claude/sonnet", "claude/opus", "codex/sol", "codex/astra", "codex/terra", "codex/luna", "google/neon", "agy/neon", "agy/opus", "agy/sonnet"],
+    models: ["Any", "claude/sonnet", "claude/opus", "codex/sol", "codex/astra", "codex/terra", "codex/luna", "google/neon", "google/helium", "agy/neon", "agy/helium", "agy/opus", "agy/sonnet"],
   },
 ];
 
@@ -132,11 +132,14 @@ export const THINKING = {
   copilot: ["Any", ...KNOWN_THINKING_LEVELS],
 };
 
-// Per-model overrides where a model offers fewer levels than its provider (agy Claude slugs end at high).
+// Per-model overrides where the levels differ from the provider default.
 // codex/astra is gpt-6.3-astra since Pi 1.10.0: it rejects reasoning effort none and minimal,
 // so it starts at low (the same list as the helper herdr-role-set).
 export const MODEL_THINKING = {
   "codex/astra": ["Any", "low", "medium", "high", "xhigh", "max"],
+  // Unlike Neon, google-ai-ultra/gemini-helium also accepts a saved minimal level.
+  "google/helium": ["Any", "minimal", "low", "medium", "high", "xhigh"],
+  "agy/helium": ["Any", "low", "medium", "high", "xhigh"],
   "agy/opus": ["Any", "low", "medium", "high"],
   "agy/sonnet": ["Any", "low", "medium", "high"],
 };
@@ -253,6 +256,30 @@ const PROVIDER_HARNESS = { claude: "claude", codex: "pi", google: "pi", agy: "ag
  */
 export const FIXED_LABEL_HARNESS = Object.fromEntries(FIXED_LABELS.map((label) => [label, PROVIDER_HARNESS[providerOf(label)] ?? null]));
 
+/**
+ * The harnesses that the kit of a machine starts, read from its `--models` answer: the harness of each row of its
+ * usable model table and of each `table.labels` entry. A kit edition lists rows and labels only of the harnesses
+ * that it starts (`edition_row` of the helper: the core kit lists pi alone). Null when the answer names no harness
+ * (no answer yet, an old helper, no table file, a table that is not valid): every fixed label then stays as before.
+ */
+export function kitHarnesses(machineModels = null) {
+  const table = usableTable(machineModels);
+  if (!table) return null;
+  const harnesses = new Set(table.rows.map((row) => row.harness));
+  for (const entry of Object.values(table.labels ?? {})) {
+    if (typeof entry?.harness === "string") harnesses.add(entry.harness);
+  }
+  return harnesses.size ? harnesses : null;
+}
+
+/** The harness of a fixed label when the kit of the machine does not start it (`kitHarnesses`), else null. */
+export function missingHarnessOf(model, machineModels = null) {
+  if (!FIXED_LABEL_SET.has(model)) return null;
+  const harness = FIXED_LABEL_HARNESS[model];
+  const harnesses = kitHarnesses(machineModels);
+  return harness && harnesses && !harnesses.has(harness) ? harness : null;
+}
+
 export function roleById(id) {
   return ROLE_BY_ID.get(id) ?? null;
 }
@@ -310,14 +337,23 @@ export function choiceName(entry, machineModels = null) {
   return tableChoiceName(entry, machineModels) ?? displayModelName(entry.model);
 }
 
-/** The tooltip of a saved choice with a table meaning (`role-set-table.js`), or null for the present text. */
+/**
+ * The tooltip of a saved choice with a table meaning (`role-set-table.js`), or null for the present text. A fixed
+ * label of a harness that the kit of the machine does not start names that harness.
+ */
 export function choiceTooltip(entry, machineModels = null, { rowProblem = true } = {}) {
+  const missing = missingHarnessOf(entry?.model, machineModels);
+  if (missing) {
+    const level = typeof entry.thinking === "string" && entry.thinking !== "Any" ? ` · ${entry.thinking}` : "";
+    return `${entry.model}${level}: not available: it needs the harness ${missing}, which the kit of this machine does not start`;
+  }
   return tableChoiceTooltip(entry, machineModels, { fixed: FIXED_LABEL_SET.has(entry?.model), rowProblem });
 }
 
 /** The marks of a saved choice on its tile: `{ account, problem, fixed }` (`tableChoiceMarks`). */
 export function choiceMarks(entry, machineModels = null) {
-  return tableChoiceMarks(entry, machineModels, { fixed: FIXED_LABEL_SET.has(entry?.model) });
+  const fixed = FIXED_LABEL_SET.has(entry?.model) && !missingHarnessOf(entry?.model, machineModels);
+  return tableChoiceMarks(entry, machineModels, { fixed });
 }
 
 /** The provider key of the color of a saved choice: the family of its row, else the provider of its label. */
@@ -385,6 +421,9 @@ export function roleModelList(roleOrId, choices = [], machineModels = null, { ma
     if (isTableLabel(c.model) && !tableRowOf(c.model, machineModels)) {
       const lost = isModelUnavailable(c.model, machineModels);
       items.push({ type: "saved", model: c.model, name: displayModelName(c.model), provider: "any", mark: lost ? "not available" : null, error: lost, tip: choiceTooltip(c, machineModels) ?? c.model });
+    } else if (missingHarnessOf(c.model, machineModels)) {
+      // A fixed label of a harness that the kit does not start: kept as saved, marked, never offered.
+      items.push({ type: "saved", model: c.model, name: c.model, provider: providerOf(c.model), mark: "not available", error: true, tip: choiceTooltip(c, machineModels) });
     } else if (table && FIXED_LABEL_SET.has(c.model)) {
       const row = followedRowOf(c.model, c.thinking, machineModels);
       if (!row) {
@@ -454,23 +493,26 @@ export function modelsForRole(roleOrId, machineModels = null) {
 }
 
 /**
- * True when a pick of `model` for `role` is allowed: a fixed label of the role (a saved one keeps working,
- * and the helper accepts it), a row of the machine's usable table, or a Copilot model of the machine.
+ * True when a pick of `model` for `role` is allowed: a fixed label of the role whose harness the kit of the
+ * machine starts (`missingHarnessOf`; a saved one keeps working, and the helper accepts it), a row of the
+ * machine's usable table, or a Copilot model of the machine.
  */
 export function isAllowedModel(roleOrId, model, machineModels = null) {
   const role = typeof roleOrId === "string" ? roleById(roleOrId) : roleOrId;
   if (!role || typeof model !== "string") return false;
-  if (role.models.includes(model)) return true;
+  if (role.models.includes(model)) return !missingHarnessOf(model, machineModels);
   if (isTableLabel(model)) return Boolean(tableRowOf(model, machineModels));
   return copilotModelsOf(machineModels).includes(model);
 }
 
 /**
- * A saved Copilot key that the machine no longer offers, or a saved table label that the machine's answer
- * does not list (no row, no table file, a table that is not valid, or a helper with no table). Before the
- * machine's `--models` answer, nothing is unavailable.
+ * A saved Copilot key that the machine no longer offers, a saved table label that the machine's answer
+ * does not list (no row, no table file, a table that is not valid, or a helper with no table), or a fixed
+ * label of a harness that the kit of the machine does not start (`missingHarnessOf`). Before the machine's
+ * `--models` answer, nothing is unavailable.
  */
 export function isModelUnavailable(model, machineModels = null) {
+  if (missingHarnessOf(model, machineModels)) return true;
   if (isTableLabel(model)) return tableAnswered(machineModels) && !tableRowOf(model, machineModels);
   if (!isValidCopilotModel(model)) return false;
   if (!machineModels || !machineModels.known) return false;

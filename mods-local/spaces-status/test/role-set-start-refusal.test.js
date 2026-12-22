@@ -49,7 +49,7 @@ async function preview(rs, roles) {
 test("a start_refusal of the dry run turns Start off with its text, and Copy stays on", async () => {
   const roles = { reviewer: { model: "table/pi/astra", thinking: "medium" } };
   const text = "the model table is not valid: /x/model-table.json: row astra: bad. Start launches nothing until the owner fixes the table.";
-  const { rs, starts } = runnerWith({ models: modelsAnswer(), answer: dryRun({ start_refusal: text, handoff_command: "/tenantext:handoff_coordinator claude claude-opus-5-5" }) });
+  const { rs, starts } = runnerWith({ models: modelsAnswer(), answer: dryRun({ start_refusal: text, handoff_command: "/tenantext:handoff_coordinator claude claude-opus-5-6" }) });
   const st = await preview(rs, roles);
   assert.equal(st.startRefusal, text);
   assert.equal(rs.canStart(space, roles, { reachable: true }), false);

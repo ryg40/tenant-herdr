@@ -761,7 +761,7 @@ export function pickedTurnStateMark(entry, {
   return { kind: "pending", text: "\u2014", label: "no reply yet", hadToolError: false };
 }
 
-/** Header subtitle beside the agent name: model and thinking level (e.g. `claude-opus-5-5, high`). */
+/** Header subtitle beside the agent name: model and thinking level (e.g. `claude-opus-5-6, high`). */
 export function formatHeaderModel({ model = null, modelProvider = null, modelId = null, thinkingLevel = null, agent = null } = {}) {
   const id = parseModelIdentity({ model, modelProvider, modelId, agent });
   const parts = [];

@@ -1,12 +1,16 @@
 """Tests of scripts/mods-local, on a copy of the tool beside a small checkout, with a temporary
-app home, HOME, TMPDIR and Claude Code config folder.
+app home, HOME, TMPDIR and Claude Code config folder. Also tests scripts/heavy-job and the
+ratchet of fixed-time waits of scripts/test-mods.
 
 Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p test_mods_local.py
 """
+import fcntl
 import json
 import os
+import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1008,6 +1012,140 @@ class ModsLocal(unittest.TestCase):
         self.ok("install")
         kept = json.loads((self.home / "shared.json").read_text(encoding="utf-8"))
         self.assertEqual(kept.get("workspace.panels"), ["files", "changes"])
+
+
+class HeavyJob(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.home = Path(scratch.name)
+        self.env = dict(os.environ, HOME=scratch.name)
+        # Use the real lock in a private HOME, independent of the load on the test host.
+        self.runner = [sys.executable, "-c",
+                       "import os, runpy, sys; os.getloadavg = lambda: (0, 0, 0); "
+                       "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
+                       str(TOOL.with_name("heavy-job"))]
+
+    def test_second_job_waits_for_the_lock(self):
+        lock = self.home / ".cache/heavy-jobs/heavy.lock"
+        lock.parent.mkdir(parents=True)
+        marker = self.home / "ran"
+        with lock.open("a") as first:
+            fcntl.flock(first, fcntl.LOCK_EX)
+            with subprocess.Popen([*self.runner, "touch", marker], env=self.env, stderr=subprocess.PIPE) as second:
+                try:
+                    # Wait for contention or exit, not an arbitrary process startup delay.
+                    self.assertTrue(select.select([second.stderr], [], [], 10)[0])
+                    self.assertFalse(marker.exists())
+                    fcntl.flock(first, fcntl.LOCK_UN)
+                    self.assertEqual(second.wait(timeout=10), 0)
+                    self.assertTrue(marker.exists())
+                finally:
+                    if second.poll() is None:
+                        second.kill()
+
+    def test_interrupt_waits_for_helper_cleanup(self):
+        # As in test-mods, the driver must get the interrupt and finish a
+        # helper in another session. A line on stdin lets the helper exit.
+        driver = """
+import signal, subprocess
+signal.signal(signal.SIGINT, lambda *_: print('interrupted', flush=True))
+subprocess.run(['sh', '-c', 'echo ready; read line'], start_new_session=True, check=True)
+"""
+        lock = self.home / ".cache/heavy-jobs/heavy.lock"
+        with subprocess.Popen([*self.runner, sys.executable, "-c", driver], env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as job:
+            try:
+                self.assertTrue(select.select([job.stdout], [], [], 10)[0])
+                self.assertEqual(job.stdout.readline(), b"ready\n")
+                job.send_signal(signal.SIGINT)
+                self.assertTrue(select.select([job.stdout], [], [], 10)[0])
+                self.assertEqual(job.stdout.readline(), b"interrupted\n")
+                with lock.open("a") as contender:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertTrue(lock.with_suffix(".holder").exists())
+                    job.stdin.write(b"\n")
+                    job.stdin.flush()
+                    self.assertEqual(job.wait(timeout=10), 0)
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                job.stdin.close()
+                if job.poll() is None:
+                    job.kill()
+
+    @unittest.skipUnless(sys.platform == "linux", "only Linux adopts orphaned helpers (PR_SET_CHILD_SUBREAPER)")
+    def test_interrupt_stops_helper_left_by_dead_driver(self):
+        # As test-mods did on SIGTERM: the driver dies and leaves a helper in
+        # another session. The helper prints its PID and would never end.
+        driver = """
+import subprocess
+subprocess.run(['sh', '-c', 'echo $$; exec sleep infinity'], start_new_session=True)
+"""
+        lock = self.home / ".cache/heavy-jobs/heavy.lock"
+        helper = None
+        with subprocess.Popen([*self.runner, sys.executable, "-c", driver], env=self.env,
+                              stdout=subprocess.PIPE) as job:
+            try:
+                self.assertTrue(select.select([job.stdout], [], [], 10)[0])
+                helper = int(job.stdout.readline())
+                job.send_signal(signal.SIGTERM)
+                self.assertEqual(job.wait(timeout=30), 128 + signal.SIGTERM)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(helper, 0)
+                with lock.open("a") as contender:
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                if job.poll() is None:
+                    job.kill()
+                # When the test fails, the helper must not stay on the host.
+                if helper is not None:
+                    try:
+                        os.kill(helper, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_command_exit_status_passes_through(self):
+        result = subprocess.run([*self.runner, sys.executable, "-c", "import sys; sys.exit(37)"],
+                                env=self.env, timeout=10)
+        self.assertEqual(result.returncode, 37)
+
+
+def wait_line(n, marker=""):
+    """A line of a test file with one fixed-time wait, in a function that no test calls."""
+    return f"function wait{n}() {{ return new Promise((resolve) => setTimeout(resolve, 5)); }}{marker}\n"
+
+
+@unittest.skipIf(shutil.which("node") is None, "no node on PATH")
+class TestWaits(unittest.TestCase):
+    """The ratchet of fixed-time waits of scripts/test-mods --unit, on a copy of the tool beside a
+    small mods-local/ tree."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.repo = Path(scratch.name)
+        (self.repo / "scripts").mkdir()
+        shutil.copy2(TOOL.with_name("test-mods"), self.repo / "scripts/test-mods")
+        (self.repo / "mods-local/m/test").mkdir(parents=True)
+        (self.repo / "mods-local/TEST-WAITS.json").write_text('{"m/test/a.test.js": 1}\n', encoding="utf-8")
+
+    def unit(self, status, *lines):
+        """Runs --unit on a test file with these lines and checks its exit status."""
+        test = 'import test from "node:test";\ntest("passes", () => {});\n' + "".join(lines)
+        (self.repo / "mods-local/m/test/a.test.js").write_text(test, encoding="utf-8")
+        result = subprocess.run([sys.executable, str(self.repo / "scripts/test-mods"), "--unit"],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+
+    def test_a_count_above_the_baseline_fails_the_run(self):
+        self.unit(0, wait_line(1))
+        self.unit(1, wait_line(1), wait_line(2))
+
+    def test_a_marked_wait_does_not_count(self):
+        self.unit(0, wait_line(1), wait_line(2, " // fixed-wait: a reviewed stand-in"))
+        # A marker with no reason is no marker.
+        self.unit(1, wait_line(1), wait_line(2, " // fixed-wait:"))
 
 
 if __name__ == "__main__":

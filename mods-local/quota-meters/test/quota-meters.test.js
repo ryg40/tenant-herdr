@@ -3,6 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -562,7 +563,8 @@ test("only the exact permitted paths are read", (t) => {
   const [readings, preferences] = JSON.parse(listing);
   assert.deepEqual(sorted(readings), sorted(PERMITTED));
   assert.deepEqual(preferences.sort(), ["claude", "codex"].flatMap((p) => [1, 2, 3].map((n) => `${PREFS}/${p}-${n}.json`)));
-  assert.deepEqual([...FILE_KEYS].sort(), PERMITTED.map(([key]) => key).sort());
+  // "google" has no fixed path: the Pi profile names its file (the test of the Google reading below).
+  assert.deepEqual([...FILE_KEYS].sort(), [...PERMITTED.map(([key]) => key), "google"].sort());
   // Each permitted file holds its own time in each time field that the reader writes, and the store its slot, so the
   // answer names the file that each key read. Decoys hold other times and the other slot. They stand where the first
   // version read or could read: the Pi settings, the folders of XDG_CACHE_HOME, XDG_STATE_HOME and PI_CODING_AGENT_DIR,
@@ -583,7 +585,7 @@ test("only the exact permitted paths are read", (t) => {
   }));
   const fieldsOf = (key, i) => (key === "store" ? { active: "1" }
     : key === "codex" || key === "copilot" ? { snapshot: { checkedAt: NOW - i * 1000 } } : { at: NOW - i * 1000 });
-  assert.deepEqual(out, { ok: true, files: Object.fromEntries(PERMITTED.map(([key], i) => [key, fieldsOf(key, i)])), refused: {} });
+  assert.deepEqual(out, { ok: true, files: { ...Object.fromEntries(PERMITTED.map(([key], i) => [key, fieldsOf(key, i)])), google: null }, refused: {} });
 });
 
 test("a symbolic link to a harmless made-up file is refused", (t) => {
@@ -606,6 +608,29 @@ test("a symbolic link to a harmless made-up file is refused", (t) => {
   assert.equal(stdout.includes("harmless"), false);
   // A plain file beside the link still reads and gives its row.
   assert.deepEqual(buildRows(readerFiles(stdout), NOW).map((r) => [r.label, r.sources]), [["Claude", ["rate-limits.json"]]]);
+});
+
+test("Google: only the reading of the login of the Pi profile shows a row", (t) => {
+  // The made-up public keys of two logins, and the file name of each as `sharedReadingPath` of google-ultra-usage makes it.
+  const key = (n) => ({ kty: "EC", crv: "P-256", x: `made-up-x-${n}`, y: `made-up-y-${n}` });
+  const file = (k) => `.cache/claude-pi-footer/google-ultra-${createHash("sha256").update(JSON.stringify([k.x, k.y])).digest("hex").slice(0, 24)}.json`;
+  const auth = (login) => JSON.stringify({ "google-ai-ultra": { type: "oauth", ...login } });
+  const reading = JSON.stringify({ checkedAt: NOW - MIN, remaining: 80, resetsAt: NOW + 10 * DAY });
+  const google = (home) => buildRows(readerFiles(runReader(home)), NOW).filter((r) => r.label === "Google");
+
+  const own = madeUpHome(t, { ".pi/profiles/tenant-pi/auth.json": auth({ dpopKey: key(1) }), [file(key(1))]: reading });
+  assert.equal(google(own).length, 1);
+
+  const other = madeUpHome(t, { ".pi/profiles/tenant-pi/auth.json": auth({ dpopKey: key(1) }), [file(key(2))]: reading });
+  assert.equal(google(other).length, 0);
+
+  // The exact path is a link to the reading of the other login.
+  const link = madeUpHome(t, { ".pi/profiles/tenant-pi/auth.json": auth({ dpopKey: key(1) }), [file(key(2))]: reading });
+  symlinkSync(path.join(link, file(key(2))), path.join(link, file(key(1))));
+  assert.equal(google(link).length, 0);
+
+  const noKey = madeUpHome(t, { ".pi/profiles/tenant-pi/auth.json": auth({}), [file(key(1))]: reading });
+  assert.equal(google(noKey).length, 0);
 });
 
 test("parseJson takes only a JSON object", () => {

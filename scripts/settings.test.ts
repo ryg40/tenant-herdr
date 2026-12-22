@@ -437,7 +437,7 @@ test("Settings saves Windows as no distro", async () => {
 
 test("Editor clicks preserve other shared switches and cannot bypass a disabled master", () => {
   const view = new Settings();
-  const keys = ["column", "chrome", "tree", "preview", "side", "pickr", "queue", "lazyvim"];
+  const keys = ["column", "chrome", "tree", "preview", "side", "pickr", "queue", "lazyvim", "wrap"];
   record = true;
   resetDisk('{"unrelated":true}');
   editorFeatures = { future: 1 };

@@ -17,13 +17,13 @@ const shape = (list) => list.items.map((item) => `${item.type}:${item.type === "
 test("the rows group by family in the order of the first row of each family, and keep table order inside a group", () => {
   // Families interleave in table order: a group collects its rows, and no row is lost or repeated.
   const mm = machineModelsWith(tableField({
-    rows: [claudeRow("opus5.5"), tableRow(), claudeRow("sonnet5.5"), agyRow("neon"), tableRow({ label: "table/pi/gw", name: "gw", family: "codex-gateway", account: "gateway", accounts: ["gateway"], model: "gw/astra" }), tableRow({ label: "table/pi/sol", name: "sol", model: "openai-codex-2/gpt-6.2-sol" })],
+    rows: [claudeRow("opus5.6"), tableRow(), claudeRow("sonnet5.6"), agyRow("neon"), tableRow({ label: "table/pi/gw", name: "gw", family: "codex-gateway", account: "gateway", accounts: ["gateway"], model: "gw/astra" }), tableRow({ label: "table/pi/sol", name: "sol", model: "openai-codex-2/gpt-6.2-sol" })],
     labels: {},
   }));
   for (const role of ROLES) {
     assert.deepEqual(shape(roleModelList(role, [], mm)), [
       "model:Any",
-      "heading:claude", "model:opus5.5", "model:sonnet5.5",
+      "heading:claude", "model:opus5.6", "model:sonnet5.6",
       "heading:codex", "model:astra", "model:sol",
       "heading:antigravity", "model:neon",
       "heading:codex-gateway", "model:gw",

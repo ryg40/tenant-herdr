@@ -10,6 +10,7 @@
     "pickr": true,
     "queue": true,
     "lazyvim": true,
-    "preview": true
+    "preview": true,
+    "wrap": true
   }
 }

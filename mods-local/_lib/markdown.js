@@ -32,6 +32,16 @@ export function openExternalUrl(url, cx) {
   try { cx.open_url(url.trim()); } catch { /* ignore */ }
 }
 
+// Markdown that shows `text` as it was typed: no list, heading, link or code. Each line keeps its
+// own line, and a leading space becomes a no-break space because Markdown drops it.
+export function literalMarkdown(text) {
+  return String(text ?? "").replace(/^\s*\n|\s+$/g, "").split("\n")
+    .map((line) => line
+      .replace(/^[ \t]+/, (lead) => lead.replaceAll("\t", "    ").replaceAll(" ", "\u00a0"))
+      .replace(/[!-/:-@[-`{-~]/g, "\\$&"))
+    .join("\\\n");
+}
+
 // A view without image access gets links with the same labels and targets. A caller that
 // can draw some images passes keepImage(target) to leave those images alone. Fenced
 // code, code spans and indented code stay as written. Where a line can hide a fence or a code span

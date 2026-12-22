@@ -2731,7 +2731,7 @@ async function pressStart({ preview, answer, answeredSpace, during }) {
 }
 
 test("a press of Start copies the valid handoff command plus one space, also with nothing to launch", async () => {
-  const claude = "/tenantext:handoff_coordinator claude claude-fable-5-2 medium roles=worker:claude:claude-opus-5-5:xhigh";
+  const claude = "/tenantext:handoff_coordinator claude claude-fable-5-2 medium roles=worker:claude:claude-opus-5-6:xhigh";
   const pi = "/handoff_coordinator pi sol medium";
   const cases = [
     { preview: claude, answer: claude, last: claude },
@@ -2780,7 +2780,7 @@ test("a refused handoff command or an older helper without the field copies noth
   assert.deepEqual(older.outcome, { ok: true, done: 0 });
 });
 
-const EXAMPLE_ROLE_MODELS_TEXT = "[Herdr app Role models] The owner chose these role models in the window \"Role models\": researcher (also scout): --harness claude --model claude-sonnet-5-5 --thinking high; worker: --harness claude --model claude-opus-5-5 --thinking medium; reviewer: --harness pi --model openai-codex/gpt-6.2-astra --thinking low. Start each pane of these roles with these inputs. They come before the local models file and before your memory of earlier defaults. A later word of the owner for one task or one role comes before them. A role that this line does not name uses the request or the local models file. No reply is needed; continue your work.";
+const EXAMPLE_ROLE_MODELS_TEXT = "[Herdr app Role models] The owner chose these role models in the window \"Role models\": researcher (also scout): --harness claude --model claude-sonnet-5-6 --thinking high; worker: --harness claude --model claude-opus-5-6 --thinking medium; reviewer: --harness pi --model openai-codex/gpt-6.2-astra --thinking low. Start each pane of these roles with these inputs. They come before the local models file and before your memory of earlier defaults. A later word of the owner for one task or one role comes before them. A role that this line does not name uses the request or the local models file. No reply is needed; continue your work.";
 
 test("roleModelsTextOf accepts valid lines up to 2000 chars and refuses bad prefixes, separators, control or invisible chars, or trailing space", () => {
   assert.equal(roleModelsTextOf({ role_models_text: EXAMPLE_ROLE_MODELS_TEXT }), EXAMPLE_ROLE_MODELS_TEXT);
@@ -2810,8 +2810,8 @@ test("roleModelsTextOf accepts valid lines up to 2000 chars and refuses bad pref
 });
 
 test("Copy All and Copy Subagents write dry-run text with no helper run, stay off during Start, and write nothing without a value", async () => {
-  const handoffCommand = "/tenantext:handoff_coordinator claude claude-fable-5-2 medium roles=researcher:claude:claude-sonnet-5-5:high,worker:claude:claude-opus-5-5:medium,reviewer:pi:openai-codex/gpt-6.2-astra:low";
-  const startAnswerCommand = "/tenantext:handoff_coordinator claude claude-opus-5-5 high";
+  const handoffCommand = "/tenantext:handoff_coordinator claude claude-fable-5-2 medium roles=researcher:claude:claude-sonnet-5-6:high,worker:claude:claude-opus-5-6:medium,reviewer:pi:openai-codex/gpt-6.2-astra:low";
+  const startAnswerCommand = "/tenantext:handoff_coordinator claude claude-opus-5-6 high";
   const space = { id: "sp-copy-buttons", machine: null };
   const roles = {
     coordinator: { model: "claude/fable", thinking: "medium" },

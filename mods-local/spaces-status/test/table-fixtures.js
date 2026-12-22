@@ -26,7 +26,7 @@ export function tableField(overrides = {}) {
     error: null,
     active: { claude: "2", codex: "2" },
     rows: [
-      tableRow({ label: "table/claude/opus5.5", name: "opus5.5", harness: "claude", family: "claude", levels: ["low", "medium", "high", "xhigh", "max"], accounts: ["1", "2", "3"], model: "claude-opus-5-5" }),
+      tableRow({ label: "table/claude/opus5.6", name: "opus5.6", harness: "claude", family: "claude", levels: ["low", "medium", "high", "xhigh", "max"], accounts: ["1", "2", "3"], model: "claude-opus-5-6" }),
       tableRow(),
       tableRow({ label: "table/pi/pi-neon", name: "pi-neon", family: "google", account: "google", accounts: ["google"], model: "google-ai-ultra/gemini-4-neon" }),
       tableRow({ label: "table/agy/neon", name: "neon", harness: "agy", family: "antigravity", levels: ["low", "medium", "high", "xhigh"], needs_level: true, account: "antigravity", accounts: ["antigravity"], model: "gemini-4-neon-<level>" }),
@@ -34,7 +34,7 @@ export function tableField(overrides = {}) {
     ],
     left_out: [],
     labels: {
-      "claude/opus": { harness: "claude", exact: "claude-opus-5-5", row: "table/claude/opus5.5", levels: ["low", "medium", "high", "xhigh", "max"], default_level: null, cause: null },
+      "claude/opus": { harness: "claude", exact: "claude-opus-5-6", row: "table/claude/opus5.6", levels: ["low", "medium", "high", "xhigh", "max"], default_level: null, cause: null },
       "codex/astra": { harness: "pi", exact: "openai-codex/gpt-6.3-astra", row: "table/pi/astra", levels: ["low", "medium", "high", "xhigh", "max"], default_level: null, cause: null },
       "google/neon": { harness: "pi", exact: "google-ai-ultra/gemini-4-neon", row: "table/pi/pi-neon", levels: ["low", "medium", "high", "xhigh"], default_level: null, cause: null },
       "agy/neon": { harness: "agy", exact: "gemini-4-neon-<level>", row: "table/agy/neon", levels: ["low", "medium", "high", "xhigh"], default_level: "high", cause: null },

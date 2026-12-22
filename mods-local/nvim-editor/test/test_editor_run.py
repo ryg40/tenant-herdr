@@ -118,7 +118,7 @@ class EditorRunTests(unittest.TestCase):
 
     def test_recorded_streams_exact_tokens_and_cli_flags(self) -> None:
         cases = [
-            ("claude", "claude-sonnet-5-5", "medium", "claude_stream.jsonl", 1450, "Read", "Final claude answer."),
+            ("claude", "claude-sonnet-5-6", "medium", "claude_stream.jsonl", 1450, "Read", "Final claude answer."),
             ("pi", "openai-codex-2/gpt-6.3-astra", "high", "pi_stream.jsonl", 2590, "read", "Final pi answer."),
             ("agy", "gemini-4-hydrogen-low", "low", "agy_stream.jsonl", 3650, "view_file", "Final agy answer."),
         ]
@@ -209,7 +209,7 @@ sys.stdout.write(Path({str(fixture_path)!r}).read_text(encoding="utf-8"))
         self._setup_run({
             "harness": "claude",
             "mode": "chat",
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "thinking": "medium",
             "web": True,
             "cwd": str(self.cwd),
@@ -243,7 +243,7 @@ time.sleep(60)
         self._setup_run({
             "harness": "claude",
             "mode": "small",
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "thinking": "medium",
             "cwd": str(self.cwd),
             "token_cap": 500,
@@ -351,7 +351,7 @@ time.sleep(60)
             "Unicode: café — 日本語\n"
         )
         for harness, model in (
-            ("claude", "claude-sonnet-5-5"),
+            ("claude", "claude-sonnet-5-6"),
             ("pi", "openai-codex-2/gpt-6.3-astra"),
             ("agy", "gemini-4-neon-medium"),
         ):
@@ -405,7 +405,7 @@ else:
         empty_bin.mkdir()
         iso_env = {"PATH": str(empty_bin), "HOME": str(self.tmp)}
         for harness, model, launcher in (
-            ("claude", "claude-sonnet-5-5", "claude2"),
+            ("claude", "claude-sonnet-5-6", "claude2"),
             ("pi", "openai-codex-2/gpt-6.3-astra", "pi"),
             ("agy", "gemini-4-neon-medium", "agy"),
         ):
@@ -451,7 +451,7 @@ print(json.dumps({{"type":"result","subtype":"success","result":"OK","usage":{{"
         req = {
             "harness": "claude",
             "mode": "small",
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "thinking": "medium",
             "account": "2",
             "launcher": "claude2",
@@ -491,7 +491,7 @@ time.sleep(60)
         self._setup_run({
             "harness": "claude",
             "mode": "small",
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "thinking": "low",
             "cwd": str(self.cwd),
             "token_cap": 10000,
@@ -524,7 +524,7 @@ time.sleep(60)
             {
                 "harness": "claude",
                 "mode": "small",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
             },
@@ -547,7 +547,7 @@ time.sleep(60)
                         json.dumps({
                             "harness": "claude",
                             "mode": "small",
-                            "model": "claude-sonnet-5-5",
+                            "model": "claude-sonnet-5-6",
                             "cwd": str(self.cwd),
                             "token_cap": 1000,
                         }),
@@ -570,7 +570,7 @@ time.sleep(60)
             {
                 "harness": "claude",
                 "mode": "small",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(link_cwd),
                 "token_cap": 1000,
             },
@@ -586,7 +586,7 @@ time.sleep(60)
         base_req = {
             "harness": "claude",
             "mode": "small",
-            "model": "claude-sonnet-5-5",
+            "model": "claude-sonnet-5-6",
             "thinking": "medium",
             "cwd": str(self.cwd),
             "token_cap": 1000,
@@ -667,7 +667,7 @@ print(json.dumps({{"type":"result","subtype":"success","result":"Stdin OK","usag
             json.dumps({
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "thinking": "medium",
                 "cwd": str(self.cwd),
                 "token_cap": 10000,
@@ -744,7 +744,7 @@ print(json.dumps({{"type":"assistant","message":{{"id":"a1","usage":{{"input_tok
                     {
                         "harness": "claude",
                         "mode": "chat",
-                        "model": "claude-sonnet-5-5",
+                        "model": "claude-sonnet-5-6",
                         "cwd": str(self.cwd),
                         "token_cap": 100,
                         "timeout_sec": 15,
@@ -940,7 +940,7 @@ time.sleep(60)
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 10000,
                 "timeout_sec": 30,
@@ -971,7 +971,7 @@ sys.stdout.flush()
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 100000,
                 "timeout_sec": 30,
@@ -1000,7 +1000,7 @@ for i in range(5):
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 100000,
                 "timeout_sec": 30,
@@ -1031,7 +1031,7 @@ sys.stdout.flush()
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 100000,
                 "timeout_sec": 30,
@@ -1080,7 +1080,7 @@ sys.stdout.flush()
                     json.dumps({
                         "harness": "claude",
                         "mode": "chat",
-                        "model": "claude-sonnet-5-5",
+                        "model": "claude-sonnet-5-6",
                         "cwd": str(self.cwd),
                         "token_cap": 1000,
                         "timeout_sec": 30,
@@ -1136,7 +1136,7 @@ sys.stdout.flush()
             json.dumps({
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
                 "timeout_sec": 1,
@@ -1169,7 +1169,7 @@ sys.stdout.flush()
             json.dumps({
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
                 "timeout_sec": 10,
@@ -1202,7 +1202,7 @@ sys.stdout.flush()
                     {
                         "harness": "claude",
                         "mode": mode,
-                        "model": "claude-sonnet-5-5",
+                        "model": "claude-sonnet-5-6",
                         "cwd": str(self.cwd),
                         "token_cap": 1000,
                         "timeout_sec": ok_limit,
@@ -1218,7 +1218,7 @@ sys.stdout.flush()
                     {
                         "harness": "claude",
                         "mode": mode,
-                        "model": "claude-sonnet-5-5",
+                        "model": "claude-sonnet-5-6",
                         "cwd": str(self.cwd),
                         "token_cap": 1000,
                         "timeout_sec": over_limit,
@@ -1242,7 +1242,7 @@ sys.stdout.flush()
             json.dumps({
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
             }),
@@ -1260,7 +1260,7 @@ sys.stdout.flush()
                     {
                         "harness": "claude",
                         "mode": "chat",
-                        "model": "claude-sonnet-5-5",
+                        "model": "claude-sonnet-5-6",
                         "cwd": str(self.cwd),
                         "token_cap": 1000,
                     },
@@ -1282,7 +1282,7 @@ sys.stdout.flush()
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
             },
@@ -1301,7 +1301,7 @@ sys.stdout.flush()
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
             },
@@ -1335,7 +1335,7 @@ sys.stdout.flush()
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(link_cwd_parent / "sub"),
                 "token_cap": 1000,
             },
@@ -1365,7 +1365,7 @@ print(json.dumps({{"type":"result","subtype":"success","result":"OK","usage":{{"
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
             },
@@ -1394,7 +1394,7 @@ print(json.dumps({"type":"result","subtype":"success","result":"clean answer","u
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
                 "timeout_sec": 30,
@@ -1427,7 +1427,7 @@ time.sleep(60)
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
                 "timeout_sec": 30,
@@ -1456,7 +1456,7 @@ time.sleep(60)
                         json.dumps({
                             "harness": "claude",
                             "mode": "chat",
-                            "model": "claude-sonnet-5-5",
+                            "model": "claude-sonnet-5-6",
                             "cwd": str(self.cwd),
                             "token_cap": 1000,
                             "timeout_sec": 15,
@@ -1492,7 +1492,7 @@ time.sleep(60)
             {
                 "harness": "claude",
                 "mode": "chat",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "cwd": str(self.cwd),
                 "token_cap": 1000,
                 "timeout_sec": 30,
@@ -1646,7 +1646,7 @@ sys.stdout.flush()
             {
                 "harness": "claude",
                 "mode": "medium",
-                "model": "claude-sonnet-5-5",
+                "model": "claude-sonnet-5-6",
                 "thinking": "medium",
                 "web": True,
                 "cwd": str(self.cwd),

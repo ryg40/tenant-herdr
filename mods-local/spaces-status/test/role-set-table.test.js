@@ -18,6 +18,7 @@ import {
   toggleReviewer,
   reviewerChoices,
   modelsForRole,
+  roleModelList,
   isAllowedModel,
   isModelUnavailable,
   thinkingLevelsFor,
@@ -54,7 +55,7 @@ test("parseModelsOutput reads the table beside the Copilot list, and from a fail
   assert.equal(out.ok, true);
   assert.deepEqual(out.models, ["copilot/gpt-6.2-sol"]);
   assert.equal(out.table.status, "ok");
-  assert.deepEqual(out.table.rows.map((r) => r.label), ["table/claude/opus5.5", "table/pi/astra", "table/pi/pi-neon", "table/agy/neon", "table/agy/agy-opus5.5"]);
+  assert.deepEqual(out.table.rows.map((r) => r.label), ["table/claude/opus5.6", "table/pi/astra", "table/pi/pi-neon", "table/agy/neon", "table/agy/agy-opus5.5"]);
   assert.deepEqual(Object.keys(out.table.labels).sort(), ["agy/neon", "claude/opus", "codex/astra", "codex/terra", "google/neon"]);
 
   const failed = parseModelsOutput({
@@ -121,9 +122,9 @@ test("a table label round-trips through a space set, with its level, before --mo
   const { shared, setShared, store } = memoryShared();
   let roles = setRoleModel({}, "reviewer", "table/pi/astra", mm);
   roles = setRoleThinking(roles, "reviewer", "medium", mm);
-  roles = setRoleModel(roles, "worker", "table/claude/opus5.5", mm);
+  roles = setRoleModel(roles, "worker", "table/claude/opus5.6", mm);
   roles = setRoleThinking(roles, "worker", "max", mm);
-  assert.deepEqual(roles, { worker: { model: "table/claude/opus5.5", thinking: "max" }, reviewer: { model: "table/pi/astra", thinking: "medium" } });
+  assert.deepEqual(roles, { worker: { model: "table/claude/opus5.6", thinking: "max" }, reviewer: { model: "table/pi/astra", thinking: "medium" } });
   writeSpaceRoles(setShared, "sp-1", roles, mm);
   assert.deepEqual(JSON.parse(store.get(spaceKey("sp-1"))), { version: 1, roles });
   assert.deepEqual(readSpaceRoles(shared, "sp-1", null), roles);
@@ -173,7 +174,7 @@ test("with the helper of today (no table), the role lists and texts are those of
 
 test("with a usable table every role offers every row, and the old labels stay pickable", () => {
   const mm = machineModelsWith();
-  const rows = ["table/claude/opus5.5", "table/pi/astra", "table/pi/pi-neon", "table/agy/neon", "table/agy/agy-opus5.5"];
+  const rows = ["table/claude/opus5.6", "table/pi/astra", "table/pi/pi-neon", "table/agy/neon", "table/agy/agy-opus5.5"];
   for (const role of ROLES) {
     assert.deepEqual(modelsForRole(role.id, mm), ["Any", ...rows, "copilot/gpt-6.2-sol"]);
     for (const label of role.models.filter((m) => m !== "Any")) assert.equal(isAllowedModel(role.id, label, mm), true, label);
@@ -182,6 +183,45 @@ test("with a usable table every role offers every row, and the old labels stay p
   const fixed = { coordinator: { model: "claude/opus", thinking: "max" }, worker: { model: "codex/sol", thinking: "minimal" } };
   assert.deepEqual(sanitizeRoles(fixed, mm), fixed);
   assert.deepEqual(setRoleModel(fixed, "worker", "codex/astra", mm), { coordinator: fixed.coordinator, worker: { model: "codex/astra" } });
+});
+
+// A label of the harness claude or agy: an old fixed label or a table label.
+const CLAUDE_OR_AGY = /^(?:table\/)?(?:claude|agy)\//;
+const listedOf = (role, mm) => roleModelList(role.id, [], mm).items.filter((item) => item.type === "model").map((item) => item.model);
+const offeredOf = (role, mm) => [...modelsForRole(role.id, mm), ...listedOf(role, mm)];
+
+test("with --models rows of pi alone, no claude or agy label is offered or allowed", () => {
+  const full = tableField();
+  const piRows = full.rows.filter((row) => row.harness === "pi");
+  // The answer of a kit that starts pi alone (rows and label entries of pi only), and the full answer with the
+  // rows of claude and agy taken out.
+  const answers = [
+    tableField({ rows: piRows, labels: Object.fromEntries(Object.entries(full.labels).filter(([, entry]) => entry.harness === "pi")) }),
+    tableField({ rows: piRows }),
+  ];
+  for (const mm of answers.map(machineModelsWith)) {
+    for (const role of ROLES) {
+      assert.deepEqual(offeredOf(role, mm).filter((model) => CLAUDE_OR_AGY.test(model)), [], role.id);
+      for (const label of role.models.filter((m) => m !== "Any")) {
+        const allowed = !CLAUDE_OR_AGY.test(label);
+        assert.equal(isAllowedModel(role.id, label, mm), allowed, `${role.id} ${label}`);
+        if (!allowed) assert.deepEqual(setRoleModel({}, role.id, label, mm), {}, `${role.id} ${label}`);
+      }
+    }
+    for (const label of ["claude/opus", "agy/neon"]) assert.deepEqual(toggleReviewer({}, label, mm), {}, label);
+  }
+});
+
+test("with --models rows of claude, pi and agy, the same labels as today", () => {
+  const mm = machineModelsWith();
+  assert.deepEqual(new Set(mm.table.rows.map((row) => row.harness)), new Set(["claude", "pi", "agy"]));
+  const today = ["Any", ...mm.table.rows.map((row) => row.label), "copilot/gpt-6.2-sol"];
+  for (const role of ROLES) {
+    assert.deepEqual(modelsForRole(role.id, mm), today, role.id);
+    assert.deepEqual(listedOf(role, mm), today, role.id);
+    for (const label of role.models.filter((m) => m !== "Any")) assert.equal(isAllowedModel(role.id, label, mm), true, `${role.id} ${label}`);
+  }
+  assert.deepEqual(toggleReviewer({}, "agy/neon", mm), { reviewer: { model: "agy/neon" } });
 });
 
 function tipHas(tip, ...parts) {
@@ -204,8 +244,12 @@ test("an old label that follows a row shows as that row, with its saved label in
   assert.equal(choiceName({ model: "codex/terra", thinking: "medium" }, mm), "codex/terra");
   tipHas(choiceTooltip({ model: "codex/terra", thinking: "medium" }, mm), "codex/terra", tableField().labels["codex/terra"].cause);
   // A table label: its row and launch, or why it is not available.
-  tipHas(choiceTooltip({ model: "table/claude/opus5.5", thinking: "xhigh" }, mm), "opus5.5", "claude-opus-5-5");
+  tipHas(choiceTooltip({ model: "table/claude/opus5.6", thinking: "xhigh" }, mm), "opus5.6", "claude-opus-5-6");
   tipHas(choiceTooltip({ model: "table/pi/gone" }, mm), "table/pi/gone");
+  // A stored row name of an earlier table keeps its name and is marked in the list.
+  const old = { model: "table/claude/opus5.5", thinking: "xhigh" };
+  assert.equal(choiceName(old, mm), "opus5.5");
+  assert.equal(roleModelList("worker", [old], mm).items.find((i) => i.model === old.model)?.mark, "not available");
   tipHas(choiceTooltip({ model: "table/pi/astra" }, TODAY_HELPER), "table/pi/astra");
   tipHas(choiceTooltip({ model: "table/pi/astra" }, null), "table/pi/astra");
   assert.equal(choiceName({ model: "table/pi/astra" }, null), "astra");
@@ -217,9 +261,9 @@ test("an old label that follows a row shows as that row, with its saved label in
 test("reviewer slots take rows; a click on a row removes the old label that follows it", () => {
   const mm = machineModelsWith();
   let roles = toggleReviewer({}, "table/pi/astra", mm);
-  roles = toggleReviewer(roles, "table/claude/opus5.5", mm);
+  roles = toggleReviewer(roles, "table/claude/opus5.6", mm);
   roles = setRoleThinking(roles, "reviewer2", "xhigh", mm);
-  assert.deepEqual(reviewerChoices(roles, mm), [{ model: "table/pi/astra" }, { model: "table/claude/opus5.5", thinking: "xhigh" }]);
+  assert.deepEqual(reviewerChoices(roles, mm), [{ model: "table/pi/astra" }, { model: "table/claude/opus5.6", thinking: "xhigh" }]);
   assert.deepEqual(Object.keys(buildSetPayload({ id: "sp" }, roles, mm).roles), ["reviewer", "reviewer2"]);
   assert.equal(formatReviewerValue(roles, mm), "astra +1");
   // Not a row of this machine: no new slot.
@@ -259,10 +303,10 @@ test("a contradictory helper answer reaches the window with no wrong row, and th
   for (const entry of [{ model: "codex/astra", thinking: "low" }, { model: "codex/sol", thinking: "high" }, { model: "google/neon" }]) {
     assert.equal(choiceName(entry, mm), entry.model, entry.model);
     const tip = choiceTooltip(entry, mm);
-    assert.ok(!tip.includes("opus5.5") && !tip.includes("claude-opus-5-5"), tip);
+    assert.ok(!tip.includes("opus5.6") && !tip.includes("claude-opus-5-6"), tip);
   }
   // Good entries stay: claude/opus still follows its row.
-  assert.equal(choiceName({ model: "claude/opus", thinking: "high" }, mm), "opus5.5");
+  assert.equal(choiceName({ model: "claude/opus", thinking: "high" }, mm), "opus5.6");
   // (c) exit 2 is bad input: its table is not read, also when stdout holds one.
   const exit2 = parseModelsOutput({ code: 2, stdout: `${JSON.stringify(modelsAnswer())}\n`, stderr: "" });
   assert.notEqual(exit2.table.status, "ok");

@@ -6,7 +6,7 @@ export const FEATURES_KEY = "editor.features";
 
 /** `enabled` is the master switch. The others apply only while it is true. */
 export const DEFAULT_FEATURES = Object.freeze({
-  enabled: false, column: true, chrome: true, tree: true, side: true, pickr: true, queue: true, lazyvim: true, preview: true,
+  enabled: false, column: true, chrome: true, tree: true, side: true, pickr: true, queue: true, lazyvim: true, preview: true, wrap: true,
 });
 
 /** All switches from a shared value. A missing or bad value takes its default; unknown names go. */

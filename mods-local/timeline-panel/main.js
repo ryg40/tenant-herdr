@@ -110,7 +110,7 @@ export default class TimelinePanel extends View {
           message: {
             id: "msg_check",
             role: "assistant",
-            model: "claude-sonnet-5-5",
+            model: "claude-sonnet-5-6",
             stop_reason: "end_turn",
             usage: { input_tokens: 100, cache_read_input_tokens: 12000, output_tokens: 450 },
             content: [{ type: "text", text: "Checked the timeline panel layout." }],
