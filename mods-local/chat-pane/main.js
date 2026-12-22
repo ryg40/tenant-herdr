@@ -147,9 +147,8 @@ import { DEFAULT_OPS_FOOTER_SETTINGS } from "../_lib/ops-footer.js";
 import {
   readAgySessionMeta,
   readClaudeSessionMeta,
-  readClaudeUsagePollSeconds,
+  readFooterSettings,
   readGitInfo,
-  readOpsFooterSettings,
 } from "../_lib/ops-footer-read.js";
 import { harnessColors } from "../_lib/harness-colors.js";
 import { chatTokens, hasChatTokens } from "./chat-theme.js";
@@ -3460,18 +3459,24 @@ export default class ChatPane extends View {
   refreshFooterQuota(target, cx) {
     if (!this.chatMode || this.isCheck || this.closed || this.quotaBusy) return;
     const machine = target?.machine ?? null;
+    const moved = machine !== this.quotaMachine;
     this.quotaBusy = true;
     this.quotaMachine = machine;
     cx.spawn(async (spawnCx) => {
       try {
-        const [nextSettings, nextPollSeconds, files] = await Promise.all([
-          readOpsFooterSettings({ machine }),
-          readClaudeUsagePollSeconds({ machine }),
+        const [footer, files] = await Promise.all([
+          readFooterSettings({ machine }),
           readQuotaFiles({ machine }),
         ]);
         if (this.closed || this.quotaMachine !== machine) return;
-        if (nextSettings) this.footerSettings = nextSettings;
-        if (nextPollSeconds !== undefined) this.claudePollSeconds = nextPollSeconds;
+        if (footer) {
+          this.footerSettings = footer.settings;
+          this.claudePollSeconds = footer.claudePollSeconds;
+        } else if (moved) {
+          // The last settings are of another machine.
+          this.footerSettings = { ...DEFAULT_OPS_FOOTER_SETTINGS };
+          this.claudePollSeconds = null;
+        }
         if (files !== undefined) this.quotaFiles = files;
         try {
           this.quotaRows = buildQuotaRows(this.quotaFiles, Date.now(), {

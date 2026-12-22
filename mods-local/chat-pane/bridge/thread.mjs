@@ -64,7 +64,8 @@ function linesOf(item) {
   if (item.kind === "thinking") return [["thinking", { text: item.text, at: item.ts ?? null }]];
   const { question, status } = item;
   const lines = [question
-    ? ["question.open", { questions: questionsOf(question) }]
+    // Without a call ID the item is a turn and a count, which a shorter session file can change.
+    ? ["question.open", { item_stable: Boolean(item.id), questions: questionsOf(question) }]
     : ["tool.start", { tool: item.tool, header: item.header, arg: item.arg, at: item.startedAt }]];
   // A result can beat the helper reply. Wait for that reply before formatting the answer.
   if (status === "running" || receipts.get(question) === null) return lines;

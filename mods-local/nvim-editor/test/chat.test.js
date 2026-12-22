@@ -4,7 +4,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
 import { registerHooks } from "node:module";
 import {
   chmodSync,
@@ -47,6 +46,7 @@ import {
   createChatController,
 } from "../chat.js";
 import { createSnippetStore } from "../snippet-store.js";
+import { trackChildren } from "./children.js";
 import { feedKeysExpr } from "./nvim-expr.js";
 
 const NVIM = process.env.TENANT_EDITOR_TEST_NVIM || "nvim";
@@ -192,7 +192,15 @@ function sampleMachineModels() {
   };
 }
 
-async function startNvimSpace(t, base, { key, scratchPath, workDir }) {
+// Each Neovim of startNvimSpace.
+const editors = trackChildren();
+
+async function removeBase(base) {
+  await editors.end();
+  rmSync(base, { recursive: true, force: true, maxRetries: 5 });
+}
+
+async function startNvimSpace(base, { key, scratchPath, workDir }) {
   const sp = join(base, `nv-${key}`);
   for (const d of ["c", "d", "s", "h", "r", "home", "state"]) {
     mkdirSync(join(sp, d), { recursive: true, mode: d === "r" ? 0o700 : 0o755 });
@@ -221,13 +229,7 @@ async function startNvimSpace(t, base, { key, scratchPath, workDir }) {
     cwd: workDir,
     stdio: "ignore",
   });
-  const exited = once(child, "exit").then(([code, signal]) => ({ code, signal }));
-  t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGKILL");
-      await exited;
-    }
-  });
+  editors.add(child);
   const first = await until(`first state for ${key}`, () => {
     try {
       const s = stateOf(readFileSync(statePath, "utf8"));
@@ -253,7 +255,7 @@ async function startNvimSpace(t, base, { key, scratchPath, workDir }) {
 
 test("end-to-end Mini chat with real editor-run + real Neovim handles all 4 owner examples, single-u undo, kept checked snippets, prompt injection framing, symlinked scratch dir, and persistence", nvimOptions, async (t) => {
   const base = mkdtempSync(join(realpathSync(tmpdir()), "chat-e2e-"));
-  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+  t.after(() => removeBase(base));
 
   const realScratchDir = join(base, "real-scratch");
   const linkedScratchDir = join(base, "linked-scratch");
@@ -274,7 +276,7 @@ test("end-to-end Mini chat with real editor-run + real Neovim handles all 4 owne
   const siblingFile = join(workDir, "important.txt");
   writeFileSync(siblingFile, "must never be deleted or modified\n");
 
-  const nv = await startNvimSpace(t, base, { key: "sp-a", scratchPath, workDir });
+  const nv = await startNvimSpace(base, { key: "sp-a", scratchPath, workDir });
   const io = makeDiskIo();
   const store = createSnippetStore({
     readTextFile: io.readTextFile,
@@ -440,7 +442,7 @@ print(json.dumps({
 
 test("typing during run preserves user text with Apply/Drop, Undo refuses after later manual edit, space switch isolates delivery, Stop kills process group, cap refuses edit, and remote space makes 0 calls", nvimOptions, async (t) => {
   const base = mkdtempSync(join(realpathSync(tmpdir()), "chat-edge-"));
-  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+  t.after(() => removeBase(base));
 
   const scratchDir = join(base, "scratch");
   const workA = join(base, "work-a");
@@ -454,8 +456,8 @@ test("typing during run preserves user text with Apply/Drop, Undo refuses after 
   writeFileSync(scratchA, "# Alpha\ninitial alpha\n");
   writeFileSync(scratchB, "# Beta\ninitial beta\n");
 
-  const nvA = await startNvimSpace(t, base, { key: "sp-a", scratchPath: scratchA, workDir: workA });
-  const nvB = await startNvimSpace(t, base, { key: "sp-b", scratchPath: scratchB, workDir: workB });
+  const nvA = await startNvimSpace(base, { key: "sp-a", scratchPath: scratchA, workDir: workA });
+  const nvB = await startNvimSpace(base, { key: "sp-b", scratchPath: scratchB, workDir: workB });
   const nvByKey = new Map([["sp-a", nvA], ["sp-b", nvB]]);
 
   const io = makeDiskIo();
@@ -1165,7 +1167,7 @@ test("Mini chat view handles Enter vs Shift+Enter, foldable history, New, Show c
 
 function makeRegressionWorkspace(t, prefix = "chat-reg-") {
   const base = mkdtempSync(join(realpathSync(tmpdir()), prefix));
-  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+  t.after(() => removeBase(base));
   const scratchDir = join(base, "scratch");
   const workDir = join(base, "work");
   const runDir = join(base, "runtime");
@@ -2135,7 +2137,7 @@ test("regression: runtime pruning bounds msgMeta, ephemeralMessages, and pending
 
 test("Neovim restart during a chat run with colliding tick refuses stale auto-apply and requires reviewed Apply", nvimOptions, async (t) => {
   const base = mkdtempSync(join(realpathSync(tmpdir()), "chat-restart-"));
-  t.after(() => rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
+  t.after(() => removeBase(base));
 
   const scratchDir = join(base, "scratch");
   const workDir = join(base, "work");
@@ -2144,7 +2146,7 @@ test("Neovim restart during a chat run with colliding tick refuses stale auto-ap
   const scratchPath = join(scratchDir, "scratch-rst.md");
   writeFileSync(scratchPath, "# Original before restart\n");
 
-  let nv = await startNvimSpace(t, base, { key: "sp-rst", scratchPath, workDir });
+  let nv = await startNvimSpace(base, { key: "sp-rst", scratchPath, workDir });
   const io = makeDiskIo();
   const store = createSnippetStore({
     readTextFile: io.readTextFile,
@@ -2209,7 +2211,7 @@ print(json.dumps({"type":"result","subtype":"success","result":ans,"usage":{"inp
 
   // Replace Neovim with a brand new process on different content (colliding tick == beforeSnap.tick!).
   writeFileSync(scratchPath, "# Brand new disk content after restart\n");
-  nv = await startNvimSpace(t, base, { key: "sp-rst2", scratchPath, workDir });
+  nv = await startNvimSpace(base, { key: "sp-rst2", scratchPath, workDir });
   const restartedSnap = await nv.call({ op: "text", id: nv.scratchBufId });
   assert.equal(restartedSnap.tick, beforeSnap.tick);
   assert.notEqual(restartedSnap.instance, beforeSnap.instance);

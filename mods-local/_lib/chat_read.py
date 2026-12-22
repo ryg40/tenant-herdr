@@ -16,6 +16,7 @@ Standard library only. Prints one JSON object to stdout:
     "reset": false,
     "offset": 12345,
     "size": 12345,
+    "mtime_ms": 1767225600000   (the last change of the file; absent with no file),
     "head": {"bytes": 312, "sha256": "<hex>"}   (--verify-only with a session ID only),
     "eof": true,
     "lines": ["{...}", ...]
@@ -805,8 +806,10 @@ def find_agy_transcript(pid, shell_pid):
     return path, None, found_by
 
 
-def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, verify_only=False, claude_id=None, head=None):
+def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, verify_only=False, claude_id=None, head=None, times=None):
     """Open once, fstat the open file, verify identity, and return only complete records.
+
+    `times` (a dict) gets "mtime_ms": the last change of this open file, in milliseconds.
 
     With verify_only and a session ID, `head` (a dict) gets the marker of the bytes that the identity
     check read, from the start of this open file up to the line that names the session: "bytes" (the
@@ -842,6 +845,8 @@ def read_from_offset(path, offset, expected_file_id, max_bytes, pi_id=None, veri
                 fail("Claude Code session file does not match the live agent.")
         file_id = f"{st.st_dev}:{st.st_ino}"
         size = st.st_size
+        if times is not None:
+            times["mtime_ms"] = st.st_mtime_ns // 1_000_000
         if verify_only:
             if head is not None and taken:
                 marked = b"".join(taken)
@@ -1011,10 +1016,10 @@ def main(argv=None):
         expected_file_id = None
         reset_from_switch = True
 
-    head = {}
+    head, times = {}, {}
     lines, next_offset, size, eof, reset_from_file, file_id = read_from_offset(
         target_path, offset, expected_file_id, max_bytes, args.pi_id, args.verify_only,
-        verify_claude_id if args.agent == "claude" and not args.file else None, head,
+        verify_claude_id if args.agent == "claude" and not args.file else None, head, times,
     )
     out = {
         "ok": True,
@@ -1025,6 +1030,7 @@ def main(argv=None):
         "reset": reset_from_switch or reset_from_file,
         "offset": next_offset,
         "size": size,
+        **times,
         "eof": eof,
         "lines": lines,
     }

@@ -23,6 +23,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { spaceKey as computeSpaceKey } from "../../_lib/editor/paths.js";
 import { storePathOf } from "../../_lib/editor/scratch.js";
 import { createSnippet } from "../../_lib/editor/snippets.js";
+import { trackChildren } from "./children.js";
 
 function makeElement(kind = "div", idArg = null) {
   const node = { kind, id: idArg, handlers: new Map(), kids: [] };
@@ -306,6 +307,7 @@ async function setupEnv(t, { initialSpace = "sp1", scratchDir, writeFailRef = { 
     delete globalThis.__snippetsSyncTest;
     if (prevLocalStorage === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = prevLocalStorage;
+    await editors.end();
     rmSync(base, { recursive: true, force: true, maxRetries: 5 });
   };
   t.after(cleanup);
@@ -366,6 +368,9 @@ function panelNode(element, id) {
     if (match) return match;
   }
 }
+
+// Each Neovim of restartEditor.
+const editors = trackChildren();
 
 async function setupPanel(t) {
   const env = await setupEnv(t);
@@ -455,7 +460,7 @@ async function restartEditor(t, { scratch = false } = {}) {
     args.push("--cmd", `set rtp^=${lua}`, join(base, "note"));
   }
   const child = spawn(nvim, args, { env, cwd: base, stdio: "ignore" });
-  t.after(() => { if (child.exitCode === null) child.kill(); });
+  editors.add(child);
   await until(() => existsSync(socket), { label: "private Neovim" });
   const expr = (text) => execFileSync(nvim, ["--server", socket, "--remote-expr", text],
     { env, encoding: "utf8", timeout: 3000 });

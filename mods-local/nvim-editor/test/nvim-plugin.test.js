@@ -13,6 +13,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createRpc, remoteExpr } from "../../_lib/editor/rpc.js";
 import { stateOf } from "../../_lib/editor/state-read.js";
+import { trackChildren } from "./children.js";
 
 const NVIM = process.env.TENANT_EDITOR_TEST_NVIM || "nvim";
 const ROOT = process.env.TENANT_EDITOR_TEST_ROOT;
@@ -56,9 +57,9 @@ function scratch(t) {
     TENANT_EDITOR_FEATURES: '{"enabled":true}', TEST_PLUGIN: PLUGIN,
   };
   const args = ["--headless", "--clean", "--cmd", "lua vim.opt.runtimepath:prepend(vim.env.TEST_PLUGIN)"];
-  const running = new Set();
+  const running = trackChildren();
   t.after(async () => {
-    for (const child of running) child.kill("SIGKILL");
+    await running.end();
     if (!ROOT) rmSync(base, { recursive: true, force: true, maxRetries: 5 });
   });
 
@@ -80,7 +81,6 @@ function scratch(t) {
           const ended = once(child, "exit");
           child.kill(signal);
           await ended;
-          running.delete(child);
         },
       };
     },

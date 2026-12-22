@@ -55,6 +55,7 @@ import {
 } from "../run-files.js";
 import { createDraftRegistry } from "../snippet-drafts.js";
 import { createSnippetStore } from "../snippet-store.js";
+import { trackChildren } from "./children.js";
 
 const EDITOR_RUN = fileURLToPath(new URL("../run/editor-run", import.meta.url));
 
@@ -324,6 +325,10 @@ sys.stdout.flush()
   );
 }
 
+// Each editor-run that a fake hc started. It lives longer than its harness: after the harness process group is gone, it
+// still writes result.txt and state.json into its run folder. On SIGTERM it ends its harness too.
+const runners = trackChildren({ term: true });
+
 function makeTempEnv(t) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "enhance-test-")));
   const scratchDir = join(base, "scratch");
@@ -334,7 +339,10 @@ function makeTempEnv(t) {
   writeFileSync(join(cwd, "src", "main.js"), "export const ok = true;\n", "utf8");
   mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
   chmodSync(runtimeDir, 0o700);
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  t.after(async () => {
+    await runners.end();
+    rmSync(base, { recursive: true, force: true });
+  });
   return { base, scratchDir, cwd, runtimeDir };
 }
 
@@ -369,6 +377,7 @@ function makeFakeHcRunner({ onSpawn = null } = {}) {
         env: { ...process.env },
       });
       children.push(child);
+      runners.add(child);
       if (onSpawn) onSpawn({ address, child, labels, cmd, cmdArgs });
       child.on("exit", () => {
         record.state = "finished";

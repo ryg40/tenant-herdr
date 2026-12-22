@@ -67,13 +67,14 @@ const claude = { app: "claude-code", state: "working" };
 const record = (sid) => ({
   "desktop-chat": { app: "claude-code", state: "idle", title: sid, msg: `/h/.claude/projects/p/${sid}.jsonl` },
 });
-function addToSession({ home }, sid, entries) {
-  const folder = path.join(home, ".claude/projects/p");
-  fs.mkdirSync(folder, { recursive: true });
+const sessionFile = ({ home }, sid) => path.join(home, ".claude/projects/p", `${sid}.jsonl`);
+// `named`: the session that the entries name, when the file has another name.
+function addToSession(run, sid, entries, named = sid) {
+  fs.mkdirSync(path.dirname(sessionFile(run, sid)), { recursive: true });
   const lines = entries.map(([type, content, more]) => JSON.stringify({
-    type, sessionId: sid, timestamp: "2026-01-01T10:00:00Z", message: { role: type, content, ...more },
+    type, sessionId: named, timestamp: "2026-01-01T10:00:00Z", message: { role: type, content, ...more },
   }));
-  fs.appendFileSync(path.join(folder, `${sid}.jsonl`), `${lines.join("\n")}\n`);
+  fs.appendFileSync(sessionFile(run, sid), `${lines.join("\n")}\n`);
 }
 
 // The bridge in the mode `stream`. `until(test)` gives the first line that passes the test. The
@@ -131,7 +132,7 @@ const isRunning = (pid) => {
   }
 };
 
-test("list names the chat of each terminal, and can_send only where a record names the session", (t) => {
+test("list names the chat of each terminal, and can_send and updated_at only where a record names the session", (t) => {
   const run = layout(t, events([
     // The program in front is not named "claude": only the report says which agent runs.
     terminal("t1", "node", {
@@ -142,12 +143,14 @@ test("list names the chat of each terminal, and can_send only where a record nam
     terminal("t3", "bash"),
   ]));
   addToSession(run, SID, [["user", "Hello"]]);
+  const changed = Date.UTC(2026, 0, 1, 10);
+  fs.utimesSync(sessionFile(run, SID), changed / 1000, changed / 1000);
   const res = runList(run);
   assert.equal(res.status, 0, res.stderr);
   const doc = JSON.parse(res.stdout);
   assert.equal(doc.v, 1);
-  assert.deepEqual(Object.fromEntries(doc.terminals.map((x) => [x.address, [x.chat, x.can_send]])), {
-    t1: ["record", true], t2: ["guessed", false], t3: ["none", false],
+  assert.deepEqual(Object.fromEntries(doc.terminals.map((x) => [x.address, [x.chat, x.can_send, x.updated_at]])), {
+    t1: ["record", true, changed], t2: ["guessed", false, null], t3: ["none", false, null],
   });
 });
 
@@ -286,7 +289,7 @@ const ask = (child, id) => child.stdin.write(`${JSON.stringify({ id, type: "prom
 test("with no session file of the record, hello and the list say can_send false, and hello names the reason", { timeout: 20_000 }, async (t) => {
   const run = agentHc(t);
   const row = JSON.parse(runList(run).stdout).terminals.find((x) => x.address === "t1");
-  assert.deepEqual([row.chat, row.can_send], ["record", false]);
+  assert.deepEqual([row.chat, row.can_send, row.updated_at], ["record", false, null]);
   const { child, lines, until, ended } = runStream(t, run);
   await until((line) => line.type === "session.ready");
   child.stdin.end();
@@ -1112,6 +1115,41 @@ test("list and stream offer the same Claude question hook and keep keys after it
   assert.equal(after.method, "keys");
   assert.equal(after.respond.free_text, false);
   assert.deepEqual([expired.id, expired.method, expired.respond], [after.id, after.method, after.respond]);
+  child.stdin.end();
+  await ended;
+});
+
+test("a question call without an ID is never stable and gets no answer way, also after a replay of a shorter file", { timeout: 20_000 }, async (t) => {
+  const status = { app: "claude-code", state: "blocked", kind: "question" };
+  const run = layout(t, events([terminal("t1", "claude", { status, records: record(SID) })]));
+  const question = { question: "Which one?", header: "Pick", multiSelect: false, options: [{ label: "A" }, { label: "B" }] };
+  const asks = (id) => [["user", "Choose"], ["assistant", [{ type: "tool_use", ...id, name: "AskUserQuestion", input: { questions: [question] } }]]];
+  const earlier = [["user", "Hello"], ["assistant", "Done."]];
+  // Each version is written beside the file and renamed over it: always another inode, so the stream replays it.
+  const write = (entries) => {
+    addToSession(run, "next", entries, SID);
+    fs.renameSync(sessionFile(run, "next"), sessionFile(run, SID));
+  };
+  write([...earlier, ...asks()]);
+  const { child, lines, until, ended } = runStream(t, run);
+  const next = async (type, after = 0) => {
+    const { seq } = await until((line) => line.type === "session.ready" && line.seq > after);
+    return { seq, line: lines.filter((line) => line.type === type && line.seq > after && line.seq < seq).at(-1) };
+  };
+  const long = await next("question.open");
+  assert.equal(long.line.item_stable, false);
+  assert.equal((await next("request.open")).line.method, "terminal");
+  assert.equal(JSON.parse(runList(run).stdout).terminals[0].requests[0].method, "terminal");
+
+  write(asks());
+  const short = await next("question.open", long.seq);
+  assert.equal(short.line.item_stable, false);
+  assert.notEqual(short.line.item, long.line.item);
+
+  write(asks({ id: "call-1" }));
+  const named = await next("question.open", short.seq);
+  assert.deepEqual([named.line.item, named.line.item_stable], ["tool:call-1", true]);
+  assert.equal((await next("request.open", short.seq)).line.method, "keys");
   child.stdin.end();
   await ended;
 });

@@ -110,6 +110,14 @@ function boundedKeys(obj) {
   return keys;
 }
 
+// The harnesses that the kit edition starts (`table.harnesses`), as a part of the parsed table: no field for a
+// helper from before it, and for a list with no usable name.
+function harnessesPart(raw) {
+  if (!Array.isArray(raw)) return {};
+  const harnesses = [...new Set(raw.slice(0, MAX_RAW_SCAN).filter((h) => typeof h === "string" && HARNESS_RE.test(h)))];
+  return harnesses.length ? { harnesses } : {};
+}
+
 /** A table with no rows: `status` is `none`, `invalid`, `unsupported` (no field), `error` or `idle`. */
 export function emptyTable(status, error = null) {
   return { status, error, active: {}, rows: [], leftOut: [], labels: {} };
@@ -243,16 +251,20 @@ function parseLabels(raw, rowsByLabel, fixedLabels) {
  *   that the helper starts for it), at most 32. An entry is ignored on its own when its harness is not that of
  *   its label, its `row` is no row of this answer or of another harness, or its `levels` is not a list of
  *   levels of that row.
+ * - `harnesses` (with `ok`, `none` and `invalid`, also when `rows` is no list): the harnesses that the kit edition
+ *   starts. A row of another harness is left out. A helper from before the field has none.
  */
 export function parseTableField(raw, fixedLabels = {}) {
   if (raw === undefined) return emptyTable("unsupported");
   if (!isPlainObject(raw)) return emptyTable("error", "Could not read the model table");
   if (raw.version !== TABLE_VERSION) return emptyTable("error", "Unsupported model table version");
   if (!TABLE_STATUSES.has(raw.status)) return emptyTable("error", "Unknown model table status");
-  if (raw.status === "none") return emptyTable("none");
-  if (raw.status === "invalid") return emptyTable("invalid", oneLine(raw.error) || "The model table is not valid");
-  if (!Array.isArray(raw.rows)) return emptyTable("error", "Could not read the rows of the model table");
-  const rows = parseRows(raw.rows);
+  const harnesses = harnessesPart(raw.harnesses);
+  if (raw.status === "none") return { ...emptyTable("none"), ...harnesses };
+  if (raw.status === "invalid") return { ...emptyTable("invalid", oneLine(raw.error) || "The model table is not valid"), ...harnesses };
+  if (!Array.isArray(raw.rows)) return { ...emptyTable("error", "Could not read the rows of the model table"), ...harnesses };
+  const starts = (item) => !harnesses.harnesses || harnesses.harnesses.includes(item.harness);
+  const rows = parseRows(raw.rows).filter(starts);
   const rowsByLabel = new Map(rows.map((row) => [row.label, row]));
   return {
     status: "ok",
@@ -260,8 +272,9 @@ export function parseTableField(raw, fixedLabels = {}) {
     ...(raw.set_active === true ? { set_active: true } : {}),
     active: parseActive(raw.active),
     rows,
-    leftOut: parseLeftOut(raw.left_out),
+    leftOut: parseLeftOut(raw.left_out).filter(starts),
     labels: parseLabels(raw.labels, rowsByLabel, fixedLabels),
+    ...harnesses,
   };
 }
 

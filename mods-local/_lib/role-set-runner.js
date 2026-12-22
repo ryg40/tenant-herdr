@@ -257,12 +257,15 @@ const PROVIDER_HARNESS = { claude: "claude", codex: "pi", google: "pi", agy: "ag
 export const FIXED_LABEL_HARNESS = Object.fromEntries(FIXED_LABELS.map((label) => [label, PROVIDER_HARNESS[providerOf(label)] ?? null]));
 
 /**
- * The harnesses that the kit of a machine starts, read from its `--models` answer: the harness of each row of its
- * usable model table and of each `table.labels` entry. A kit edition lists rows and labels only of the harnesses
- * that it starts (`edition_row` of the helper: the core kit lists pi alone). Null when the answer names no harness
- * (no answer yet, an old helper, no table file, a table that is not valid): every fixed label then stays as before.
+ * The harnesses that the kit of a machine starts, read from its `--models` answer: `table.harnesses`, also with no
+ * table file or a table that is not valid. A helper from before that field: the harness of each row of its usable
+ * model table and of each `table.labels` entry. A kit edition lists rows and labels only of the harnesses that it
+ * starts (`edition_row` of the helper: the core kit lists pi alone). Null when the answer names no harness (no answer
+ * yet, or such a helper with no usable table): every fixed label then stays as before.
  */
 export function kitHarnesses(machineModels = null) {
+  const named = machineModels?.table?.harnesses;
+  if (named) return new Set(named);
   const table = usableTable(machineModels);
   if (!table) return null;
   const harnesses = new Set(table.rows.map((row) => row.harness));
@@ -270,6 +273,11 @@ export function kitHarnesses(machineModels = null) {
     if (typeof entry?.harness === "string") harnesses.add(entry.harness);
   }
   return harnesses.size ? harnesses : null;
+}
+
+/** The fixed models of a role, less the labels of a harness that the kit of the machine does not start. */
+function startableModels(role, machineModels) {
+  return role.models.filter((model) => !missingHarnessOf(model, machineModels));
 }
 
 /** The harness of a fixed label when the kit of the machine does not start it (`kitHarnesses`), else null. */
@@ -405,7 +413,8 @@ export function reviewerRowOwners(choices, machineModels = null) {
  *   machine, marked `not available` once the helper answered; an old label that follows no row of a usable table,
  *   marked `fixed`; an old label whose row stands for another saved choice, `reviewerRowOwners`); with a usable
  *   table a heading per family and its rows in table order, else the fixed models of
- *   the role; then the Copilot heading, a saved Copilot key that the machine no longer offers, and the live models.
+ *   the role that the kit starts (`missingHarnessOf`); then the Copilot heading, a saved Copilot key that the machine
+ *   no longer offers, and the live models.
  * An item is `{ type: "model" | "saved" | "heading", model, name, meta, family, provider, tip, problem, pickable,
  * mark, error, copilot }`; `saved` items are selected choices, `heading` items have only `family` and `provider`.
  */
@@ -455,7 +464,7 @@ export function roleModelList(roleOrId, choices = [], machineModels = null, { ma
       }
     }
   } else {
-    for (const model of role.models) {
+    for (const model of startableModels(role, machineModels)) {
       if (model !== "Any") items.push({ type: "model", model, name: model, provider: providerOf(model), pickable: true });
     }
   }
@@ -480,15 +489,15 @@ export function copilotModelsOf(machineModels) {
 
 /**
  * The models that a role offers for a new pick: with a usable model table on the machine, `Any`, every row
- * of the table (for every role, in table order) and the Copilot models; else the fixed list and the Copilot
- * models, as before the table.
+ * of the table (for every role, in table order) and the Copilot models; else the fixed list, less the labels of a
+ * harness that the kit of the machine does not start (`missingHarnessOf`), and the Copilot models.
  */
 export function modelsForRole(roleOrId, machineModels = null) {
   const role = typeof roleOrId === "string" ? roleById(roleOrId) : roleOrId;
   if (!role) return [];
   const copilot = copilotModelsOf(machineModels);
   const table = usableTable(machineModels);
-  const base = table ? ["Any", ...table.rows.map((row) => row.label)] : role.models;
+  const base = table ? ["Any", ...table.rows.map((row) => row.label)] : startableModels(role, machineModels);
   return copilot.length ? [...base, ...copilot] : [...base];
 }
 
@@ -2892,6 +2901,14 @@ export class RoleSetRunner {
     this._lostAccountRun();
   }
 
+  // A failed read names no harness: the last known ones of the machine stay, so no refused label comes back.
+  // An answer with no table field of a helper that gave table fields before counts as a failed read.
+  _keepHarnesses(machine, helper, table) {
+    const failed = table.status === "error" || (table.status === "unsupported" && this._gaveTableFields(machine, helper));
+    const known = failed && !table.harnesses ? kitHarnesses(this.modelsByMachine.get(machineKey(machine))) : null;
+    return known ? { ...table, harnesses: [...known] } : table;
+  }
+
   async _executeModels({ space, helper }, token) {
     const mKey = machineKey(space?.machine ?? null);
     try {
@@ -2919,7 +2936,7 @@ export class RoleSetRunner {
         models: parsed.models,
         thinking: parsed.thinking,
         error: parsed.error,
-        table: parsed.table,
+        table: this._keepHarnesses(space?.machine ?? null, helper, parsed.table),
       });
     } catch (err) {
       if (this.inFlight?.token !== token) return;
@@ -2931,7 +2948,7 @@ export class RoleSetRunner {
         models: [],
         thinking: [],
         error: missing ? `${helper} not found` : errorText(err),
-        table: emptyTable("error", "Could not read the model table"),
+        table: this._keepHarnesses(space?.machine ?? null, helper, emptyTable("error", "Could not read the model table")),
       });
     }
   }

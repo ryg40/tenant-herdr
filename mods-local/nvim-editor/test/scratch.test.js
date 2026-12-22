@@ -16,6 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createRpc } from "../../_lib/editor/rpc.js";
 import { stateOf } from "../../_lib/editor/state-read.js";
+import { trackChildren } from "./children.js";
 import { feedKeysExpr, luaEvalExpr } from "./nvim-expr.js";
 
 const NVIM = process.env.TENANT_EDITOR_TEST_NVIM || "nvim";
@@ -73,9 +74,9 @@ function harness(t, { key = "k1", scratchName = "scratch-k1.md", scratchPath: cu
     TENANT_EDITOR_FEATURES: JSON.stringify({ enabled: true, lazyvim }),
     TENANT_EDITOR_SCRATCH: scratchPath,
   };
-  const running = new Set();
-  t.after(() => {
-    for (const child of running) child.kill("SIGKILL");
+  const running = trackChildren();
+  t.after(async () => {
+    await running.end();
     rmSync(base, { recursive: true, force: true, maxRetries: 5 });
   });
 
@@ -99,10 +100,7 @@ function harness(t, { key = "k1", scratchName = "scratch-k1.md", scratchPath: cu
         ], { env, cwd: at("work"), stdio: "ignore" })
         : spawn(NVIM, args, { env, cwd: at("work"), stdio: "ignore" });
       running.add(child);
-      const exited = once(child, "exit").then(([code, signal]) => {
-        running.delete(child);
-        return { code, signal };
-      });
+      const exited = once(child, "exit").then(([code, signal]) => ({ code, signal }));
       const first = await until(waitForScratch ? "first state with scratch" : "first state", () => {
         const s = read();
         return waitForScratch ? (s?.scratch?.id ? s : null) : (s ? s : null);

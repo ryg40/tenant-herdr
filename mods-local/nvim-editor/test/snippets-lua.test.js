@@ -31,6 +31,7 @@ import { fileURLToPath } from "node:url";
 import { callWithText, createRpc } from "../../_lib/editor/rpc.js";
 import { codePointLength, formatMarkSnippet, TRUNCATION_NOTE } from "../../_lib/editor/snippets.js";
 import { stateOf } from "../../_lib/editor/state-read.js";
+import { trackChildren } from "./children.js";
 import { feedKeysExpr, luaEvalExpr } from "./nvim-expr.js";
 
 const NVIM = process.env.TENANT_EDITOR_TEST_NVIM || "nvim";
@@ -123,9 +124,9 @@ function harness(t, { key = "sn1", scratchName = "scratch-sn1.md" } = {}) {
     TENANT_EDITOR_FEATURES: JSON.stringify({ enabled: true, lazyvim: false }),
     TENANT_EDITOR_SCRATCH: scratchPath,
   };
-  const running = new Set();
-  t.after(() => {
-    for (const child of running) child.kill("SIGKILL");
+  const running = trackChildren();
+  t.after(async () => {
+    await running.end();
     rmSync(base, { recursive: true, force: true, maxRetries: 5 });
   });
 
@@ -140,10 +141,7 @@ function harness(t, { key = "sn1", scratchName = "scratch-sn1.md" } = {}) {
         env, cwd: at("work"), stdio: "ignore",
       });
       running.add(child);
-      const exited = once(child, "exit").then(([code, signal]) => {
-        running.delete(child);
-        return { code, signal };
-      });
+      const exited = once(child, "exit").then(([code, signal]) => ({ code, signal }));
       const first = await until("first state with scratch", () => {
         const s = read();
         return s?.scratch?.id ? s : null;

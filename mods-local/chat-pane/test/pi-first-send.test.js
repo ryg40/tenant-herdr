@@ -5,10 +5,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 import { deliverChecked } from "../../_lib/deliver.js";
+import { DEFAULT_OPS_FOOTER_SETTINGS } from "../../_lib/ops-footer.js";
 import { sendMessage } from "../../_lib/send.js";
 import {
   acceptedPiMissingPath,
@@ -1617,3 +1618,60 @@ for (const appeared of [true, false]) {
       "--if-record", `desktop-chat=${SID_A}`, "--", address, "1"]]);
   });
 }
+
+test("a failed profile check keeps the footer settings of the machine", async (t) => {
+  const ChatPane = await loadChatPane();
+  const { exec, readTextFile } = viewHost;
+  t.after(() => Object.assign(viewHost, { exec, readTextFile }));
+  const files = {
+    ".pi/profiles/main/ops-footer/settings.json": '{"maximumRows":4}',
+    ".pi/profiles/main/anthropic-usage/settings.json": '{"pollSeconds":120}',
+  };
+  viewHost.readTextFile = async (file) => files[file] ?? null;
+  const view = Object.assign(Object.create(ChatPane.prototype), { chatMode: true, quotaFiles: {} });
+  const refresh = async (machine, check) => {
+    viewHost.exec = async () => check();
+    let done;
+    view.refreshFooterQuota({ machine }, { spawn: (run) => { done = run({ notify() {} }); } });
+    await done;
+    return [view.footerSettings.maximumRows, view.claudePollSeconds];
+  };
+  assert.deepEqual(await refresh("box", () => ({ code: 0, stdout: "main\n", stderr: "" })), [4, 120]);
+  assert.deepEqual(await refresh("box", () => { throw new Error("timeout"); }), [4, 120]);
+  // An absent profile is an answer, and the settings of one machine never count for another.
+  assert.deepEqual(await refresh("box", () => ({ code: 0, stdout: "", stderr: "" })), [DEFAULT_OPS_FOOTER_SETTINGS.maximumRows, null]);
+  await refresh("box", () => ({ code: 0, stdout: "main\n", stderr: "" }));
+  assert.deepEqual(await refresh("other", () => { throw new Error("offline"); }), [DEFAULT_OPS_FOOTER_SETTINGS.maximumRows, null]);
+});
+
+test("footer settings that cannot be read are a failed read, not absent", { skip: process.getuid?.() === 0 }, async (t) => {
+  await loadChatPane();
+  const { readFooterSettings } = await import(`../../_lib/ops-footer-read.js${GRAPH_TAG}`);
+  const home = piHome("footer");
+  const profiles = path.join(home, ".pi/profiles");
+  const file = path.join(profiles, "main/ops-footer/settings.json");
+  const { exec, readTextFile } = viewHost;
+  t.after(() => {
+    Object.assign(viewHost, { exec, readTextFile });
+    fs.chmodSync(profiles, 0o700);
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '{"maximumRows":4}');
+  viewHost.exec = async (command, args) => {
+    const { status, stdout } = spawnSync(command, args, { encoding: "utf8", env: { ...process.env, HOME: home } });
+    return { code: status, stdout };
+  };
+  // Like the host for another machine: null for each file that it cannot read.
+  viewHost.readTextFile = async (rel) => {
+    try { return fs.readFileSync(path.join(home, rel), "utf8"); } catch { return null; }
+  };
+  const read = () => readFooterSettings({ machine: "box" });
+  assert.equal((await read()).settings.maximumRows, 4);
+  for (const target of [profiles, file]) {
+    const { mode } = fs.statSync(target);
+    fs.chmodSync(target, 0);
+    assert.equal(await read(), undefined);
+    fs.chmodSync(target, mode);
+  }
+});

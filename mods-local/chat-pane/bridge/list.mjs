@@ -14,15 +14,17 @@ import { appTerminal, chatTarget, coordinatorLinks, listEntry, remotePiCoordinat
 
 // The list ends within this time after its start: below the 5 s that servr gives the mode `list`.
 const LIST_MS = 4_000;
+// The list waits this long, from the start of its reads, for the reads that give only `updated_at`.
+const AGE_MS = 1_000;
 // The most readers that run at one time. The start of each one holds the bridge for a moment, so a
 // list with many rows must not start them all at once.
 const READERS = 8;
 
 // The reader finds the session file of the record, as the stream needs it for `can_send`.
-async function sessionFileFound(terminal) {
-  const res = await verifySession(chatTarget(terminal));
-  return res.ok === true && typeof res.path === "string" && res.guessed === false;
-}
+const sessionFileFound = (res) => res.ok === true && typeof res.path === "string" && res.guessed === false;
+
+// The last change of that file, or null: only for a session that the record of the terminal names.
+const changedAt = (res) => (sessionFileFound(res) && Number.isSafeInteger(res.mtime_ms) && res.mtime_ms > 0 ? res.mtime_ms : null);
 
 /** The document of the mode `list`. When `signal` aborts, it stops each read and rejects with its reason. */
 export async function listDocument({ signal } = {}) {
@@ -37,6 +39,7 @@ export async function listDocument({ signal } = {}) {
   const names = spaceNames({ signal: stopNames.signal });
   let live;
   let timer;
+  let ageTimer;
   let open = true;
   let doc;
   // The rows of a question record: the index of the row, the lease of the record on the local clock
@@ -49,6 +52,10 @@ export async function listDocument({ signal } = {}) {
     coordinatorLinks(live).forEach((link, i) => { terminals[i].coordinator = link; });
     // A row can send only when the session file of its record is found in time (no_session_file of `hello`).
     const found = terminals.map(() => false);
+    const updated = terminals.map(() => null);
+    // The rows that can have `updated_at`: a record on this machine, or of a coordinator on another one.
+    // The state of the terminal does not count.
+    const dated = terminals.map((entry, i) => entry.can_send || (entry.chat === "record" && remotePiCoordinator(live[i])));
     const reqs = terminals.map(() => []);
     const reqState = terminals.map(() => "current");
     const blockedQ = [];
@@ -65,6 +72,8 @@ export async function listDocument({ signal } = {}) {
       } else if (entry.can_send) verifyQ.push(i);
     });
     const waiting = [...blockedQ, ...verifyQ];
+    // The rows that no other read covers: the read is only for `updated_at`.
+    const ageOnly = [...dated.keys()].filter((i) => dated[i] && !waiting.includes(i));
     const inspect = async (i) => {
       const terminal = live[i];
       const entry = terminals[i];
@@ -76,7 +85,9 @@ export async function listDocument({ signal } = {}) {
         let ran = false;
         for (let n = 0; n < 20 && open && performance.now() < until; n += 1) {
           ran = true;
-          part = reader.take(await reader.read(target, false));
+          const res = await reader.read(target, false);
+          part = reader.take(res);
+          updated[i] = changedAt(res);
           if (!open || part.error || !part.more) break;
         }
         if (!open || !ran || part.more) return;
@@ -111,7 +122,8 @@ export async function listDocument({ signal } = {}) {
         const res = await verifySession(target);
         if (!open) return;
         if (!res.ok) { reqState[i] = readErrState(res.error); return; }
-        const verified = typeof res.path === "string" && res.guessed === false;
+        const verified = sessionFileFound(res);
+        updated[i] = changedAt(res);
         found[i] = entry.can_send && verified;
         if (!verified) { reqs[i] = [fallbackRequest("permission", terminal, null)]; reqState[i] = "current"; return; }
         const left = Math.floor(until - performance.now());
@@ -125,16 +137,18 @@ export async function listDocument({ signal } = {}) {
           : fallbackRequest("permission", terminal, target.recordTitle)];
         reqState[i] = "current";
       } else {
-        const ok = await sessionFileFound(terminal);
+        const res = await verifySession(target);
         if (!open) return;
-        found[i] = ok;
-        if (k === "auth" && ok) reqs[i] = [fallbackRequest("auth", terminal, target.recordTitle)];
+        const ok = sessionFileFound(res);
+        updated[i] = changedAt(res);
+        found[i] = entry.can_send && ok;
+        if (k === "auth" && found[i]) reqs[i] = [fallbackRequest("auth", terminal, target.recordTitle)];
       }
     };
-    const work = async () => {
+    const work = async (queue) => {
       // No reader starts after the time is over.
-      while (open && waiting.length > 0 && performance.now() < until) {
-        const i = waiting.shift();
+      while (open && queue.length > 0 && performance.now() < until) {
+        const i = queue.shift();
         await inspect(i).catch(() => { found[i] = false; });
       }
     };
@@ -142,13 +156,19 @@ export async function listDocument({ signal } = {}) {
       timer = setTimeout(resolve, Math.max(0, until - performance.now()));
       signal?.addEventListener("abort", resolve, { once: true });
     });
-    await Promise.race([Promise.all(Array.from({ length: READERS }, work)), late]);
+    const ageLate = new Promise((resolve) => { ageTimer = setTimeout(resolve, AGE_MS); });
+    const readers = Array.from({ length: READERS }, () => work(waiting));
+    // A reader with no other row left takes the rows that need only their time.
+    const ages = readers.map((reader) => reader.then(() => work(ageOnly)));
+    await Promise.race([Promise.all(readers), late]);
     // A name counts when its source gives it, also when its child has not ended yet.
     await Promise.race([names.answered, late]);
+    await Promise.race([Promise.all(ages), ageLate, late]);
     signal?.throwIfAborted();
     const spaces = names.current();
     terminals.forEach((entry, i) => {
       entry.can_send = found[i];
+      entry.updated_at = dated[i] ? updated[i] : null;
       entry.space = spaceName(live[i], spaces);
       entry.requests = reqs[i];
       entry.requests_state = reqState[i];
@@ -157,6 +177,7 @@ export async function listDocument({ signal } = {}) {
   } finally {
     open = false;
     clearTimeout(timer);
+    clearTimeout(ageTimer);
     signal?.removeEventListener("abort", stopAll);
     // A read that did not end in time: each one ends, and the list waits until it has. The caller
     // checks the stop again after this wait.

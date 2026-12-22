@@ -116,6 +116,8 @@ export function listEntry(terminal) {
     can_send: chat === "record" && (machine === null || remoteCanSend(terminal, target)),
     title: terminal.title || null,
     cwd: terminal.cwd || null,
+    // The mode `list` fills it in from the read of the session file.
+    updated_at: null,
     requests: [],
     requests_state: "current",
   };

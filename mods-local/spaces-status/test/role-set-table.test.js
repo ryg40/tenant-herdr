@@ -198,6 +198,8 @@ test("with --models rows of pi alone, no claude or agy label is offered or allow
   const answers = [
     tableField({ rows: piRows, labels: Object.fromEntries(Object.entries(full.labels).filter(([, entry]) => entry.harness === "pi")) }),
     tableField({ rows: piRows }),
+    // A fresh kit with no table file: only `harnesses` names what it starts.
+    tableField({ status: "none", rows: [], labels: {}, harnesses: ["pi"] }),
   ];
   for (const mm of answers.map(machineModelsWith)) {
     for (const role of ROLES) {

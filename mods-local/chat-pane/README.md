@@ -145,7 +145,7 @@ connected machines.
 ```json
 { "v": 1, "terminals": [ { "address": "t7", "name": "worker-1", "machine": null, "space": "demo",
   "role": "worker", "agent": "claude-code", "state": "working", "kind": null, "chat": "record", "can_send": true, "title": "Fix the tests",
-  "cwd": "/home/me/repo" } ] }
+  "cwd": "/home/me/repo", "updated_at": 1767261600000 } ] }
 ```
 
 - `machine`: null for this machine. `name`, `title` and `cwd` are null when the terminal has none.
@@ -171,6 +171,9 @@ connected machines.
 - `can_send`: true for a `record` on this machine whose session file the reader finds. A new
   session has no file before its first prompt: false then. It does not follow the state: a
   `blocked` agent keeps it, and a send to it is refused then.
+- `updated_at`: the last change of the session file in milliseconds, for a `record` whose session
+  file the reader finds, on this machine or of a `coordinator` on another machine; else null. The
+  list waits at most 1 second for a read that it needs only for this field.
 - `requests`: array of the open `request.open` objects for the row (same shape as `stream`,
   without `seq`), empty when no open request was found.
 - `requests_state`: `current`, `unknown` (timed out or hit the 4 s budget) or `unavailable` (failed
@@ -226,7 +229,8 @@ made-up texts.
   `state_changed`, `superseded`, `session_changed`, `terminal_ended`, `stdin_closed`, `signal`,
   `error`). Question requests derive from `question.open` (which stays for existing clients) with
   `method: "keys"` within bounds (1–4 questions, 1–4 options, 16,384 B max) for verified Claude Code
-  sessions, else `method: "terminal"`. A live Claude Code question hook replaces that line with
+  sessions, else `method: "terminal"`, also for a call without an ID: its `question.open` has
+  `item_stable: false`, because a shorter session file can change its `item`. A live Claude Code question hook replaces that line with
   its record ID, item and expiry. Only a sendable session with the matching live record gets
   `method: "hook"` and `respond.free_text: true`. Labels alone still use guarded keys.
   When the hook closes or expires, the terminal dialog still accepts answers.
@@ -676,9 +680,11 @@ herdr-app do pane.split '{"direction":"right","mod":"chat-pane","props":{"file":
      refreshed calmly every 45 seconds (never during `render()`). Reads `maximumRows` (3..12,
      default 8) and `antigravityUsage` (`auto`|`on`|`off`, default `auto`) read-only from the
      terminal machine's ops-footer settings files (`.pi/agent/ops-footer/settings.json` overridden
-     by `.pi/profiles/tenant-pi/ops-footer/settings.json`), and Claude `pollSeconds` (60..3600,
+     by `ops-footer/settings.json` of the Pi profile), and Claude `pollSeconds` (60..3600,
      default 300) from `.pi/agent/anthropic-usage/settings.json` (overridden by
-     `.pi/profiles/tenant-pi/anthropic-usage/settings.json`), all treated as untrusted input so
+     `anthropic-usage/settings.json` of the Pi profile: the first folder of `tenant-pi`,
+     `tenant-pi-full` and `main` in `.pi/profiles/`; when that check or a read fails, the last
+     settings of the machine stay), all treated as untrusted input so
      Claude stale detection matches the terminal footer. Billing period details stay in the row
      hover tooltip rather than inline. Row budget keeps alerts first, drops `no login` rows first,
      preserves identity order, and appends dim `+N` on the last kept row when accounts are omitted.

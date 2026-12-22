@@ -83,8 +83,8 @@ Every reading is a file in one of two folders below the home folder: `~/.cache/c
 shared folder of the tenant-pi writers) and `~/.local/state/claude-accounts/` (the account store). The mod
 follows no folder from the environment (`XDG_CACHE_HOME`, `XDG_STATE_HOME`, `PI_CODING_AGENT_DIR`,
 `PI_FOOTER_PROFILE`) and reads no settings file. A writer that uses another folder is not read. The name of
-the Google reading comes from the Pi profile: `~/.pi/profiles/tenant-pi/`, else `~/.pi/profiles/tenant-pi-full/`
-(see "Privacy").
+the Google reading comes from the Pi profile: the first folder of `tenant-pi`, `tenant-pi-full` and `main` in
+`~/.pi/profiles/` (see "Privacy").
 
 | Account | File | Shape | Writer |
 | --- | --- | --- | --- |

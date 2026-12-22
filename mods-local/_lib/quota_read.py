@@ -50,11 +50,11 @@ FILES = (
 )
 # GOOGLE: the reading of google-ultra-usage in Pi is google-ultra-<login>.json in SHARED, for the login of the Pi
 # profile (`sharedReadingPath` of google-ultra-usage/shared.ts). The profile is tenant-pi, else tenant-pi-full (the
-# folder of an older install), as the Claude Code status line and the Codex cache of tenant-pi pick it. Its auth.json
-# holds every login of the profile with its tokens: only `dpopKey.x` and `dpopKey.y` of the `google-ai-ultra` login are
-# used, and no field of that file leaves `google_login`.
+# folder of an older install), else main (the name of INSTALL.md of tenant-pi), as the Claude Code status line and the
+# Codex cache of tenant-pi pick it. Its auth.json holds every login of the profile with its tokens: only `dpopKey.x` and
+# `dpopKey.y` of the `google-ai-ultra` login are used, and no field of that file leaves `google_login`.
 PROFILES = (".pi", "profiles")
-PROFILE_NAMES = ("tenant-pi", "tenant-pi-full")
+PROFILE_NAMES = ("tenant-pi", "tenant-pi-full", "main")
 AUTH = "auth.json"
 AUTH_LIMIT = 256 * 1024
 GOOGLE_PROVIDER = "google-ai-ultra"
@@ -402,6 +402,16 @@ def open_folder(home_fd, parts, *, private=False):
         raise
 
 
+def is_folder(home_fd, path):
+    """Whether the path below home leads to a folder, also through a link. True when that cannot be read."""
+    try:
+        return stat.S_ISDIR(os.stat(path, dir_fd=home_fd).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 def read_text(dir_fd, name, *, private=False, limit=None):
     limit = limit or (PREFERENCE_LIMIT if private else LIMIT)
     fd = open_below(dir_fd, name, False, private=private, limit=limit)
@@ -457,7 +467,12 @@ def google_login(home_fd):
     falls back to the profile folder without a key; this reader takes no fallback, so no other file can show."""
     profile = None
     for name in PROFILE_NAMES:
-        profile = open_folder(home_fd, PROFILES + (name,))
+        try:
+            profile = open_folder(home_fd, PROFILES + (name,))
+        except Refused:
+            # A file or a dead link is no profile, so the next name counts. A link to a folder stays refused.
+            if is_folder(home_fd, "/".join(PROFILES + (name,))):
+                raise
         if profile is not None:
             break
     if profile is None:

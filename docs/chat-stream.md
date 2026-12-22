@@ -24,7 +24,7 @@ It prints one JSON document and ends with exit code 0:
 ```json
 { "v": 1, "terminals": [ { "address": "t7", "name": "worker-1", "machine": null, "space": "demo",
   "role": "worker", "coordinator": "t2", "agent": "claude-code", "state": "working", "kind": null, "chat": "record", "can_send": true, "title": "Fix the tests",
-  "cwd": "/work/demo" } ] }
+  "cwd": "/work/demo", "updated_at": 1767261600000 } ] }
 ```
 
 It holds each live terminal of this core and of its connected machines, in no fixed order.
@@ -44,6 +44,7 @@ It holds each live terminal of this core and of its connected machines, in no fi
 | `can_send` | boolean | True for a `record` on this machine, or for a Claude Code `record` on another machine whose `role` is `coordinator`, whose session file the reader finds, as for `can_send` of `hello`. False for a session with no session file yet (`no_session_file` of `hello`), for all other remote terminals, and when the reader gives no answer in time. It is a hint: `can_send` of the `hello` of a stream decides. It does not follow the state: a `blocked` agent keeps it, and a send to it is refused then. |
 | `title` | string or null | The title of the terminal. |
 | `cwd` | string or null | The folder of the terminal. |
+| `updated_at` | time or null | The last change of the session file, by the clock of the machine of the terminal. Only for a `record` whose session file the reader finds: on this machine, or of a Claude Code or Pi terminal on another machine whose `role` is `coordinator`. The state of the terminal does not change this. Null for each other row and when the reader gives no answer in time: the list waits at most 1 second for a read that it needs only for this field. A bridge from before this field sends none. |
 
 On a failure it prints one line `{"type":"error","code":...,"text":...,"fatal":true}` with no `seq`,
 and the exit code is not 0. The codes are in the part on `error` below.
@@ -289,6 +290,7 @@ or with `question.answer` or `request.respond` (see "Commands").
 | --- | --- | --- |
 | `turn` | number | The turn. |
 | `item` | string | The item. |
+| `item_stable` | boolean | True: the call has an ID, so a replay of the session file gives this question the same `item`. False: the call has no ID, and `item` comes from the turn and a count. A shorter session file can give the question another `item`, or give its `item` to another question. A reader then keeps no draft or answer under that `item` and offers no answer: the owner answers in the terminal. The `request.open` of such a question has `method: "terminal"`. The bridge does not refuse a `question.answer` for such an `item`, which can reach another question with the same labels: a reader must not send one. A bridge from before this field sends none; its calls count as stable. |
 | `questions` | array | The questions (below). |
 
 | Field of a question | Type | Meaning |

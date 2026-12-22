@@ -15,6 +15,7 @@
       "can_send": true,
       "title": "Demo coordinator",
       "cwd": "/work/demo",
+      "updated_at": 1767261600000,
       "requests": [],
       "requests_state": "current"
     },
@@ -32,6 +33,7 @@
       "can_send": true,
       "title": "Remote demo coordinator",
       "cwd": "/work/remote-demo",
+      "updated_at": 1767261600000,
       "requests": [
         {"v":1,"type":"request.open","id":"req_q_0123456789abcdef0123456789abcdef","session":"5d0c6e1a-0b7f-4a52-9e4d-3c1f5a7b8d01","kind":"question","status":"pending","method":"keys","ui_visible":true,"summary":"Which check should run?","questions":[{"question":"Which check should run?","header":"Check","multi_select":false,"options":[{"label":"Unit","description":"Run unit checks."},{"label":"Lint","description":"Run lint checks."}]}],"respond":{"decisions":["accept"],"free_text":false},"expires_at":null}
       ],

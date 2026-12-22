@@ -179,10 +179,12 @@ export function questionRequestFromCall(call, terminal, session, { canKeys = fal
     questions.push({ question: q.question, header: q.header ?? null, multi_select: Boolean(q.multiSelect), options });
   }
   if (!valid) return over;
+  // The item of a call without an ID can name another question after a replay: this request gives no answer way.
+  const keys = canKeys && Boolean(call.id);
   const req = openReq(id, session, "question", {
-    status: "pending", method: canKeys ? "keys" : "terminal",
+    status: "pending", method: keys ? "keys" : "terminal",
     summary: clipSummary(questions[0].question, "Question waiting"),
-    questions, respond: canKeys ? { decisions: ["accept"], free_text: false } : NO_RESPOND,
+    questions, respond: keys ? { decisions: ["accept"], free_text: false } : NO_RESPOND,
   });
   return Buffer.byteLength(JSON.stringify(req), "utf8") <= 16_384 ? req : over;
 }
