@@ -1432,9 +1432,12 @@ Rules:
   `mods/workspace-chrome/spinner.svg`), or `.loop("opacity", { from:
   0.4, to: 1, period: 1200 })` (also width, height, left, top), and
   `.transition(...)` for changes. These animations run without your script
-  and stop when hidden. An SVG spin or an opacity loop on a plain SVG can
-  reuse the window's rendered scene. Other loops and active transitions can
-  rebuild the native view every frame, so keep those animated views small.
+  and stop when hidden. An SVG spin, an opacity loop on a plain SVG, or an
+  opacity loop on a plain `div()` can reuse the window's rendered scene. A
+  plain `div()` has a background and no children, border, shadow, transition,
+  other loop, or hover, active or focus style. Other loops and active
+  transitions can rebuild the native view every frame, so keep those
+  animated views small.
   Timers are for data (a clock, a fetch), and only as often
   as what they show changes. Mod timers keep running while the window is
   hidden. To pause a stream or poll, check `window()?.visible` in the timer
