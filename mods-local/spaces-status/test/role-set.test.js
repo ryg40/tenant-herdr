@@ -2150,6 +2150,152 @@ test("pending handoff result with ok false sets the space error and emits an err
   assert.equal(errorToasts.length, 1);
 });
 
+// A runner whose preview announced the role models message. `lines` and `stderr` are the answer of the
+// helper to Start, `end` its last line, `file` is its result file (or a promise of it). `beforeReply` runs
+// while the helper runs.
+async function startWithNotice({ lines = [], stderr = "", file = null, end = { ok: true, done: 0 }, beforeReply = null }) {
+  const space = { id: "sp-notice", machine: null };
+  const roles = setRoleModel({}, "worker", "claude/opus");
+  const toasts = [];
+  const json = (values) => values.map((value) => `${JSON.stringify({ version: 1, ...value })}\n`).join("");
+  const runner = new RoleSetRunner({
+    readTextFile: async () => JSON.stringify(await file),
+    exec: async (_command, args) => {
+      if (args.includes("--dry-run")) return { code: 0, stdout: json([{ ok: true, space: space.id, preview: "p", role_models: true }]), stderr: "" };
+      await beforeReply?.();
+      return { code: 0, stdout: json([...lines, end]), stderr };
+    },
+    onToast: (n) => toasts.push(n),
+    sleep: async () => {},
+  });
+  const press = async () => {
+    toasts.length = 0;
+    assert.equal((await runner.start({ space, roles })).ok, end.ok);
+    await new Promise((resolve) => setImmediate(resolve));
+    return { toasts: toasts.filter((t) => t.level !== "success"), state: runner.stateFor(space, roles) };
+  };
+  await runner.requestDryRun({ space, roles }, { force: true });
+  return { press, runner, space, toasts };
+}
+
+const PENDING_NOTICE = {
+  action: "role_models", terminal: "t1", ok: true, pending: true,
+  result: "/home/u/.local/state/herdr-skill/role-set/notice-send-20261225T120000Z-42.json",
+};
+
+// One warning that says the delivery is uncertain and names the coordinator, in any wording.
+function assertUncertain(toasts, what) {
+  assert.deepEqual(toasts.map((t) => t.level), ["warning"], what);
+  const text = `${toasts[0].title} ${toasts[0].body}`;
+  assert.match(text, /unknown|uncertain|not (?:sure|known|confirmed)|no turn was seen|\b(?:can|may|might) /i, what);
+  assert.match(text, /coordinator/i, what);
+}
+
+const skippedNotice = (outcome) => ({ action: "role_models", terminal: "t1", ok: true, skipped: "already_sent", outcome });
+
+test("a role models message that was not delivered reaches the owner as a failure; an unknown one as a warning only", async () => {
+  const lost = await (await startWithNotice({
+    lines: [PENDING_NOTICE],
+    file: { version: 1, terminal: "t1", ok: false, outcome: "not_delivered", error: "terminal t1 is blocked" },
+  })).press();
+  assert.deepEqual(lost.toasts.map((t) => t.level), ["error"]);
+  assert.match(lost.toasts[0].body, /terminal t1 is blocked/);
+  assert.equal(lost.state.status, "error");
+  assert.match(lost.state.error, /terminal t1 is blocked/);
+
+  for (const [outcome, error] of [
+    ["unknown", "the line was typed, but no turn was seen; look at the terminal"],
+    ["error", "hc send t1 timed out; delivery outcome is unknown"], // the kit portable/20261224-ae2185e
+  ]) {
+    const unknown = await (await startWithNotice({
+      lines: [PENDING_NOTICE],
+      file: { version: 1, terminal: "t1", ok: false, outcome, error },
+    })).press();
+    assertUncertain(unknown.toasts, outcome);
+    assert.equal(unknown.state.status, "ok", outcome);
+  }
+});
+
+test("a role models message that is lost after another press or a coordinator run still reaches the owner", async () => {
+  // The helper sends equal choices one time: the later runs print no line for the message, or a skipped one.
+  const events = {
+    "second press": async ({ press }) => assert.deepEqual((await press()).toasts, []),
+    "second press with a skipped line": async ({ press }, _end, lines) => {
+      lines.push(skippedNotice("unknown"));
+      assert.deepEqual((await press()).toasts, []);
+    },
+    "failed press": async ({ press }, end) => {
+      Object.assign(end, { ok: false, error: "hc ls failed" });
+      await press();
+    },
+    "coordinator run that is not confirmed": ({ runner, space }) => runner.setCoordinator({ space, tabId: "tab-1" }),
+  };
+  for (const [name, event] of Object.entries(events)) {
+    const file = deferred();
+    const lines = [PENDING_NOTICE];
+    const end = { ok: true, done: 0 };
+    const started = await startWithNotice({ lines, end, file: file.promise });
+    await started.press();
+    lines.length = 0;
+    await event(started, end, lines);
+    started.toasts.length = 0;
+    file.resolve({ version: 1, terminal: "t1", ok: false, outcome: "not_delivered", error: "terminal t1 is blocked" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(started.toasts.map((t) => t.level), ["error"], name);
+    assert.match(started.toasts[0].body, /terminal t1 is blocked/, name);
+  }
+});
+
+test("a failure that arrives during a second Start stays in the row, unless that Start proves a newer send", async () => {
+  // The helper reads its record before the first send fails, so "unknown" can be that send.
+  for (const [outcome, status] of [["unknown", "error"], ["ok", "ok"]]) {
+    const file = deferred();
+    const lines = [PENDING_NOTICE];
+    let during = null;
+    const { press } = await startWithNotice({ lines, file: file.promise, beforeReply: () => during?.() });
+    await press();
+    lines[0] = skippedNotice(outcome);
+    during = async () => {
+      file.resolve({ version: 1, terminal: "t1", ok: false, outcome: "not_delivered", error: "terminal t1 is blocked" });
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    const { toasts, state } = await press();
+    assert.deepEqual(toasts.map((t) => t.level), ["error"], outcome);
+    assert.equal(state.status, status, outcome);
+  }
+});
+
+test("Start warns when the helper sent no role models message, on stderr or with no line at all", async () => {
+  const skipped = await (await startWithNotice({
+    stderr: "skip t2: terminal is not empty\nskip t1: role models notice not sent: runs a turn (status working)\n",
+  })).press();
+  assert.deepEqual(skipped.toasts.map((t) => t.level), ["warning"]);
+  assert.match(skipped.toasts[0].body, /runs a turn/);
+
+  // The kit portable/20261224-ae2185e says "not sent" also when it cannot know.
+  const unknown = await (await startWithNotice({
+    stderr: "skip t1: role models notice not sent: hc send t1 timed out; delivery outcome is unknown\n",
+  })).press();
+  assertUncertain(unknown.toasts);
+  assert.doesNotMatch(unknown.toasts[0].body, /^not sent/i); // no flat claim before the uncertain reason
+
+  const silent = await (await startWithNotice({})).press();
+  assert.deepEqual(silent.toasts.map((t) => t.level), ["warning"]);
+
+  // An equal message went out before and no watch follows it: only an outcome that is not sure warns.
+  for (const [outcome, levels] of [["unknown", ["warning"]], ["error", ["warning"]], ["ok", []]]) {
+    const earlier = await (await startWithNotice({ lines: [skippedNotice(outcome)] })).press();
+    assert.deepEqual(earlier.toasts.map((t) => t.level), levels, outcome);
+  }
+
+  // The message went out: no warning. The preview stays, so a second press has nothing to send and is no lost message.
+  const reply = { lines: [{ action: "role_models", terminal: "t1", ok: true }] };
+  const { press } = await startWithNotice(reply);
+  assert.deepEqual((await press()).toasts, []);
+  reply.lines.length = 0;
+  assert.deepEqual((await press()).toasts, []);
+});
+
 test("pending handoff with no readable result file within the limit emits a warning toast and keeps no error state", async () => {
   const space = { id: "sp-timeout", machine: null };
   const roles = setRoleModel({}, "coordinator", "claude/opus");
@@ -2188,19 +2334,22 @@ test("pending handoff with no readable result file within the limit emits a warn
 });
 
 // The result path comes from the helper's output: only the helper's own result folder is read.
-test("a handoff result path that is relative, has a .. part or lies outside the helper's state folder is never read, and Start warns once", async () => {
+test("a send result path that is relative, has a .. part or lies outside the helper's state folder is never read, and Start warns once", async () => {
   const good = "/home/u/.local/state/herdr-skill/role-set/handoff-send-20261125T120000Z-42.json";
+  const goodNotice = "/home/u/.local/state/herdr-skill/role-set/notice-send-20261125T120000Z-42.json";
   const bad = [
     "herdr-skill/role-set/handoff-send-1.json",
     "/home/u/.local/state/herdr-skill/role-set/../../../../etc/passwd",
     "/home/u/../../etc/herdr-skill/role-set/handoff-send-1.json",
     "/etc/passwd",
+    "/tmp/notice-send-20261125T120000Z-42.json",
     // The helper with HERDR_SKILL_STATE_DIR=/srv/herdr-state.
     "/srv/herdr-state/role-set/handoff-send-20261125T120000Z-42.json",
   ];
-  const pendingLine = (result) => `${JSON.stringify({ version: 1, action: "handoff", terminal: "t1", ok: true, pending: true, result })}\n`;
+  const pendingLine = (result, action = "handoff") => `${JSON.stringify({ version: 1, action, terminal: "t1", ok: true, pending: true, result })}\n`;
   assert.equal(parsePendingHandoffResult(pendingLine(good)), good);
-  for (const path of bad) assert.equal(parsePendingHandoffResult(pendingLine(path)), null, path);
+  assert.equal(parsePendingHandoffResult(pendingLine(goodNotice, "role_models")), goodNotice);
+  for (const path of bad) assert.equal(parsePendingHandoffResult(pendingLine(path, "role_models")), null, path);
 
   const space = { id: "sp-path", machine: null };
   const roles = setRoleModel({}, "coordinator", "claude/opus");
@@ -2212,7 +2361,7 @@ test("a handoff result path that is relative, has a .. part or lies outside the 
       readTextFile: async (p) => { reads.push(p); return null; },
       exec: async (command, args) => {
         execs.push([command, ...args]);
-        return { code: 0, stdout: `${pendingLine(path)}${JSON.stringify({ version: 1, ok: true, done: 1 })}\n`, stderr: "" };
+        return { code: 0, stdout: `${pendingLine(path, "role_models")}${JSON.stringify({ version: 1, ok: true, done: 1 })}\n`, stderr: "" };
       },
       sleep: async () => {},
       onToast: (t) => toasts.push(t),

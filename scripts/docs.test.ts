@@ -30,6 +30,12 @@ describe("CLI examples", () => {
     expect(checkExample("curl --not-our-flag https://example.org", ref)).toEqual([]);
     expect(checkExample("herdr-app ls | other --not-our-flag", ref)).toEqual([]);
     expect(checkExample("herdr-app do pane.split --direction herdr-app", ref)).toEqual([]);
+    for (const cargo of ["cargo", 'LANG=C scripts/heavy-job "$limited"']) {
+      expect(checkExample(`${cargo} test --locked -p herdr-app --package herdr-app -p herdr-shell`, ref)).toEqual([]);
+    }
+    for (const wrapper of ["LANG=C time -p", "xargs -n 1 -p", "env -C /tmp/cargo time -p", "cargo run -- time -p"]) {
+      expect(checkExample(`${wrapper} herdr-app wat`, ref).join()).toContain("wat");
+    }
   });
 
   test("reports inline and fenced examples with file and line", () => {

@@ -50,6 +50,7 @@ import {
 } from "../_lib/rail-signal.js";
 import { cancelDeferredPeeks, claimPeek, checkSignal } from "../_lib/rail-signal-host.js";
 import { coordinatorOf, coordinatorTabId, coordinatorTooltip } from "../_lib/coordinator.js";
+import { COORDINATOR_TAB_NAME, coordinatorTabRenames } from "../_lib/coordinator-tab-name.js";
 import { coordinatorBadge } from "../_lib/coordinator-chip.js";
 import {
   CHAT_MODE_PAIRS,
@@ -69,6 +70,10 @@ const MOD_NAME = "mods/flat-tabs/".slice(5, -1);
 // decides busy immediately on click, records a unique request id for accepted clicks, closes,
 // and wakes the persistent bar via `nextCommand()` with that request id.
 const coordinatorClicks = createCoordinatorClickBridge();
+
+// The tabs that a bar sent the name "coordinator" to. At module level, so that a new bar copy
+// (another layout) does not send one again. A new start of the app or the mod clears it.
+const sentTabNames = new Set();
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -353,6 +358,18 @@ export default class Tabs extends View {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
+  // A coordinator's tab that has only its number gets the name "coordinator", in every space and on
+  // every machine. Only the bar does it (never the tab menu copy), one time for each tab.
+  nameCoordinatorTabs(spaceList, terminalList, paneList) {
+    if (this.isCheck) return;
+    const send = coordinatorTabRenames(
+      { spaces: spaceList, terminals: terminalList, panes: paneList, machines: machines() }, sentTabNames);
+    for (const id of send) {
+      sentTabNames.add(id);
+      run("tab.rename", { id, name: COORDINATOR_TAB_NAME });
+    }
+  }
+
   // The side panel is remembered per space: switching shows that space's choice
   // (closed if it never had one), and opening or closing it records it.
   syncPanel(space, panel, body, enabled) {
@@ -403,7 +420,8 @@ export default class Tabs extends View {
         onClose: (id) => closeOverlay(id),
       });
     }
-    const space = spaces().find(p => p.active);
+    const spaceList = spaces();
+    const space = spaceList.find(p => p.active);
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
@@ -416,8 +434,10 @@ export default class Tabs extends View {
     // The tab of the set coordinator of this space (../_lib/coordinator.js) shows a C mark after its
     // name. terminals() is read in this render, so a label change or the end of the terminal draws again.
     const paneList = panes();
+    const terminalList = terminals();
+    this.nameCoordinatorTabs(spaceList, terminalList, paneList);
     const modePairs = shared(CHAT_MODE_PAIRS);
-    const coordinator = space ? coordinatorOf(space.id, terminals()) : null;
+    const coordinator = space ? coordinatorOf(space.id, terminalList) : null;
     const markTab = coordinator ? coordinatorTabId(space, coordinator, paneList) : null;
     const markTip = markTab ? coordinatorTooltip(coordinator, shown.find((x) => x.id === markTab)?.name ?? null) : null;
     const markSize = hairline ? 14 : 15;

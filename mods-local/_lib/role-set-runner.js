@@ -943,16 +943,26 @@ export function parseLastJsonLine(stdout) {
   }
 }
 
-// The helper (`herdr-role-set` of the tenant-pi kit) writes each handoff send result to
-// `<state>/herdr-skill/role-set/handoff-send-<run>.json` on the space's machine, `<state>` being
-// `$XDG_STATE_HOME` or `~/.local/state` there. It writes no result anywhere else, and to no temp
+// The helper (`herdr-role-set` of the tenant-pi kit) writes the result of a background send to
+// `<state>/herdr-skill/role-set/notice-send-<run>.json` (the role models message) or
+// `handoff-send-<run>.json` (the handoff command of older helpers) on the space's machine, `<state>`
+// being `$XDG_STATE_HOME` or `~/.local/state` there. It writes no result anywhere else, and to no temp
 // folder. Only a path of that shape is read: absolute, with no empty, "." or ".." part and no
 // control character. It is a check of the printed path only: it does not prove the folder and does
 // not stop a link (the helper is a trusted program of the same user). A helper whose
 // `HERDR_SKILL_STATE_DIR` gives the folder another shape gets no watch: `Start` warns once instead.
-const HANDOFF_RESULT_PATH_RE = /^(?:\/[^/\p{Cc}]+)*\/herdr-skill\/role-set\/handoff-send-[A-Za-z0-9._-]+\.json$/u;
+const HANDOFF_RESULT_PATH_RE = /^(?:\/[^/\p{Cc}]+)*\/herdr-skill\/role-set\/(?:handoff|notice)-send-[A-Za-z0-9._-]+\.json$/u;
 
-/** True for a handoff send result path that the runner may read (see above). */
+// What the owner reads for the send of each pending action line.
+const SEND_SUBJECTS = { handoff: "Handoff send", role_models: "Role models message" };
+
+// The toast shows its title and its body on one cut line each, so what to do stands in this short title.
+const LOOK_TITLES = {
+  [SEND_SUBJECTS.handoff]: "Handoff: look at the coordinator",
+  [SEND_SUBJECTS.role_models]: "Role models: look at the coordinator",
+};
+
+/** True for a send result path (handoff or role models message) that the runner may read (see above). */
 export function isHandoffResultPath(path) {
   return typeof path === "string"
     && path.length <= 4096
@@ -960,45 +970,99 @@ export function isHandoffResultPath(path) {
     && !path.split("/").some((part) => part === "." || part === "..");
 }
 
-/**
- * Reads every line of stdout, ignores lines that are not JSON objects, and returns
- * the result path of the last line with `action: "handoff"`, `pending: true`, and
- * a non-empty string `result`, allowed by `isHandoffResultPath` or not; null when the
- * helper reported no pending handoff.
- */
-export function pendingHandoffPath(stdout) {
-  const lines = String(stdout ?? "").split(/\r?\n/);
-  let resultPath = null;
-  for (const line of lines) {
-    const raw = line.trim();
-    if (!raw) continue;
-    let value;
+/** The JSON objects among the lines of stdout, in order; every other line is ignored. */
+function jsonLines(stdout) {
+  const values = [];
+  for (const line of String(stdout ?? "").split(/\r?\n/)) {
     try {
-      value = JSON.parse(raw);
-    } catch {
-      continue;
-    }
-    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-    if (
-      value.action === "handoff"
-      && value.pending === true
-      && typeof value.result === "string"
-      && value.result.trim().length > 0
-    ) {
-      resultPath = value.result;
-    }
+      const value = JSON.parse(line);
+      if (value && typeof value === "object" && !Array.isArray(value)) values.push(value);
+    } catch { /* no JSON line */ }
   }
-  return resultPath;
+  return values;
 }
 
-/** The pending handoff result path of stdout when `isHandoffResultPath` allows it, else null. */
+/**
+ * The last line of stdout with `pending: true`, an action of `SEND_SUBJECTS` and a non-empty string
+ * `result`, as `{ subject, resultPath, terminal }`, the path allowed by `isHandoffResultPath` or not; null when
+ * the helper reported no pending send.
+ */
+function pendingSend(stdout) {
+  const line = jsonLines(stdout).findLast((value) => Object.hasOwn(SEND_SUBJECTS, value.action)
+    && value.pending === true
+    && typeof value.result === "string"
+    && value.result.trim().length > 0);
+  return line ? { subject: SEND_SUBJECTS[line.action], resultPath: line.result, terminal: line.terminal } : null;
+}
+
+/** The pending send result path of stdout when `isHandoffResultPath` allows it, else null. */
 export function parsePendingHandoffResult(stdout) {
-  const resultPath = pendingHandoffPath(stdout);
+  const resultPath = pendingSend(stdout)?.resultPath;
   return isHandoffResultPath(resultPath) ? resultPath : null;
 }
 
+// The line of `log_skip` in the helper for a role models message that a run with `ok: true` did not
+// send, or whose arrival it does not know. It stands only on stderr.
+const NOTICE_SKIP_RE = /^skip [^:]*: role models notice (not sent|unknown): (.*)$/;
+
+// The kit release portable/20261224-ae2185e has no word of its own for a send that timed out: it gives the
+// outcome "error", or a "not sent" line, and only this text tells that the message can have arrived.
+const UNKNOWN_DELIVERY_RE = /\bdelivery outcome is unknown\b/;
+
+/** True when nobody can know whether the message of this result object arrived. */
+function isUnknownDelivery({ outcome, error }) {
+  return outcome === "unknown" || (outcome === "error" && UNKNOWN_DELIVERY_RE.test(String(error ?? "")));
+}
+
 /**
- * Parses the JSON object written by a background handoff send.
+ * What a run says about the role models message. `settled`: the message went out, can
+ * have arrived, or a handoff carries the choices. `newer`: proof of a send after one that failed before, so
+ * the error of that one can go. `warning`: `{ title, body }` for the owner, or null.
+ * `planned`: the preview announced the message. `watched`: the terminal of an earlier message whose watch
+ * gives the owner its result, or null.
+ */
+function roleModelsReport({ stdout, stderr }, planned, watched) {
+  const skip = String(stderr ?? "").split(/\r?\n/).map((line) => NOTICE_SKIP_RE.exec(line)).findLast(Boolean);
+  if (skip) {
+    const unknown = skip[1] === "unknown" || UNKNOWN_DELIVERY_RE.test(skip[2]);
+    const reason = sanitizeErrorLine(skip[2], MAX_SEND_ERROR_LEN);
+    return {
+      settled: unknown,
+      newer: unknown,
+      warning: unknown
+        ? unknownSendWarning(SEND_SUBJECTS.role_models, reason)
+        : { title: SEND_SUBJECTS.role_models, body: `Not sent to the coordinator: ${reason}` },
+    };
+  }
+  const lines = jsonLines(stdout);
+  // A line with `skipped` sent nothing: the coordinator got an equal message before, and `outcome` is what the
+  // helper knows about that one ("unknown" also while its send runs, "error" when it did not arrive).
+  const settled = lines.some((value) => value.ok === true && !value.skipped
+    && ["role_models", "handoff", "handoff_staged"].includes(value.action));
+  const earlier = settled ? null : lines.findLast((value) => value.action === "role_models" && value.skipped);
+  if (earlier) {
+    const quiet = earlier.outcome === "ok" || (watched !== null && earlier.terminal === watched);
+    const body = earlier.outcome === "error"
+      ? "An earlier message did not arrive and is not sent again"
+      : "An earlier message may be lost and is not sent again";
+    return {
+      settled,
+      // "unknown" is no proof: the helper reads its record early in the run, so it can be the send that just failed.
+      newer: earlier.outcome === "ok",
+      warning: quiet ? null : { title: LOOK_TITLES[SEND_SUBJECTS.role_models], body },
+    };
+  }
+  return {
+    settled,
+    newer: settled,
+    warning: planned && !settled
+      ? { title: LOOK_TITLES[SEND_SUBJECTS.role_models], body: "The preview announced the message, but the run reported none" }
+      : null,
+  };
+}
+
+/**
+ * Parses the JSON object written by a background send.
  * Returns the parsed object only when it is a JSON object with a boolean `ok`, else null.
  */
 export function parseHandoffSendResult(stdout) {
@@ -1014,12 +1078,19 @@ export function parseHandoffSendResult(stdout) {
   }
 }
 
-function formatHandoffFailure(result) {
-  const err = sanitizeErrorLine(result?.error);
-  if (err) return err;
+// The texts of the helper for a send are longer than an error line, and end with what to do.
+const MAX_SEND_ERROR_LEN = 300;
+
+function unknownSendWarning(subject, reason) {
+  return { title: LOOK_TITLES[subject], body: reason || "The message can have arrived" };
+}
+
+function formatHandoffFailure(result, subject) {
+  const err = sanitizeErrorLine(result?.error, MAX_SEND_ERROR_LEN);
+  if (err) return subject === SEND_SUBJECTS.handoff ? err : `${subject}: ${err}`;
   const outcome = sanitizeErrorLine(result?.outcome);
-  if (outcome) return `Handoff send failed (${outcome})`;
-  return "Handoff send failed";
+  if (outcome) return `${subject} failed (${outcome})`;
+  return `${subject} failed`;
 }
 
 export const MAX_HANDOFF_COMMAND_LEN = 1000;
@@ -3048,6 +3119,7 @@ export class RoleSetRunner {
           dryRun: withoutTableFields(parsed.value),
           handoffCommand,
           previewHandoffCommand: handoffCommand,
+          noticePlanned: !otherSpace && parsed.value.role_models === true,
           roleModelsText,
           refusalKnown: refusal.known,
           refusal: refusal.text,
@@ -3211,13 +3283,23 @@ export class RoleSetRunner {
     const resolvedHelper = helper || DEFAULT_HELPER;
     const key = buildSetJson(space, cleanRoles);
     const clickedAt = this.now();
-    const previewCommand = this._previewStateFor(space, roles, { reachable }).handoffCommand ?? null;
+    const { handoffCommand: previewCommand = null, noticePlanned = false } = this._previewStateFor(space, roles, { reachable });
     const token = this._beginExclusiveRun({ kind: "start", space, key, owner, timeout: START_TIMEOUT_MS });
-    this._cancelHandoffWatch(space.id);
-    this._clearHandoffFailure(space.id);
+    // While the first role models message is on its way, the helper sends equal choices no second time. So the
+    // watch goes on under the new Start, also when that Start fails, until a run reports a newer send.
+    const current = this._handoffWatches.get(space.id);
+    const earlier = current?.subject === SEND_SUBJECTS.role_models && current.key === key ? current : null;
+    if (earlier) {
+      earlier.startToken = token;
+      earlier.previewEpoch = this._previewEpoch(space.id); // This Start depends on the message: its loss shows in the row.
+    } else this._cancelHandoffWatch(space.id);
+    // The helper of portable/20261224-ae2185e does not send a failed message again and prints no line about it.
+    // So its error stays in the row under a new Start with equal choices, until a run proves a newer send.
+    const failure = this._handoffFailures.get(space.id);
+    if (failure?.subject !== SEND_SUBJECTS.role_models || failure.key !== key) this._clearHandoffFailure(space.id);
     this._spaceStartTokens.set(space.id, token);
     this._handoffCopied = null;
-    return this._runStart({ space, helper: resolvedHelper, key, token, clickedAt, copy, previewCommand });
+    return this._runStart({ space, helper: resolvedHelper, key, token, clickedAt, copy, previewCommand, noticePlanned, earlier });
   }
 
   _cancelHandoffWatch(spaceId) {
@@ -3255,20 +3337,23 @@ export class RoleSetRunner {
 
   _isWatchCurrent(watch) {
     if (!watch) return false;
-    const { spaceId, token, startToken, key, previewEpoch } = watch;
+    const { spaceId, token, startToken, key, previewEpoch, subject } = watch;
     if (this._spaceStartTokens.get(spaceId) !== startToken) return false;
     if (this._handoffWatches.get(spaceId)?.token !== token) return false;
-    if (this._previewEpoch(spaceId) !== previewEpoch) return false;
     const st = this.states.get(spaceId);
-    if (!st || st.key !== key || (st.previewEpoch ?? 0) !== previewEpoch) return false;
+    if (st && st.key !== key) return false;
     if (this.lastSync.spaceId === spaceId && this.lastSync.key !== null && this.lastSync.key !== key) return false;
     if (this.pendingDryRun && this.pendingDryRun.space?.id === spaceId && this.pendingDryRun.key !== key) return false;
+    // Only other choices end the watch of a role models message. A coordinator run, a dropped preview or a
+    // Start of another runner copy does not send it again, so its loss must still reach the owner.
+    if (subject === SEND_SUBJECTS.role_models) return true;
+    if (!st || (st.previewEpoch ?? 0) !== previewEpoch || this._previewEpoch(spaceId) !== previewEpoch) return false;
     const external = this._liveExternalRun();
     if (external && external.kind === "start" && external.spaceId === spaceId) return false;
     return true;
   }
 
-  _startHandoffWatch({ spaceId, machine, key, previewEpoch, resultPath, startToken }) {
+  _startHandoffWatch({ spaceId, machine, key, previewEpoch, subject, resultPath, terminal, startToken }) {
     if (!spaceId || !isHandoffResultPath(resultPath)) return;
     if (this._spaceStartTokens.get(spaceId) !== startToken) return;
     const watch = {
@@ -3278,7 +3363,10 @@ export class RoleSetRunner {
       machine,
       key,
       previewEpoch,
+      subject,
       resultPath,
+      terminal,
+      finished: false, // true when it ended with its result, not by a newer send or other choices
     };
     this._handoffWatches.set(spaceId, watch);
     if (!this._isWatchCurrent(watch)) {
@@ -3294,8 +3382,8 @@ export class RoleSetRunner {
       this._clearHandoffWatch(watch);
       // Start itself succeeded; only the watch of the send result is missing.
       this.onToast({
-        title: "Handoff send",
-        body: "Handoff send result is not watched",
+        title: subject,
+        body: `${subject} result is not watched`,
         level: "warning",
       });
     }
@@ -3321,7 +3409,7 @@ export class RoleSetRunner {
   }
 
   async _watchHandoffResult(watch) {
-    const { spaceId, machine, key, previewEpoch, resultPath } = watch;
+    const { spaceId, machine, key, subject, resultPath } = watch;
     const startedAt = this.now();
     let waitedMs = 0;
     try {
@@ -3332,9 +3420,18 @@ export class RoleSetRunner {
         if (text !== null) {
           const parsed = parseHandoffSendResult(text);
           if (parsed) {
-            if (parsed.ok === false) {
-              const error = formatHandoffFailure(parsed);
-              this._handoffFailures.set(spaceId, { key, previewEpoch, error });
+            if (parsed.ok === false && isUnknownDelivery(parsed)) {
+              // It can have arrived, so it is no failure: the row keeps its state.
+              const reason = sanitizeErrorLine(parsed.error, MAX_SEND_ERROR_LEN);
+              this.onToast({ ...unknownSendWarning(subject, reason), level: "warning" });
+            } else if (parsed.ok === false) {
+              const error = formatHandoffFailure(parsed, subject);
+              // The helper sends a message that was not delivered again, so the next Start must report it.
+              const st = this.states.get(spaceId);
+              if (st && subject === SEND_SUBJECTS.role_models && parsed.outcome === "not_delivered") {
+                this.states.set(spaceId, { ...st, noticePlanned: true });
+              }
+              this._handoffFailures.set(spaceId, { key, previewEpoch: watch.previewEpoch, subject, error });
               this.onToast({ title: "Role set failed", body: error, level: "error" });
               this._emitChange();
             }
@@ -3347,8 +3444,8 @@ export class RoleSetRunner {
         if (limitReached) {
           if (!this._isWatchCurrent(watch)) return;
           this.onToast({
-            title: "Handoff send",
-            body: "Handoff send gave no result",
+            title: subject,
+            body: `${subject} gave no result`,
             level: "warning",
           });
           return;
@@ -3361,8 +3458,8 @@ export class RoleSetRunner {
         if (delay <= 0) {
           if (!this._isWatchCurrent(watch)) return;
           this.onToast({
-            title: "Handoff send",
-            body: "Handoff send gave no result",
+            title: subject,
+            body: `${subject} gave no result`,
             level: "warning",
           });
           return;
@@ -3370,22 +3467,23 @@ export class RoleSetRunner {
         try {
           await this.sleep(delay);
         } catch {
+          this.onToast({ title: subject, body: `${subject} result is not watched`, level: "warning" });
           return;
         }
         waitedMs += delay;
       }
     } finally {
+      watch.finished = this._isWatchCurrent(watch);
       this._clearHandoffWatch(watch);
     }
   }
 
-  async _runStart({ space, helper, key, token, clickedAt = null, copy = null, previewCommand = null }) {
+  async _runStart({ space, helper, key, token, clickedAt = null, copy = null, previewCommand = null, noticePlanned = false, earlier = null }) {
     const choices = () => (typeof this.shared === "function" ? buildSetJson(space, readSpaceRoles(this.shared, space.id)) : null);
     const choicesAtPress = choices();
     const epochAtPress = this._previewEpoch(space.id);
     let lateCommand = null;
     let outcome = null;
-    let handoffWatch = null;
     const times = { at: this.wallNow(), spaceId: space.id, machine: space.machine ?? null, retried: false, helperMs: null, settleMs: null, ok: null };
     let execStartedAt = null;
     let execEndedAt = null;
@@ -3415,9 +3513,36 @@ export class RoleSetRunner {
       const reported = parsed.ok ? parsed.value.times : null;
       if (reported && typeof reported === "object" && !Array.isArray(reported)) helperTimes = reported;
       const previewEpoch = this._previewEpoch(space.id);
-      if (result.code === 0 && parsed.ok && parsed.value.ok === true) {
+      const started = result.code === 0 && parsed.ok && parsed.value.ok === true;
+      // A run can fail after it started a send, so what it says about a send counts with each answer.
+      const earlierRuns = this._isWatchCurrent(earlier);
+      const watched = earlierRuns || earlier?.finished ? earlier.terminal : null;
+      const notice = roleModelsReport(result, started && noticePlanned, watched);
+      const { subject, resultPath = null, terminal } = pendingSend(result.stdout) ?? {};
+      const reportSend = (epoch) => {
+        if (resultPath !== null || notice.settled) {
+          this._cancelHandoffWatch(space.id);
+        }
+        if (resultPath !== null || notice.newer) this._clearHandoffFailure(space.id);
+        if (isHandoffResultPath(resultPath)) {
+          this._startHandoffWatch({
+            spaceId: space.id, machine: space.machine ?? null, key, previewEpoch: epoch, subject, resultPath, terminal, startToken: token,
+          });
+        } else if (resultPath !== null) {
+          // The send runs, but its result is never read: say so instead of a plain success.
+          this.onToast({
+            title: subject,
+            body: `${subject} cannot be confirmed because its result file is outside the helper's state folder`,
+            level: "warning",
+          });
+        }
+        if (notice.warning) this.onToast({ ...notice.warning, level: "warning" });
+      };
+      if (started) {
         const done = typeof parsed.value.done === "number" ? parsed.value.done : 0;
-        const body = done === 1 ? "1 action done" : `${done} actions done`;
+        const sending = subject === SEND_SUBJECTS.role_models || (earlierRuns && !notice.settled);
+        const count = done === 1 ? "1 action done" : `${done} actions done`;
+        const body = done === 0 && sending ? "The role models message is being sent" : count;
         const prev = this.states.get(space.id);
         const statePreviewEpoch = prev && prev.key === key ? (prev.previewEpoch ?? previewEpoch) : previewEpoch;
         const answerCommand = handoffCommandOf(parsed.value);
@@ -3430,6 +3555,9 @@ export class RoleSetRunner {
           unreachable: false,
           missingHelper: false,
           done,
+          // The preview stays after Start: a second press with nothing left to send is no lost message.
+          // An earlier message that was not delivered during this run counts as announced again.
+          noticePlanned: (noticePlanned || (prev?.key === key && prev.noticePlanned === true)) && !notice.settled,
           // Absent in the answer (an older helper): the command of the preview stays.
           ...("handoff_command" in parsed.value ? { handoffCommand: answerCommand } : {}),
         });
@@ -3437,27 +3565,8 @@ export class RoleSetRunner {
         if (answerCommand !== copied && previewEpoch === epochAtPress && choices() === choicesAtPress) {
           lateCommand = answerCommand;
         }
-        const resultPath = pendingHandoffPath(result.stdout);
-        const watched = isHandoffResultPath(resultPath);
-        if (watched) {
-          handoffWatch = {
-            spaceId: space.id,
-            machine: space.machine ?? null,
-            key,
-            previewEpoch: statePreviewEpoch,
-            resultPath,
-            startToken: token,
-          };
-        }
         this.onToast({ title: "Role set started", body, level: "success" });
-        if (resultPath !== null && !watched) {
-          // The send runs, but its result is never read: say so instead of a plain success.
-          this.onToast({
-            title: "Handoff send",
-            body: "Handoff send cannot be confirmed because its result file is outside the helper's state folder",
-            level: "warning",
-          });
-        }
+        reportSend(statePreviewEpoch);
         outcome = { ok: true, done };
       } else {
         const error = summarizeRunFailure(result, parsed);
@@ -3472,6 +3581,7 @@ export class RoleSetRunner {
           missingHelper: false,
         });
         this.onToast({ title: "Role set failed", body: error, level: "error" });
+        reportSend(previewEpoch);
         outcome = { ok: false, error };
       }
     } catch (err) {
@@ -3503,7 +3613,6 @@ export class RoleSetRunner {
           if (helperTimes) times.times = helperTimes;
           this.setShared(LAST_START_KEY, times);
         }
-        if (handoffWatch) this._startHandoffWatch(handoffWatch);
       });
     }
     return outcome;

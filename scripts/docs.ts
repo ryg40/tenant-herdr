@@ -50,7 +50,15 @@ export function checkExample(source: string, ref: Reference): string[] {
   const verbs = new Set([...ref.help.matchAll(/^\s+herdr-app\s+([\w-]+)/gm)].map(m => m[1]));
   verbs.add("--help"); // The help used to build this reference was obtained with this flag.
   for (const words of shellCommands(source)) {
-    const start = words.findIndex(w => /^(?:\.\/|[\w./-]+\/)?herdr-app(?:\.exe)?$/.test(w));
+    // After -p or --package of a cargo call, before its --, it is a package. Other programs have a -p with no value
+    // (time, xargs). Cargo must be the command itself, after assignments and scripts/heavy-job at most: cargo, or a
+    // variable before a cargo subcommand ("$limited" test).
+    const at = words.findIndex(w => !/^\w+=/.test(w) && w !== "scripts/heavy-job");
+    const cargo = /^(?:.*\/)?cargo(?:\.exe)?$/.test(words[at] ?? "")
+      || (/^\$\{?\w+\}?$/.test(words[at] ?? "") && /^(?:build|check|clippy|run|test)$/.test(words[at + 1] ?? ""));
+    const own = cargo ? words.slice(0, words.includes("--") ? words.indexOf("--") : undefined) : [];
+    const isPackage = (i: number) => i < own.length && /^(?:-p|--package)$/.test(own[i - 1] ?? "");
+    const start = words.findIndex((w, i) => /^(?:\.\/|[\w./-]+\/)?herdr-app(?:\.exe)?$/.test(w) && !isPackage(i));
     if (start < 0) continue;
     const args = words.slice(start + 1);
     const verb = args.shift();

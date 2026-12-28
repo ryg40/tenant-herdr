@@ -103,6 +103,22 @@ reads `terminals()` in each render, so the mark follows `Set`, a handoff and the
 end of the terminal at the next change of the terminal list. With no set
 coordinator no tab has a mark.
 
+## The name of a coordinator tab
+
+A tab that has only its number gets the name `coordinator` when a live terminal
+in it has the label `skill.role=coordinator`, in every space, also on other
+machines (`mods-local/_lib/coordinator-tab-name.js`). Unlike the mark, the name
+does not need a running agent, and it stays when the terminal ends.
+
+- A tab that has a name keeps it. That includes the name that the app stores
+  when `terminal.open` starts a program in a new tab, for example `claude`.
+- The bar sends the name one time for each tab. A tab that you set back to its
+  number, or whose rename fails, keeps the number until the app or the mod
+  starts again. To keep the number for good, type it as the name.
+- A tab on a machine whose layout is not ready gets the name when it is ready.
+- A pane of the tab must show the terminal. The tab label of a terminal with no
+  pane renames nothing; the tab gets its name when the pane is there.
+
 ## Looks and layouts
 
 `flat-tabs` draws either the Tokyo Pill look or the Obsidian Hairline look from
