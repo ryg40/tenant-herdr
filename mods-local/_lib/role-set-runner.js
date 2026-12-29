@@ -3293,8 +3293,9 @@ export class RoleSetRunner {
       earlier.startToken = token;
       earlier.previewEpoch = this._previewEpoch(space.id); // This Start depends on the message: its loss shows in the row.
     } else this._cancelHandoffWatch(space.id);
-    // The helper of portable/20261224-ae2185e does not send a failed message again and prints no line about it.
-    // So its error stays in the row under a new Start with equal choices, until a run proves a newer send.
+    // An error in the background send of the helper of portable/20261224-ae2185e can leave its record of the
+    // message: the next Start can then skip the message, with no line about it. So the error stays in the row
+    // under a new Start with equal choices, until a run proves a newer send.
     const failure = this._handoffFailures.get(space.id);
     if (failure?.subject !== SEND_SUBJECTS.role_models || failure.key !== key) this._clearHandoffFailure(space.id);
     this._spaceStartTokens.set(space.id, token);

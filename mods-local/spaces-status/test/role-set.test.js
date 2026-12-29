@@ -2183,12 +2183,14 @@ const PENDING_NOTICE = {
   result: "/home/u/.local/state/herdr-skill/role-set/notice-send-20261225T120000Z-42.json",
 };
 
-// One warning that says the delivery is uncertain and names the coordinator, in any wording.
+// One warning with a word of doubt and the word "coordinator". It catches the flat denials "not sent", "not delivered"
+// and "did not arrive" (also "never" and "been"), unless "?" follows. It reads the helper's reason too, and knows no other wording.
 function assertUncertain(toasts, what) {
   assert.deepEqual(toasts.map((t) => t.level), ["warning"], what);
   const text = `${toasts[0].title} ${toasts[0].body}`;
   assert.match(text, /unknown|uncertain|not (?:sure|known|confirmed)|no turn was seen|\b(?:can|may|might) /i, what);
   assert.match(text, /coordinator/i, what);
+  assert.doesNotMatch(text, /\b(?:(?:not|never) (?:been )?(?:sent|delivered)|did not arrive)\b(?!(?: to the coordinator)?\?)/i, what);
 }
 
 const skippedNotice = (outcome) => ({ action: "role_models", terminal: "t1", ok: true, skipped: "already_sent", outcome });
@@ -2277,7 +2279,6 @@ test("Start warns when the helper sent no role models message, on stderr or with
     stderr: "skip t1: role models notice not sent: hc send t1 timed out; delivery outcome is unknown\n",
   })).press();
   assertUncertain(unknown.toasts);
-  assert.doesNotMatch(unknown.toasts[0].body, /^not sent/i); // no flat claim before the uncertain reason
 
   const silent = await (await startWithNotice({})).press();
   assert.deepEqual(silent.toasts.map((t) => t.level), ["warning"]);

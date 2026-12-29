@@ -114,7 +114,9 @@ does not need a running agent, and it stays when the terminal ends.
   when `terminal.open` starts a program in a new tab, for example `claude`.
 - The bar sends the name one time for each tab. A tab that you set back to its
   number, or whose rename fails, keeps the number until the app or the mod
-  starts again. To keep the number for good, type it as the name.
+  starts again. Each running mod remembers only its own sends, so the name can
+  also come back from the app on another computer that shows the same machine.
+  To keep the number for good, type it as the name.
 - A tab on a machine whose layout is not ready gets the name when it is ready.
 - A pane of the tab must show the terminal. The tab label of a terminal with no
   pane renames nothing; the tab gets its name when the pane is there.
